@@ -886,6 +886,8 @@ tr.fm-selected { background: var(--primary-light); }
 }
 .hub-tab:hover { color: var(--primary); background: var(--primary-light); }
 .hub-tab.active { color: var(--primary); border-color: var(--primary); font-weight: 600; }
+button.hub-tab { border-width: 0 0 2px; border-style: solid; font-family: inherit; background-color: transparent; }
+button.hub-tab:hover { background-color: var(--primary-light); }
 
 /* ================= 概览(现代视觉) ================= */
 .dash-wrap .card-title { font-size: 14px; font-weight: 700; letter-spacing: -.01em; align-items: center; justify-content: flex-start; gap: 9px; }

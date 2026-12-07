@@ -483,7 +483,7 @@ func (s *Server) handleAppRuntimeAction(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if _, ok := appstore.NativeMySQLInstance(key); ok {
-		Fail(w, http.StatusBadRequest, "该操作不适用于原生 MySQL")
+		s.nativeMySQLRuntime(w, r, key, r.PathValue("action"))
 		return
 	}
 	action := r.PathValue("action")

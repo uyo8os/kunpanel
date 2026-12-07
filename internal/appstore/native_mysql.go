@@ -30,6 +30,9 @@ func refreshNativeMySQL(inst *Instance) {
 			inst.Params = make(map[string]string)
 		}
 		inst.Params["Version"] = version
+		if port, err := nativemysql.Port(); err == nil {
+			inst.Params["Port"] = strconv.Itoa(port)
+		}
 	}
 }
 

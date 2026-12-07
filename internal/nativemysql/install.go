@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -292,6 +291,7 @@ func Install(release Release, port int, password string, w io.Writer) error {
 	if err := writablePaths(o); err != nil {
 		return err
 	}
+	conf := configContents(release.Branch, port)
 	if _, err := os.Lstat(DataDir()); err == nil {
 		if Branch(Version()) != release.Branch {
 			return fmt.Errorf("面板保留着其他分支的 MySQL 数据，请选择原分支恢复后再迁移")
@@ -300,13 +300,31 @@ func Install(release Release, port int, password string, w io.Writer) error {
 		if err != nil || !bytes.Equal(stored, []byte("[client]\nuser=root\npassword="+option(password)+"\n")) {
 			return fmt.Errorf("检测到保留的 MySQL 数据，请使用该实例原有的 root 密码")
 		}
+		if _, err := Storage(); err != nil {
+			return fmt.Errorf("无法访问保留的 MySQL 数据目录：%w", err)
+		}
+		retained, err := ReadConfig()
+		if err != nil {
+			return err
+		}
+		settings, err := parseConfig(retained)
+		if err != nil {
+			return err
+		}
+		conf = editConfig(retained, settings, map[string]string{"port": strconv.Itoa(port)})
+		if _, err := validateConfig(conf, port); err != nil {
+			return err
+		}
+		if err := checkCandidate(conf); err != nil {
+			return err
+		}
 		fmt.Fprintln(w, "重新启用已保留的原生 MySQL 数据目录，当前版本", Version())
 	} else if !os.IsNotExist(err) {
 		return err
 	} else if err := installNew(release, port, password, o, w); err != nil {
 		return err
 	}
-	if err := util.AtomicWriteString(ConfigPath(), configContents(release.Branch, port), 0o644); err != nil {
+	if err := util.AtomicWriteString(ConfigPath(), conf, 0o644); err != nil {
 		return err
 	}
 	if err := writeUnit(); err != nil {
@@ -412,9 +430,16 @@ func Upgrade(release Release, port int, w io.Writer) error {
 	if !Installed() || Branch(current) != release.Branch || Branch(release.Version) != release.Branch || CompareVersions(release.Version, current) <= 0 {
 		return fmt.Errorf("请选择同一分支中比当前更新的 MySQL 版本")
 	}
-	conf, err := os.ReadFile(ConfigPath())
-	if err != nil || string(conf) != configContents(release.Branch, port) {
-		return fmt.Errorf("自动升级需要确认数据和日志路径，当前 my.cnf 已被修改，请先备份并处理自定义配置")
+	conf, err := ReadConfig()
+	if err != nil {
+		return err
+	}
+	if err := cloneSafeConfig(conf, port); err != nil {
+		return err
+	}
+	storage, err := Storage()
+	if err != nil {
+		return err
 	}
 	o, err := mysqlOwner(w)
 	if err != nil {
@@ -451,13 +476,8 @@ func Upgrade(release Release, port int, w io.Writer) error {
 		return cause
 	}
 	oldPrefix := versionDir(current)
-	oldData := filepath.Join(oldPrefix, "data")
-	if err := filepath.WalkDir(oldData, func(path string, entry fs.DirEntry, err error) error {
-		if err == nil && (entry.Type()&os.ModeSymlink != 0 || strings.HasSuffix(entry.Name(), ".isl")) {
-			return fmt.Errorf("数据目录中包含外部路径链接，无法安全复制: %s", path)
-		}
-		return err
-	}); err != nil {
+	oldData := storage.Data
+	if err := checkDataTree(oldData); err != nil {
 		return failed(err)
 	}
 	if err := testData(oldPrefix, trial, oldData, w, "", func(socket string) error {
@@ -467,7 +487,30 @@ func Upgrade(release Release, port int, w io.Writer) error {
 	}
 	fmt.Fprintln(w, "复制已停止的 MySQL 数据，测试候选版本")
 	newData := filepath.Join(target, "data")
-	if err := run(w, 40*time.Minute, "cp", "-a", "--reflink=auto", "--", oldData, newData); err != nil {
+	if info, err := os.Lstat(DataDir()); err != nil {
+		return failed(err)
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		parent := filepath.Dir(oldData)
+		if err := checkStorageParent(parent); err != nil {
+			return failed(err)
+		}
+		external, err := os.MkdirTemp(parent, "mysql-"+release.Version+"-")
+		if err != nil {
+			return failed(err)
+		}
+		defer func() {
+			if !keepCandidate {
+				_ = os.RemoveAll(external)
+			}
+		}()
+		if err := os.Symlink(external, newData); err != nil {
+			return failed(err)
+		}
+		newData = external
+	} else if err := os.Mkdir(newData, 0o700); err != nil {
+		return failed(err)
+	}
+	if err := copyData(w, oldData, newData); err != nil {
 		return failed(err)
 	}
 	if err := testData(target, trial, newData, w, "", nil); err != nil {

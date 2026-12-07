@@ -2666,7 +2666,8 @@ PAGES.apps = {
   appManagerDialog(key, instance, pageEl, template) {
     if (this.isNativePMA(instance)) return this.nativePMAManagerDialog(instance, pageEl);
     if (this.isNativeRedis(instance)) return this.nativeRedisManagerDialog(instance, pageEl);
-    if (this.isNativeMySQL(instance) || this.isNativePG(instance)) return this.nativeDatabaseManagerDialog(instance, pageEl);
+    if (this.isNativeMySQL(instance)) return this.nativeMySQLManagerDialog(instance, pageEl);
+    if (this.isNativePG(instance)) return this.nativeDatabaseManagerDialog(instance, pageEl);
     if (/^php[0-9]*$/.test(key) && instance && instance.install_mode === "native") {
       return this.nativePHPManagerDialog(key, instance, pageEl);
     }
@@ -3612,6 +3613,209 @@ PAGES.apps = {
       }
     };
     load();
+  },
+  nativeMySQLManagerDialog(instance, pageEl) {
+    var self = this;
+    var base = "/apps/instances/" + encodeURIComponent(instance.key) + "/runtime";
+    var tabs = {service:"服务", config:"配置文件", storage:"存储位置", port:"端口配置", status:"当前状态", tuning:"性能调整", log:"错误日志"};
+    var tab, seq = 0, timer, dirty, pending = false;
+    var m = modal({
+      title: "应用管理 · MySQL", width: 880,
+      body: '<div class="hub-tabs">' + Object.keys(tabs).map(function(key) {
+        return '<button type="button" class="hub-tab" data-mysql-tab="' + key + '">' + tabs[key] + '</button>';
+      }).join("") + '</div><div id="native-mysql-view"></div>',
+      footer: '<button class="btn btn-plain" data-act="close">关闭</button><button class="btn btn-primary" data-act="upgrade">检查版本 / 升级</button>',
+      onClose: function() { clearTimeout(timer); seq++; }
+    });
+    var view = qs("#native-mysql-view", m.el);
+    function row(label, value) {
+      return '<div class="am-info-row"><div class="am-info-label">' + esc(label) +
+        '</div><div class="am-info-val mono" style="overflow-wrap:anywhere">' + esc(String(value || "—")) + '</div></div>';
+    }
+    function runtime(action, body) {
+      return api(base + "/" + action, {method:"POST", body:body || {}});
+    }
+    async function confirmDiscard() {
+      return !dirty || !dirty() || await confirmDlg("有未保存的 MySQL 设置，确定放弃吗？", {danger:true});
+    }
+    m.setVeto(function() {
+      if (!dirty || !dirty()) return false;
+      confirmDiscard().then(function(ok) { if (ok) m.doClose(); });
+      return true;
+    });
+    qs('[data-act="close"]', m.el).onclick = m.close;
+    qs('[data-act="upgrade"]', m.el).onclick = async function() {
+      if (!(await confirmDiscard())) return;
+      m.doClose();
+      self.installNativeMySQLDialog(pageEl, instance);
+    };
+    async function save(action, body, button, prompt, id) {
+      if (pending || !(await confirmDlg(prompt, {danger:true})) || id !== seq) return;
+      pending = true;
+      button.disabled = true;
+      try {
+        var task = await runtime(action, body);
+        taskModal(task.task_id, function(status) {
+          if (status === "success" && id === seq) openTab(tab);
+        });
+      } catch (e) {
+        if (id === seq) toast(e.message, "error");
+      } finally {
+        if (id === seq) button.disabled = false;
+        pending = false;
+      }
+    }
+    function form(title, content, label) {
+      view.innerHTML = '<form id="native-mysql-form"><p class="help">' + title + '</p>' +
+        content + '<button type="submit" class="btn btn-primary btn-sm">' + label + '</button></form>';
+      return qs("#native-mysql-form", view);
+    }
+    function pollStatus(id) {
+      var previous;
+      async function poll() {
+        if (seq !== id || !view.isConnected) return;
+        try {
+          var data = await runtime("status");
+          if (seq !== id) return;
+          var c = data.counters, earlier = previous && previous.counters;
+          var elapsed = previous && c.uptime >= earlier.uptime ? (data.sampled_at - previous.sampled_at) / 1000 : 0;
+          function rate(keys) {
+            if (elapsed <= 0 || keys.some(function(key) { return c[key] == null || earlier[key] == null || c[key] < earlier[key]; })) return "—";
+            return (keys.reduce(function(sum, key) { return sum + c[key] - earlier[key]; }, 0) / elapsed).toFixed(1);
+          }
+          function number(key) { return c[key] == null ? "—" : c[key].toLocaleString(); }
+          function ratio(part, total) {
+            return Number.isFinite(part) && total > 0 ? (Math.max(0, part) * 100 / total).toFixed(2) + "%" : "—";
+          }
+          var metrics = [
+            ["启动时间", c.uptime == null ? "—" : new Date(data.sampled_at - c.uptime * 1000).toLocaleString()],
+            ["运行时长", c.uptime == null ? "—" : fmtUptime(c.uptime)],
+            ["总连接次数", number("connections")], ["累计发送", fmtBytes(c.bytes_sent)], ["累计接收", fmtBytes(c.bytes_received)],
+            ["每秒查询", rate(["questions"])], ["每秒显式提交与回滚", rate(["com_commit","com_rollback"])],
+            ["已连接 / 峰值", number("threads_connected") + " / " + number("max_used_connections")],
+            ["运行中的线程", number("threads_running")]
+          ];
+          var details = [
+            ["线程缓存命中率", ratio(c.connections - c.threads_created, c.connections)],
+            ["MyISAM 键缓存命中率", ratio(c.key_read_requests - c.key_reads, c.key_read_requests)],
+            ["InnoDB 缓冲池命中率", ratio(c.innodb_buffer_pool_read_requests - c.innodb_buffer_pool_reads, c.innodb_buffer_pool_read_requests)],
+            ["磁盘临时表比例", ratio(c.created_tmp_disk_tables, c.created_tmp_tables)],
+            ["已打开的表", number("open_tables")], ["首表全扫描次数", number("select_scan")],
+            ["无索引 JOIN 次数", number("select_full_join")], ["排序合并次数", number("sort_merge_passes")]
+          ];
+          if (c.qcache_hits != null) details.push(["查询缓存命中率", ratio(c.qcache_hits, c.qcache_hits + c.com_select)]);
+          view.innerHTML = '<div class="am-status-grid">' + metrics.map(function(metric) {
+            return '<div class="am-st-cell"><b>' + esc(String(metric[1])) + '</b><span>' + metric[0] + '</span></div>';
+          }).join("") + '</div><p class="help">每 4 秒刷新' +
+            (data.binlog_file ? ' · Binlog ' + esc(data.binlog_file) + ' · 位置 ' + esc(data.binlog_position || "—") : '') +
+            '</p><div class="table-scroll"><table class="table"><thead><tr><th>指标</th><th>当前值</th></tr></thead><tbody>' +
+            details.map(function(item) { return '<tr><td>' + esc(item[0]) + '</td><td>' + esc(item[1]) + '</td></tr>'; }).join("") +
+            '</tbody></table></div>';
+          previous = data;
+        } catch (e) {
+          if (seq !== id) return;
+          previous = null;
+          view.innerHTML = emptyState("warn", "暂时无法读取 MySQL 状态", e.message);
+        }
+        if (seq === id && view.isConnected) timer = setTimeout(poll, 4000);
+      }
+      poll();
+    }
+    async function openTab(next) {
+      clearTimeout(timer);
+      tab = next;
+      dirty = null;
+      var id = ++seq;
+      qsa("[data-mysql-tab]", m.el).forEach(function(el) {
+        var active = el.dataset.mysqlTab === tab;
+        el.classList.toggle("active", active);
+        el.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+      view.innerHTML = '<div class="boot-loading" style="height:60px"><div class="spinner"></div></div>';
+      if (tab === "status") { pollStatus(id); return; }
+      try {
+        if (tab === "service" || tab === "port") {
+          var info = await api(base);
+          if (id !== seq) return;
+          if (tab === "service") {
+            var state = {running:"运行中", exited:"已停止", missing:"安装异常"}[info.status];
+            view.innerHTML = row("版本", info.version) + row("服务状态", state) +
+              row("本机连接", "127.0.0.1:" + info.port) + row("Unix Socket", info.socket) +
+              '<a class="btn btn-primary btn-sm" href="#/databases" id="native-mysql-db-link">数据库管理</a>';
+            qs("#native-mysql-db-link", view).onclick = function() { PAGES.databases.tab = {key:instance.key}; m.doClose(); };
+          } else {
+            var portForm = form("MySQL 监听 127.0.0.1。改端口后，使用 TCP 的应用需要更新连接配置。",
+              '<div class="form-item"><label for="mysql-new-port">本机端口</label><input class="input mono" id="mysql-new-port" name="port" required type="number" min="1" max="65535" value="' + esc(String(info.port || "")) + '"></div>', "保存端口");
+            portForm.onsubmit = function(e) {
+              e.preventDefault();
+              var port = Number(portForm.elements.port.value);
+              if (port === Number(info.port)) { toast("端口未修改"); return; }
+              save("port-save", {port:port}, e.submitter, "变更端口会中断现有连接。确定应用新端口吗？", id);
+            };
+          }
+          return;
+        }
+        var action = {config:"conf-get", storage:"storage", tuning:"performance-get", log:"errorlog"}[tab];
+        var data = await runtime(action);
+        if (id !== seq) return;
+        if (tab === "config") {
+          var configForm = form(esc(data.path) + " · 编辑 [mysqld] 中的选项。端口和数据目录有专用设置页。",
+            '<div class="form-item"><label for="mysql-config-editor">my.cnf</label><textarea class="textarea mono" id="mysql-config-editor" name="content" rows="18" spellcheck="false"></textarea></div>', "保存配置");
+          configForm.elements.content.value = data.content;
+          dirty = function() { return configForm.elements.content.value !== data.content; };
+          configForm.onsubmit = function(e) {
+            e.preventDefault();
+            if (!dirty()) { toast("配置未修改"); return; }
+            save("conf-save", {content:configForm.elements.content.value}, e.submitter, "保存配置会重启运行中的 MySQL。确定继续吗？", id);
+          };
+        } else if (tab === "storage") {
+          var storageForm = form("迁移会暂停数据库并复制数据。启动校验通过后使用新目录，原数据会保留。",
+            row("数据目录",data.data) + row("配置文件",data.config) + row("错误日志",data.error_log) +
+            '<div class="form-item"><label for="mysql-storage-path">新数据目录</label><input class="input mono" id="mysql-storage-path" name="destination" required placeholder="/mnt/database/mysql"><div class="help">填写尚未创建的绝对路径，上级目录须已存在且由 root 管理。</div></div>', "迁移数据");
+          storageForm.onsubmit = function(e) {
+            e.preventDefault();
+            var destination = storageForm.elements.destination.value.trim();
+            if (!destination) return;
+            save("storage-move", {destination:destination}, e.submitter, "迁移到 " + destination + "？复制期间 MySQL 会暂停服务。", id);
+          };
+        } else if (tab === "tuning") {
+          var tuneForm = form("大小可用 K、M、G，清空可恢复默认值。运行中的服务会重启。",
+            '<div class="form-grid">' + data.map(function(field) {
+              var name = esc(field.name);
+              return '<div class="form-item"><label for="mysql-tune-' + name + '">' + esc(field.label) + ' <small class="mono">' + name + '</small></label>' +
+                '<input class="input mono" id="mysql-tune-' + name + '" name="' + name + '" placeholder="' + esc(field.running || "服务器默认值") + '">' +
+                (field.running ? '<div class="help">当前生效 ' + esc(field.kind === "size" ? fmtBytes(Number(field.running)) : field.running) + '</div>' : '') + '</div>';
+            }).join("") + '</div>', "保存参数");
+          data.forEach(function(field) { tuneForm.elements[field.name].value = field.value; });
+          function changes() {
+            var values = {};
+            data.forEach(function(field) {
+              var value = tuneForm.elements[field.name].value.trim();
+              if (value !== field.value) values[field.name] = value;
+            });
+            return values;
+          }
+          dirty = function() { return Object.keys(changes()).length > 0; };
+          tuneForm.onsubmit = function(e) {
+            e.preventDefault();
+            if (!dirty()) { toast("参数未修改"); return; }
+            save("performance-save", {settings:changes()}, e.submitter, "保存参数会重启运行中的 MySQL。确定继续吗？", id);
+          };
+        } else {
+          view.innerHTML = '<div class="settings-section-title">最近 150 行</div><p class="help mono">' + esc(data.path) +
+            '</p><pre class="am-raw">' + esc(data.content || "（空）") + '</pre><button type="button" class="btn btn-plain btn-sm" id="mysql-log-refresh">刷新</button>';
+          qs("#mysql-log-refresh", view).onclick = function() { openTab("log"); };
+        }
+      } catch (e) {
+        if (id === seq) view.innerHTML = emptyState("warn", "加载失败", e.message);
+      }
+    }
+    qsa("[data-mysql-tab]", m.el).forEach(function(el) {
+      el.onclick = async function() {
+        if (el.dataset.mysqlTab !== tab && await confirmDiscard() && el.isConnected) openTab(el.dataset.mysqlTab);
+      };
+    });
+    openTab("service");
   },
   nativeDatabaseManagerDialog(instance, pageEl) {
     var self = this;

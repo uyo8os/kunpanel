@@ -122,6 +122,10 @@ func nativeNginxTail(path string, n int) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	return logFileTail(f, n)
+}
+
+func logFileTail(f *os.File, n int) (string, error) {
 	// Limit I/O and memory even for very large logs.
 	st, err := f.Stat()
 	if err != nil {
