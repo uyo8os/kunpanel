@@ -84,10 +84,13 @@ func TestVersionSelectWhitelist(t *testing.T) {
 	}
 }
 
-// 2c. 全应用模板兼容性:每个应用用默认参数与恶意参数渲染 compose
+// 2c. Docker Compose 模板兼容性:用默认参数与恶意参数渲染 compose
 //     必须无 panic、包含 image 行、且注入内容不得产生新的顶层结构
 func TestAllTemplatesRenderCompat(t *testing.T) {
 	for _, tpl := range appstore.Templates() {
+		if tpl.ComposeFrom == nil {
+			continue // 仅原生安装的应用没有 Compose 渲染器。
+		}
 		params := map[string]string{}
 		for _, p := range tpl.Params {
 			params[p.Key] = p.Default
