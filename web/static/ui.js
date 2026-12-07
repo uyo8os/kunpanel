@@ -274,6 +274,78 @@ document.addEventListener(
   true
 );
 
+function currentPasswordField() {
+  return '<div class="form-item" data-current-password><label for="current-password">当前密码</label>' +
+    '<div class="db-secret-field"><input class="input mono" id="current-password" type="password" ' +
+    'placeholder="••••••••" autocomplete="off" readonly>' +
+    '<button type="button" class="btn btn-plain" data-password-show>显示</button>' +
+    '<button type="button" class="btn btn-plain" data-password-copy disabled>复制</button></div>' +
+    '<div class="help" role="status"></div></div>';
+}
+
+function bindCurrentPassword(field, load, unavailable) {
+  const input = qs("input", field);
+  const reveal = qs("[data-password-show]", field);
+  const copy = qs("[data-password-copy]", field);
+  const message = qs('[role="status"]', field);
+  let revision = 0;
+  function hide() {
+    revision++;
+    input.value = "";
+    input.type = "password";
+    reveal.textContent = "显示";
+    reveal.disabled = false;
+    copy.disabled = true;
+    message.textContent = "";
+  }
+  reveal.onclick = async function() {
+    if (input.type === "text") { hide(); return; }
+    const request = ++revision;
+    reveal.disabled = true;
+    message.textContent = "";
+    try {
+      const data = await load();
+      if (request !== revision || !field.isConnected) return;
+      if (!data.password) {
+        message.textContent = unavailable;
+        return;
+      }
+      input.value = data.password;
+      input.type = "text";
+      reveal.textContent = "隐藏";
+      copy.disabled = false;
+    } catch (e) {
+      if (request === revision && field.isConnected) message.textContent = e.message;
+    } finally {
+      if (request === revision) reveal.disabled = false;
+    }
+  };
+  copy.onclick = async function() {
+    try {
+      await copyInputValue(input);
+      toast("已复制");
+    } catch (e) {
+      toast("请选中文本后手动复制", "error");
+    }
+  };
+  return hide;
+}
+
+async function copyInputValue(input) {
+  if (navigator.clipboard) {
+    await navigator.clipboard.writeText(input.value);
+    return;
+  }
+  const previousType = input.type;
+  try {
+    input.type = "text";
+    input.select();
+    if (!document.execCommand("copy")) throw new Error();
+  } finally {
+    input.type = previousType;
+  }
+}
+
 function toast(msg, type = "success", ms = 2600, onclick) {
   clearBusyBtns();
   const wrap = qs("#toast-wrap");

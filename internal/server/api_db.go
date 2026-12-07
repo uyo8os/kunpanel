@@ -166,6 +166,16 @@ func (s *Server) handleDbSelect(w http.ResponseWriter, r *http.Request) {
 	OK(w, result)
 }
 
+func (s *Server) handleDbRootPasswordGet(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	password, err := dbmgr.MySQLRootPassword(r.PathValue("key"))
+	if err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	OK(w, map[string]string{"password": password})
+}
+
 // handleDbRootPassword 修改 MySQL/MariaDB root 密码
 func (s *Server) handleDbRootPassword(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")

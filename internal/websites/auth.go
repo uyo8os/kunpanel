@@ -194,7 +194,7 @@ func hotlinkConfLines(s *Site) string {
 }
 
 // SetSiteExtras 保存 HTTPS 增强与默认文档(HTTP2/HSTS/自定义 index/静态缓存)
-func SetSiteExtras(id string, http2, hsts bool, indexFiles string, browserCache bool, rateLimit int, maintenance, secHeaders bool) error {
+func SetSiteExtras(id string, http2, hsts bool, indexFiles *string, browserCache bool, rateLimit int, maintenance, secHeaders bool) error {
 	mu.Lock()
 	load()
 	var site *Site
@@ -208,23 +208,19 @@ func SetSiteExtras(id string, http2, hsts bool, indexFiles string, browserCache 
 		mu.Unlock()
 		return fmt.Errorf("站点不存在")
 	}
-	// index 只允许安全字符(字母数字/点/横杠/空格),防指令注入
-	idx := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == ' ' {
-			return r
+	if indexFiles != nil {
+		idx, err := normalizeSiteIndex(*indexFiles)
+		if err != nil {
+			mu.Unlock()
+			return err
 		}
-		return -1
-	}, indexFiles)), " ")
-	if len(idx) > 200 {
-		mu.Unlock()
-		return fmt.Errorf("默认文档列表过长")
+		site.IndexFiles = idx
 	}
 	if hsts && site.SslCertID == "" {
 		hsts = false // 未启用 HTTPS 时 HSTS 无意义
 	}
 	site.HTTP2 = http2 && site.SslCertID != ""
 	site.HSTS = hsts
-	site.IndexFiles = idx
 	site.BrowserCache = browserCache
 	if rateLimit < 0 {
 		rateLimit = 0

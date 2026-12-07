@@ -48,7 +48,7 @@ func bindSitePHP(site *Site, key string) error {
 		if err != nil {
 			return fmt.Errorf("PHP 运行时版本无效: %w", err)
 		}
-		if err := checkExistingNativePHPSiteDirectory(site.Root); err != nil {
+		if err := checkExistingNativePHPSiteDirectory(siteDocumentRoot(*site)); err != nil {
 			return err
 		}
 		if err := checkNativeNginxSocketAccess(nativephp.Socket(minor)); err != nil {
@@ -68,7 +68,7 @@ func bindSitePHP(site *Site, key string) error {
 				site.PhpKey = key
 				site.PHPMode = ""
 				site.FpmPass = ""
-				site.ProxyTo = PhpUpstreamFor(key, filepath.Base(site.Root))
+				site.ProxyTo = PhpUpstreamFor(key, dockerPHPPath(site.Root))
 				return nil
 			}
 		}
@@ -78,7 +78,7 @@ func bindSitePHP(site *Site, key string) error {
 	site.PhpKey = key
 	site.PHPMode = ""
 	site.FpmPass = ""
-	site.ProxyTo = PhpUpstreamFor(key, filepath.Base(site.Root))
+	site.ProxyTo = PhpUpstreamFor(key, dockerPHPPath(site.Root))
 	return nil
 }
 

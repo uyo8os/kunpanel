@@ -1185,17 +1185,22 @@ PAGES.websites = {
   },
   settingsDialog(s, el) {
     var self = this;
+    var directoryChanged = false;
     var m = modal({
-      title: "网站设置 · " + s.alias, width: 700,
+      title: "网站设置 · " + s.alias, width: 880,
       body: '<div class="hub-tabs" style="margin-bottom:14px">' +
         '<div class="hub-tab active" data-t="base">基本</div>' +
+        '<div class="hub-tab" data-t="directory">网站目录</div>' +
+        '<div class="hub-tab" data-t="index">默认文档</div>' +
         '<div class="hub-tab" data-t="conf">配置文件</div>' +
         '<div class="hub-tab" data-t="auth">密码访问</div>' +
         '<div class="hub-tab" data-t="hotlink">防护与缓存</div>' +
         '<div class="hub-tab" data-t="rewrite">伪静态</div>' +
-        '<div class="hub-tab" data-t="subs">子域名</div></div>' +
+        '<div class="hub-tab" data-t="subs">子域名</div>' +
+        '<div class="hub-tab" data-t="logs">网站日志</div></div>' +
         '<div id="ws-body"></div>',
       footer: '<button class="btn btn-plain" data-act="close">关 闭</button>',
+      onClose: function() { if (directoryChanged) self.render(el); },
     });
     qs('[data-act="close"]', m.el).onclick = m.close;
     var body = qs("#ws-body", m.el);
@@ -1256,11 +1261,101 @@ PAGES.websites = {
     }
     function render() {
       if (cur === "base") return renderBase();
+      if (cur === "directory" || cur === "index") return loadSiteOptions(cur);
+      if (cur === "logs") return renderSiteLogs();
       if (cur === "conf") return renderConf();
       if (cur === "hotlink") return renderHotlink();
       if (cur === "rewrite") return renderRewrite();
       if (cur === "subs") return renderSubs();
       renderAuth();
+    }
+    async function loadSiteOptions(tab) {
+      body.innerHTML = '<div class="boot-loading" style="height:80px"><div class="spinner"></div></div>';
+      var loading = body.firstElementChild;
+      try {
+        var data = await api("/websites/" + s.id + "/settings");
+        if (loading.isConnected) renderSiteOptions(tab, data);
+      } catch (e) {
+        if (loading.isConnected) loading.textContent = e.message;
+      }
+    }
+    function renderSiteOptions(tab, data) {
+      var isDirectory = tab === "directory";
+      if (!isDirectory && !data.has_index) {
+        body.innerHTML = '<p class="help">该站点的默认文档由上游服务设置。</p>';
+        return;
+      }
+      body.innerHTML = '<form id="ws-options">' + (isDirectory
+        ? '<div class="form-item"><label for="ws-root">网站目录</label>' +
+          '<input class="input mono" id="ws-root" required value="' + esc(data.root) + '">' +
+          '<div class="help">填写服务器上已存在的绝对路径，文件会留在原位置。</div></div>' +
+          (data.has_run_dir
+            ? '<div class="form-item"><label for="ws-run-dir">运行目录</label>' +
+              '<input class="input mono" id="ws-run-dir" value="' + esc(data.run_dir) + '" placeholder="例如 public">' +
+              '<div class="help">填写相对于网站目录的子目录。留空直接使用网站目录。此设置仅作用于主站。</div></div>' +
+              '<p class="help">当前运行路径 <code>' + esc(data.document_root) + '</code></p>'
+            : '<p class="help">反向代理的网站目录用于证书验证，页面内容由上游服务提供。</p>')
+        : '<div class="form-item"><label for="ws-index">首页文件</label>' +
+          '<textarea class="textarea mono" id="ws-index" rows="5" spellcheck="false">' +
+          esc(data.index_files.split(/\s+/).join("\n")) + '</textarea>' +
+          '<div class="help">每行填写一个文件名，Nginx 按顺序查找。留空使用默认顺序 <code>' +
+          esc(data.default_index) + '</code>。</div></div>') +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+        '<button class="btn btn-primary btn-sm" type="submit">' + I("edit") + ' 保存并生效</button>' +
+        (isDirectory ? '<a class="btn btn-plain btn-sm" href="#/files?path=' +
+          esc(encodeURIComponent(data.document_root)) + '&amp;from=%23%2Fwebsites">' + I("folder") + ' 打开文件管理</a>' : '') +
+        '</div></form>';
+      var form = qs("#ws-options", body);
+      form.onsubmit = async function(event) {
+        event.preventDefault();
+        var button = qs('[type="submit"]', form);
+        var runDir = qs("#ws-run-dir", form);
+        var payload = isDirectory
+          ? { root: qs("#ws-root", form).value, run_dir: runDir ? runDir.value : "" }
+          : { index_files: qs("#ws-index", form).value };
+        button.disabled = true;
+        try {
+          var updated = await api("/websites/" + s.id + "/" + tab, { method: "POST", body: payload });
+          directoryChanged = directoryChanged || updated.root !== s.root;
+          s.root = updated.root;
+          s.run_dir = updated.run_dir;
+          s.index_files = updated.index_files;
+          toast(isDirectory ? "网站目录已保存" : "默认文档已保存");
+          if (form.isConnected) renderSiteOptions(tab, updated);
+        } catch (e) {
+          toast(e.message, "error", 8000);
+        } finally {
+          button.disabled = false;
+        }
+      };
+    }
+    function renderSiteLogs() {
+      body.innerHTML = '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+        '<select class="select" id="ws-log-type" aria-label="日志类型" style="width:auto">' +
+        '<option value="access">访问日志</option><option value="error">错误日志</option></select>' +
+        '<button type="button" class="btn btn-plain btn-sm" id="ws-log-refresh">' + I("refresh") + ' 刷新</button></div>' +
+        '<p class="help mono" id="ws-log-path" style="overflow-wrap:anywhere"></p>' +
+        '<pre class="am-raw" id="ws-log-content" tabindex="0" style="max-height:45vh"></pre>';
+      var type = qs("#ws-log-type", body);
+      var path = qs("#ws-log-path", body);
+      var content = qs("#ws-log-content", body);
+      var request = 0;
+      async function refresh() {
+        var current = ++request;
+        path.textContent = "";
+        content.textContent = "加载中…";
+        try {
+          var data = await api("/websites/" + s.id + "/logs?type=" + type.value);
+          if (current !== request || !content.isConnected) return;
+          path.textContent = data.path ? data.path + "（最近 300 行）" : "";
+          content.textContent = data.disabled ? "当前配置已关闭此日志。" : (data.content || "暂无日志");
+          content.scrollTop = content.scrollHeight;
+        } catch (e) {
+          if (current === request && content.isConnected) content.textContent = e.message;
+        }
+      }
+      type.onchange = qs("#ws-log-refresh", body).onclick = refresh;
+      refresh();
     }
     function renderSubs() {
       body.innerHTML = '<div id="ws-subs"><div class="boot-loading" style="height:80px"><div class="spinner"></div></div></div>';
@@ -1368,7 +1463,6 @@ PAGES.websites = {
           }});
           await api("/websites/" + s.id + "/extras", { method: "POST", body: {
             http2: !!s.http2, hsts: !!s.hsts,
-            index_files: s.index_files || "",
             browser_cache: qs("#ws-bc-on", body).checked,
             rate_limit: qs("#ws-rl-on", body).checked ? (parseInt(qs("#ws-rl-val", body).value) || 0) : 0,
             maintenance: qs("#ws-maint-on", body).checked,
@@ -1389,6 +1483,7 @@ PAGES.websites = {
       if (s.type === "proxy") {
         try { upstreamsText = (await api("/websites/" + s.id + "/upstreams")).content || ""; } catch (e) {}
       }
+      if (cur !== "base" || !body.isConnected) return;
       body.innerHTML = '<div class="form-item"><label>域名(每行一个)</label>' +
         '<textarea class="textarea mono" id="ws-domains" rows="3">' + esc(s.domain.split(" ").join("\n")) + "</textarea>" +
         '<div class="help">修改后自动重载 Nginx 生效;请确保域名已解析到本服务器</div></div>' +
@@ -1413,9 +1508,6 @@ PAGES.websites = {
             '<div class="help">仅用于 PHP 容器的反向代理；原生 PHP-FPM 使用原始请求头。</div></div>'
           : "") +
         '<div class="form-item"><label>监听端口</label><input class="input" id="ws-port" type="number" value="' + (s.port || 80) + '" style="max-width:180px"></div>' +
-        (s.type === "static"
-          ? '<div class="form-item"><label>默认文档</label><input class="input mono" id="ws-index" value="' + esc(s.index_files || "index.html index.htm") + '" style="max-width:420px"><div class="help">按顺序匹配,空格分隔,如 index.html index.htm default.html</div></div>'
-          : "") +
         '<div class="form-item"><label>备注</label><input class="input" id="ws-remark" value="' + esc(s.remark || "") + '"></div>' +
         '<button class="btn btn-primary btn-sm" id="ws-base-save">' + I("edit") + " 保存并生效</button>";
       if (s.type === "php") {
@@ -1508,12 +1600,6 @@ PAGES.websites = {
           }
           if (s.type === "proxy") {
             await api("/websites/" + s.id + "/upstreams", { method: "POST", body: { content: qs("#ws-upstreams", body) ? qs("#ws-upstreams", body).value : "" } });
-          }
-          if (s.type === "static") {
-            await api("/websites/" + s.id + "/extras", { method: "POST", body: {
-              http2: !!s.http2, hsts: !!s.hsts,
-              index_files: qs("#ws-index", body).value.trim(),
-            }});
           }
           toast("网站设置已保存并生效");
           m.close();
@@ -4543,20 +4629,31 @@ PAGES.databases = {
     if (pmaBtn) pmaBtn.onclick = function() { PAGES.apps.openNativePMA(activeDB.key); };
     var pwdBtn = qs("#db-rootpwd", el);
     if (pwdBtn) pwdBtn.onclick = function() {
-      var instName = typeNames[self.tab.key] || self.tab.key;
+      var key = activeDB.key;
+      var instName = typeNames[key] || key;
+      var rootPasswordPath = "/db/" + encodeURIComponent(key) + "/root-password";
+      var canViewPassword = key === "mysql" || key === "mysql-native";
+      var hidePassword;
       var pm = modal({
-        title: "修改 " + adminRole + " 密码 · " + instName, width: 460,
-        body: '<div class="form-item required"><label>新密码</label><input class="input" type="password" id="db-pwd1" placeholder="至少 6 位"><div class="help">使用此账号连接数据库的应用需更新密码。</div></div>' +
+        title: (canViewPassword ? "" : "修改 ") + adminRole + " 密码 · " + instName, width: 460,
+        body: (canViewPassword ? currentPasswordField() : "") +
+          '<div class="form-item required"><label>新密码</label><input class="input" type="password" id="db-pwd1" placeholder="至少 6 位"><div class="help">使用此账号连接数据库的应用需更新密码。</div></div>' +
           '<div class="form-item required"><label>确认新密码</label><input class="input" type="password" id="db-pwd2"></div>',
         footer: '<button class="btn btn-plain" data-act="no">取 消</button><button class="btn btn-primary" data-act="yes">确认修改</button>',
+        onClose: function() { if (hidePassword) hidePassword(); }
       });
+      if (canViewPassword) {
+        hidePassword = bindCurrentPassword(qs("[data-current-password]",pm.el),
+          function() { return api(rootPasswordPath); }, "面板未保存此实例的 root 密码。");
+      }
       qs('[data-act="no"]', pm.el).onclick = pm.close;
       qs('[data-act="yes"]', pm.el).onclick = async function() {
         var p1 = qs("#db-pwd1", pm.el).value, p2 = qs("#db-pwd2", pm.el).value;
         if (p1.length < 6) { toast("新密码至少 6 位", "error"); return; }
         if (p1 !== p2) { toast("两次输入的密码不一致", "error"); return; }
         try {
-          await api("/db/" + self.tab.key + "/root-password", { method: "POST", body: { new_password: p1 } });
+          if (hidePassword) hidePassword();
+          await api(rootPasswordPath, { method: "POST", body: { new_password: p1 } });
           toast(adminRole + " 密码已修改");
           pm.close();
         } catch (e) { toast(e.message, "error", 6000); }
@@ -4654,15 +4751,7 @@ PAGES.databases = {
       button.onclick = async function() {
         var input = qs("#dbconn-" + button.dataset.copy, m.el);
         try {
-          if (navigator.clipboard) await navigator.clipboard.writeText(input.value);
-          else {
-            var previousType = input.type;
-            input.type = "text";
-            input.select();
-            var copied = document.execCommand("copy");
-            input.type = previousType;
-            if (!copied) throw new Error();
-          }
+          await copyInputValue(input);
           toast("已复制");
         } catch (e) { toast("请选中文本后手动复制", "error"); }
       };

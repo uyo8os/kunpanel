@@ -114,7 +114,20 @@ func invalidateDBCount(key string) {
 	dbCountMu.Unlock()
 }
 
-// passwordFor 从应用实例参数里读取 root 密码(面板自己保存的,不返回给前端)
+func MySQLRootPassword(key string) (string, error) {
+	if !appstore.IsMySQLKey(key) {
+		return "", fmt.Errorf("该实例不是 MySQL")
+	}
+	if isNativeMySQL(key) {
+		return nativemysql.RootPassword()
+	}
+	if key == appstore.ParallelMySQLKey {
+		return "", fmt.Errorf("原生 MySQL 未安装")
+	}
+	return passwordFor(key)
+}
+
+// passwordFor 从应用实例参数里读取旧容器实例的 root 密码。
 func passwordFor(key string) (string, error) {
 	list, _ := appstore.List()
 	for _, inst := range list {

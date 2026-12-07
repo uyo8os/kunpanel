@@ -192,6 +192,28 @@ func credentials(path, password string) error {
 	return util.AtomicWriteString(path, "[client]\nuser=root\npassword="+option(password)+"\n", 0o600)
 }
 
+func RootPassword() (string, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	return readRootPassword()
+}
+
+func readRootPassword() (string, error) {
+	data, err := os.ReadFile(credentialPath())
+	if err != nil {
+		return "", fmt.Errorf("无法读取 MySQL 客户端凭据: %w", err)
+	}
+	value, ok := strings.CutPrefix(string(data), "[client]\nuser=root\npassword=")
+	if !ok {
+		return "", fmt.Errorf("MySQL 客户端凭据格式无效")
+	}
+	password, err := strconv.Unquote(strings.TrimSpace(value))
+	if err != nil || password == "" {
+		return "", fmt.Errorf("MySQL 客户端凭据格式无效")
+	}
+	return password, nil
+}
+
 func alterPassword(ctx context.Context, defaults, newPassword string) error {
 	cmd := client(ctx, Prefix(), Socket(), defaults, "mysql", "--batch", "--binary-mode", "--local-infile=0")
 	cmd.Stdin = strings.NewReader(passwordSQL(newPassword))
@@ -211,13 +233,9 @@ func ChangePassword(password string) error {
 	if Status() != "running" {
 		return fmt.Errorf("原生 MySQL 未运行")
 	}
-	previous, err := os.ReadFile(credentialPath())
+	current, err := readRootPassword()
 	if err != nil {
 		return err
-	}
-	current, err := strconv.Unquote(strings.TrimSpace(strings.TrimPrefix(string(previous), "[client]\nuser=root\npassword=")))
-	if err != nil {
-		return fmt.Errorf("无法读取原有 MySQL 客户端凭据")
 	}
 	file, err := os.CreateTemp(root(), ".mysql-credentials-")
 	if err != nil {

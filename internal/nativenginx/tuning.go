@@ -43,6 +43,8 @@ var (
 type configDirective struct {
 	scope, name string
 	start, end  int
+	parent      int
+	block       bool
 	spans       [][2]int
 }
 
@@ -50,6 +52,7 @@ type configDirective struct {
 // quoted strings and unrelated blocks in place.
 func configDirectives(conf string, rootScope string) ([]configDirective, error) {
 	scopes := []string{rootScope}
+	parents := []int{-1}
 	var words [][2]int
 	var directives []configDirective
 	for i := 0; i < len(conf); {
@@ -69,17 +72,20 @@ func configDirectives(conf string, rootScope string) ([]configDirective, error) 
 					return nil, fmt.Errorf("无法识别 Nginx 指令")
 				}
 				name := conf[words[0][0]:words[0][1]]
+				parent := parents[len(parents)-1]
 				if conf[i] == '{' {
-					directives = append(directives, configDirective{scope: scope, name: name, start: i, end: i})
+					parents = append(parents, len(directives))
+					directives = append(directives, configDirective{scope: scope, name: name, start: i, end: i, parent: parent, block: true, spans: words[1:]})
 					scopes = append(scopes, name)
 				} else {
-					directives = append(directives, configDirective{scope: scope, name: name, start: words[0][0], end: i, spans: words[1:]})
+					directives = append(directives, configDirective{scope: scope, name: name, start: words[0][0], end: i, parent: parent, spans: words[1:]})
 				}
 			case '}':
 				if len(scopes) == 1 || len(words) != 0 {
 					return nil, fmt.Errorf("无法识别 Nginx 配置块")
 				}
 				scopes = scopes[:len(scopes)-1]
+				parents = parents[:len(parents)-1]
 			}
 			words = nil
 			i++
@@ -161,7 +167,7 @@ func Performance(main, gzip string) ([]PerformanceField, error) {
 			source, scopeDirectives = gzip, legacy
 		}
 		for _, d := range scopeDirectives {
-			if d.scope == option.scope && d.name == option.Name && len(d.spans) > 0 {
+			if !d.block && d.scope == option.scope && d.name == option.Name && len(d.spans) > 0 {
 				field.Value = directiveValue(source, d)
 				break
 			}
@@ -198,7 +204,7 @@ func tuneConfig(conf, rootScope string, values map[string]string) (string, error
 		}
 		var found *configDirective
 		for i := range directives {
-			if d := &directives[i]; d.scope == option.scope && d.name == option.Name && len(d.spans) > 0 {
+			if d := &directives[i]; !d.block && d.scope == option.scope && d.name == option.Name && len(d.spans) > 0 {
 				if found != nil {
 					return "", fmt.Errorf("配置存在重复指令 %s", option.Name)
 				}
@@ -241,7 +247,7 @@ func tuneConfig(conf, rootScope string, values map[string]string) (string, error
 		}
 		found := false
 		for _, d := range directives {
-			if d.scope == rootScope && d.name == scope && d.start == d.end {
+			if d.block && d.scope == rootScope && d.name == scope {
 				edits = append(edits, configEdit{d.start + 1, d.start + 1, "\n    " + strings.Join(lines, "\n    ") + "\n"})
 				found = true
 				break
@@ -309,7 +315,7 @@ func WithStatusServer(conf string) (string, error) {
 		return "", err
 	}
 	for _, d := range directives {
-		if d.scope == "" && d.name == "http" && d.start == d.end {
+		if d.block && d.scope == "" && d.name == "http" {
 			block := "\n    # KunPanel: Nginx load status\n    server {\n" +
 				"        listen " + listener + ";\n        server_name localhost;\n" +
 				"        location = /nginx_status {\n            stub_status;\n            access_log off;\n        }\n    }\n"

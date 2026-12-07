@@ -124,6 +124,10 @@ func (s *Server) registerAPI() {
 	m.Handle("POST /api/v1/websites/{id}/domains", wrap(http.HandlerFunc(s.handleSiteDomains)))
 	m.Handle("GET /api/v1/websites/{id}/conf", wrap(http.HandlerFunc(s.handleSiteConfGet)))
 	m.Handle("POST /api/v1/websites/{id}/conf", wrap(http.HandlerFunc(s.handleSiteConfSave)))
+	m.Handle("GET /api/v1/websites/{id}/settings", wrap(http.HandlerFunc(s.handleSiteSettings)))
+	m.Handle("POST /api/v1/websites/{id}/directory", wrap(http.HandlerFunc(s.handleSiteDirectory)))
+	m.Handle("POST /api/v1/websites/{id}/index", wrap(http.HandlerFunc(s.handleSiteDefaultIndex)))
+	m.Handle("GET /api/v1/websites/{id}/logs", wrap(http.HandlerFunc(s.handleSiteLogs)))
 
 	// SSL 证书
 	m.Handle("GET /api/v1/ssl/certs", wrap(http.HandlerFunc(s.handleCertList)))
@@ -168,6 +172,7 @@ func (s *Server) registerAPI() {
 	m.Handle("GET /api/v1/db/{key}/connections/{database}", wrap(http.HandlerFunc(s.handleDbConnection)))
 	m.Handle("POST /api/v1/db/{key}/connections/{database}", wrap(http.HandlerFunc(s.handleDbConnection)))
 	m.Handle("POST /api/v1/db/{key}/connections/{database}/password", wrap(http.HandlerFunc(s.handleDbConnectionPassword)))
+	m.Handle("GET /api/v1/db/{key}/root-password", wrap(http.HandlerFunc(s.handleDbRootPasswordGet)))
 	m.Handle("POST /api/v1/db/{key}/root-password", wrap(http.HandlerFunc(s.handleDbRootPassword)))
 
 	// 网站流量统计 + 监控历史

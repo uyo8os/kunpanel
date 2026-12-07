@@ -342,13 +342,13 @@ func (s *Server) handleSiteRewriteSave(w http.ResponseWriter, r *http.Request) {
 // handleSiteExtras 站点 HTTPS 增强/默认文档
 func (s *Server) handleSiteExtras(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		HTTP2        bool   `json:"http2"`
-		HSTS         bool   `json:"hsts"`
-		IndexFiles   string `json:"index_files"`
-		BrowserCache bool   `json:"browser_cache"`
-		RateLimit    int    `json:"rate_limit"`
-		Maintenance  bool   `json:"maintenance"`
-		SecHeaders   bool   `json:"sec_headers"`
+		HTTP2        bool    `json:"http2"`
+		HSTS         bool    `json:"hsts"`
+		IndexFiles   *string `json:"index_files"`
+		BrowserCache bool    `json:"browser_cache"`
+		RateLimit    int     `json:"rate_limit"`
+		Maintenance  bool    `json:"maintenance"`
+		SecHeaders   bool    `json:"sec_headers"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		Fail(w, http.StatusBadRequest, "参数错误")

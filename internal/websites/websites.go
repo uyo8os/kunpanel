@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -59,6 +60,7 @@ type Site struct {
 	Alias   string `json:"alias"`
 	Type    string `json:"type"` // static / php / phpfpm / proxy
 	Root    string `json:"root"`
+	RunDir  string `json:"run_dir,omitempty"` // 主站运行目录，相对于 Root
 	ProxyTo string `json:"proxy_to"`
 	// 反代/PHP 站点发送给上游的 Host 头:空 = $http_host(默认),
 	// 可自定义域名或变量(如 api.example.com、$host)
@@ -533,7 +535,9 @@ func GetSiteConf(id string) (string, error) {
 
 // SaveSiteConf 保存站点 nginx 配置:先校验再落盘,失败自动还原
 func SaveSiteConf(id, content string) error {
-	if _, err := GetSite(id); err != nil {
+	mu.Lock()
+	defer mu.Unlock()
+	if _, err := getSiteLocked(id); err != nil {
 		return err
 	}
 	path := filepath.Join(confDir(), id+".conf")
@@ -554,6 +558,10 @@ func SaveSiteConf(id, content string) error {
 func GetSite(id string) (Site, error) {
 	mu.Lock()
 	defer mu.Unlock()
+	return getSiteLocked(id)
+}
+
+func getSiteLocked(id string) (Site, error) {
 	load()
 	for _, s := range list {
 		if s.ID == id {
@@ -976,6 +984,23 @@ func otherConfHasDefault443(selfID string) bool {
 
 // writeConf 生成站点 nginx 配置
 func writeConf(s *Site) error {
+	path := filepath.Join(confDir(), s.ID+".conf")
+	if !s.Enabled {
+		_ = os.Remove(path)
+		return nil
+	}
+	if err := os.MkdirAll(confDir(), 0o755); err != nil {
+		return err
+	}
+	content, err := renderSiteConf(*s, DetectNginx())
+	if err != nil {
+		return err
+	}
+	return util.AtomicWriteString(path, content, 0o644)
+}
+
+func renderSiteConf(site Site, mode ReloadMode) (string, error) {
+	s := &site
 	var b strings.Builder
 	if s.Type == "proxy" && len(s.Upstreams) > 0 {
 		// upstream 是 http 上下文指令,须写在 server 块之前的文件顶层
@@ -990,24 +1015,15 @@ func writeConf(s *Site) error {
 		}
 		b.WriteString("}\n\n")
 	}
-	if err := os.MkdirAll(confDir(), 0o755); err != nil {
-		return err
-	}
-	path := filepath.Join(confDir(), s.ID+".conf")
-	if !s.Enabled {
-		_ = os.Remove(path)
-		return nil
-	}
-
-	mode := DetectNginx()
 	wafAccess := wafAccessDirective(mode)
-	root := s.Root
 	challengeRoot := s.Root
+	root := siteDocumentRoot(*s)
 	if mode.Mode == "container" && s.Type != "phpfpm" && underRootsDir(s.Root) {
 		// 默认站点目录在网关容器内挂载为 /var/www;自定义根目录走同路径
 		// 挂载(见 Create 的 EnsureWebrootMount),容器内外路径保持一致
-		root = "/var/www/" + filepath.Base(s.Root)
-		challengeRoot = root
+		relative, _ := filepath.Rel(rootsDir(), s.Root)
+		challengeRoot = "/var/www/" + filepath.ToSlash(relative)
+		root = path.Join(challengeRoot, filepath.ToSlash(s.RunDir))
 	}
 	// 站点额外配置(保真迁移):自定义 location / include 等,原样注入 server 块;
 	// 自带 location / 时不再生成默认块(否则 nginx duplicate location)
@@ -1022,8 +1038,10 @@ func writeConf(s *Site) error {
 		var err error
 		challengeRootConf, err = nativeNginxLiteral(challengeRoot)
 		if err != nil {
-			return err
+			return "", err
 		}
+	} else {
+		challengeRootConf = sitePathArgument(challengeRoot)
 	}
 	challengeLoc := fmt.Sprintf("    location ^~ /.well-known/acme-challenge/ {\n        root %s;\n    }\n\n", challengeRootConf)
 
@@ -1078,16 +1096,11 @@ func writeConf(s *Site) error {
 `)
 	}
 	// 站点独立日志文件(落在挂载的 /var/log/nginx,可被「日志切割」任务轮转归档)
-	safeName := strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_' {
-			return r
-		}
-		return '_'
-	}, s.Domain)
+	safeName := siteLogName(s.Domain)
 	logDir := siteNginxLogDir(mode)
 	if mode.Target == ManagedNginxBinary() {
 		if err := os.MkdirAll(logDir, 0o755); err != nil {
-			return err
+			return "", err
 		}
 	}
 	fmt.Fprintf(&b, "    access_log %s/%s.access.log;\n", logDir, safeName)
@@ -1115,14 +1128,14 @@ func writeConf(s *Site) error {
 	effectiveType := s.Type
 	if s.Type == "php" && s.PHPMode == "native" {
 		if mode.Target != ManagedNginxBinary() {
-			return fmt.Errorf("原生 PHP-FPM 需要面板原生 Nginx")
+			return "", fmt.Errorf("原生 PHP-FPM 需要面板原生 Nginx")
 		}
 		effectiveType = "nativephp"
 	}
 	switch effectiveType {
 	case "nativephp":
-		if err := writeNativePHPServer(&b, s.FpmPass, s.Root, s.IndexFiles, extraHasRoot); err != nil {
-			return err
+		if err := writeNativePHPServer(&b, s.FpmPass, root, s.IndexFiles, extraHasRoot); err != nil {
+			return "", err
 		}
 	case "phpfpm":
 		// PHP-FPM(fastcgi)直连:root 用宿主机原路径(容器内路径映射由面板处理),
@@ -1131,8 +1144,7 @@ func writeConf(s *Site) error {
 		if idx == "" {
 			idx = "index.html index.htm index.php"
 		}
-		hostRoot := s.Root
-		fmt.Fprintf(&b, "    root %s;\n    index %s;\n\n", hostRoot, idx)
+		fmt.Fprintf(&b, "    root %s;\n    index %s;\n\n", sitePathArgument(root), idx)
 		// fastcgi 参数内联(自包含):定制镜像不含 fastcgi.conf
 		b.WriteString(fmt.Sprintf(`    location ~ \.php$ {
         fastcgi_pass %s;
@@ -1156,7 +1168,7 @@ func writeConf(s *Site) error {
 		if idx == "" {
 			idx = "index.html index.htm"
 		}
-		fmt.Fprintf(&b, "    root %s;\n    index %s;\n\n", root, idx)
+		fmt.Fprintf(&b, "    root %s;\n    index %s;\n\n", sitePathArgument(root), idx)
 		if !extraHasRoot {
 			b.WriteString("    location / {\n        try_files $uri $uri/ =404;\n    }\n")
 		}
@@ -1165,6 +1177,9 @@ func writeConf(s *Site) error {
 			fmt.Fprintf(&b, "    location / {\n        proxy_pass %s;\n", func() string {
 				if len(s.Upstreams) > 0 {
 					return "http://kun_up_" + s.ID
+				}
+				if s.Type == "php" && s.RunDir != "" {
+					return phpDirectoryUpstream(s.ProxyTo, s.RunDir)
 				}
 				return s.ProxyTo
 			}())
@@ -1195,10 +1210,7 @@ func writeConf(s *Site) error {
 
 	// 子域名绑定:每个绑定生成独立 server 块(共享主站 root 与安全特性)
 	if len(s.Subs) > 0 {
-		subRoot := s.Root
-		if mode.Mode == "container" && s.Type != "phpfpm" && underRootsDir(s.Root) {
-			subRoot = "/var/www/" + filepath.Base(s.Root)
-		}
+		subRoot := challengeRoot
 		for _, sub := range s.Subs {
 			dir := subRoot
 			if sub.Dir != "" {
@@ -1223,14 +1235,16 @@ func writeConf(s *Site) error {
 				var err error
 				dir, err = nativeNginxLiteral(dir)
 				if err != nil {
-					return err
+					return "", err
 				}
+			} else {
+				dir = sitePathArgument(dir)
 			}
 			b.WriteString(fmt.Sprintf("    root %s;\n    index %s;\n\n", dir, idx))
 			switch effectiveType {
 			case "nativephp":
 				if err := writeNativePHPLocations(&b, s.FpmPass, false); err != nil {
-					return err
+					return "", err
 				}
 			case "php":
 				b.WriteString(fmt.Sprintf("    location / {\n        proxy_pass %s;\n", strings.TrimSuffix(s.ProxyTo, "/")+"/"+sub.Dir+"/"))
@@ -1273,7 +1287,7 @@ server {
 }
 `, s.Domain, challengeLoc))
 	}
-	return util.AtomicWrite(path, []byte(b.String()), 0o644)
+	return b.String(), nil
 }
 
 // Reload 平滑重载 nginx(容器或宿主机)
