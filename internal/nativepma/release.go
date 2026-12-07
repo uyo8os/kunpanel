@@ -1,8 +1,6 @@
 package nativepma
 
 import (
-	"bytes"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,10 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"time"
 
-	"golang.org/x/crypto/openpgp"
 	"golang.org/x/mod/semver"
 )
 
@@ -68,29 +64,12 @@ func newerVersion(next, current string) bool {
 	return validVersion(next) && semver.Compare("v"+next, "v"+current) > 0
 }
 
-// Fingerprints published in the phpMyAdmin release verification instructions.
-func verifySignature(archive, signature, keyring []byte) error {
-	keys, err := openpgp.ReadKeyRing(bytes.NewReader(keyring))
-	if bytes.HasPrefix(keyring, []byte("-----BEGIN PGP PUBLIC KEY BLOCK-----")) {
-		keys, err = openpgp.ReadArmoredKeyRing(bytes.NewReader(keyring))
-	}
-	if err != nil {
-		return fmt.Errorf("读取 phpMyAdmin 发布公钥失败: %w", err)
-	}
-	signer, err := openpgp.CheckArmoredDetachedSignature(keys, bytes.NewReader(archive), bytes.NewReader(signature))
-	if err != nil {
-		return fmt.Errorf("phpMyAdmin 官方签名校验失败: %w", err)
-	}
-	switch strings.ToUpper(hex.EncodeToString(signer.PrimaryKey.Fingerprint[:])) {
-	case "3D06A59ECE730EB71B511C17CE752F178259BD92", "63CB1DF1EF12CF2AC0EE5A329C27B31342B7511D":
-		return nil
-	}
-	return fmt.Errorf("phpMyAdmin 官方包的签名人不在受信列表中")
-}
-
 func download(version, work string, log io.Writer) (string, error) {
 	if !validVersion(version) {
 		return "", fmt.Errorf("无效的 phpMyAdmin 版本")
+	}
+	if err := ensureReleaseGPG(log); err != nil {
+		return "", err
 	}
 	dir := "phpMyAdmin-" + version + "-all-languages"
 	url := filesURL + "phpMyAdmin/" + version + "/" + dir + ".tar.gz"
@@ -107,14 +86,14 @@ func download(version, work string, log io.Writer) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := verifySignature(archive, signature, keys); err != nil {
-		return "", err
-	}
-	fmt.Fprintln(log, "phpMyAdmin 官方签名校验通过")
 	file := filepath.Join(work, "release.tar.gz")
 	if err := os.WriteFile(file, archive, 0o600); err != nil {
 		return "", err
 	}
+	if err := verifySignature(file, signature, keys); err != nil {
+		return "", err
+	}
+	fmt.Fprintln(log, "phpMyAdmin 官方签名校验通过")
 	if err := run(time.Minute, "tar", "-xzf", file, "-C", work, "--no-same-owner", "--no-same-permissions"); err != nil {
 		return "", err
 	}
