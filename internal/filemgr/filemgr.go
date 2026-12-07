@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -203,16 +204,16 @@ func makeZip(dst string, sources []string) error {
 	return nil
 }
 
-func makeTarGz(dst string, sources []string) error {
+func makeTarGz(dst string, sources []string) (result error) {
 	f, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	gz := gzip.NewWriter(f)
-	defer gz.Close()
 	tw := tar.NewWriter(gz)
-	defer tw.Close()
+	defer func() {
+		result = errors.Join(result, tw.Close(), gz.Close(), f.Close())
+	}()
 
 	for _, src := range sources {
 		base := filepath.Dir(src)

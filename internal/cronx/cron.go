@@ -20,6 +20,7 @@ import (
 	"kunpanel/internal/dbmgr"
 	"kunpanel/internal/dockerx"
 	"kunpanel/internal/filemgr"
+	"kunpanel/internal/logsx"
 	"kunpanel/internal/notifyx"
 	"kunpanel/internal/panelbackup"
 	"kunpanel/internal/remotex"
@@ -408,6 +409,8 @@ func ClearLog(id string) error {
 		return fmt.Errorf("任务不存在")
 	}
 	_ = os.MkdirAll(dataDir(), 0o755)
+	unlock := logsx.LockTaskLogs()
+	defer unlock()
 	return util.AtomicWrite(logFile(id), []byte{}, 0o644)
 }
 
@@ -653,7 +656,21 @@ func doLogrotate(j Job) (string, error) {
 	for _, f := range moved {
 		_ = os.Rename(filepath.Join(archiveDir, gw+"_"+f), filepath.Join(staging, f))
 	}
-	_ = filemgr.Compress(gz, []string{staging})
+	temp, err := os.CreateTemp(archiveDir, ".nginx-*.tar.gz")
+	if err != nil {
+		return "", fmt.Errorf("无法创建日志归档，原始日志保留在 %s: %w", staging, err)
+	}
+	pending := temp.Name()
+	defer os.Remove(pending)
+	if err := temp.Close(); err != nil {
+		return "", fmt.Errorf("无法关闭临时归档，原始日志保留在 %s: %w", staging, err)
+	}
+	if err := filemgr.Compress(pending, []string{staging}); err != nil {
+		return "", fmt.Errorf("日志归档失败，原始日志保留在 %s: %w", staging, err)
+	}
+	if err := os.Rename(pending, gz); err != nil {
+		return "", fmt.Errorf("无法发布日志归档，原始日志保留在 %s: %w", staging, err)
+	}
 	_ = os.RemoveAll(staging)
 	// 归档保留 Keep 份
 	if entries, e := os.ReadDir(archiveDir); e == nil {
@@ -716,6 +733,8 @@ func doBackup(j Job) (string, error) {
 }
 
 func appendLog(id, out string, err error) {
+	unlock := logsx.LockTaskLogs()
+	defer unlock()
 	_ = os.MkdirAll(dataDir(), 0o755)
 	ts := time.Now().Format("[2006-01-02 15:04:05]")
 	status := "✅ 成功"

@@ -214,6 +214,8 @@ func (s *Server) registerAPI() {
 	m.Handle("GET /api/v1/panel/backup", wrap(http.HandlerFunc(s.handlePanelBackup)))
 	m.Handle("POST /api/v1/panel/restore", wrap(http.HandlerFunc(s.handlePanelRestore)))
 	m.Handle("POST /api/v1/system/cleanup", wrap(http.HandlerFunc(s.handleSystemCleanup)))
+	m.Handle("POST /api/v1/system/log-cleanup/scan", wrap(http.HandlerFunc(s.handleLogCleanup)))
+	m.Handle("POST /api/v1/system/log-cleanup/apply", wrap(http.HandlerFunc(s.handleLogCleanup)))
 
 	// 告警
 	m.Handle("GET /api/v1/alert", wrap(http.HandlerFunc(s.handleAlertGet)))

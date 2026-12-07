@@ -7113,7 +7113,23 @@ PAGES.settings = {
         '<button class="btn btn-plain btn-sm" data-clean="journal">Journal 日志</button>' +
         '<button class="btn btn-plain btn-sm" data-clean="docker">Docker 悬空镜像</button>' +
         '<button class="btn btn-plain btn-sm" data-clean="tmp">临时文件</button></div>' +
-        '<div id="clean-result" class="settings-hint" style="margin-top:8px"></div></div>';
+        '<div id="clean-result" class="settings-hint" style="margin-top:8px"></div></div>' +
+        '<div class="settings-section" id="log-cleanup">' +
+        '<div class="settings-section-title">日志清理工具</div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+        '<button type="button" class="btn btn-primary btn-sm" id="lc-scan">' + I("refresh") + ' 扫描日志</button>' +
+        '<button type="button" class="btn btn-danger-plain btn-sm" id="lc-apply" disabled>' + I("trash") + ' 清理所选</button></div>' +
+        '<details style="margin-top:12px"><summary>自定义日志目录</summary>' +
+        '<div class="settings-grid" style="margin-top:8px"><div><label for="lc-dir">额外扫描目录</label>' +
+        '<input class="input mono" id="lc-dir" placeholder="例如 /srv/app/logs"></div>' +
+        '<div><label for="lc-keyword">文件名关键词</label><input class="input" id="lc-keyword" placeholder="留空匹配该目录中的日志"></div></div>' +
+        '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="lc-recursive">包含子目录</label></details>' +
+        '<p class="settings-hint" id="lc-status" role="status">先扫描查看各项占用，再选择要清理的日志。</p>' +
+        '<div id="lc-results" hidden><div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:10px 0">' +
+        '<select class="select" id="lc-group" aria-label="日志类型" style="width:auto"></select>' +
+        '<span id="lc-selected" class="help" aria-live="polite"></span></div>' +
+        '<div class="table-wrap" id="lc-table" style="max-height:360px;overflow:auto"></div></div>' +
+        '<div id="lc-report" class="settings-hint" role="status"></div></div>';
 
       var form = qs("#rb-form", body), sftp = qs("#rb-sftp", form), ftp = qs("#rb-ftp", form);
       var port = qs("#rb-port", form), password = qs("#rb-pass", form);
@@ -7232,6 +7248,128 @@ PAGES.settings = {
         };
         b.setAttribute("data-label", b.textContent);
       });
+      bindLogCleanup(qs("#log-cleanup", body));
+    }
+
+    function bindLogCleanup(section) {
+      var scan = qs("#lc-scan", section), apply = qs("#lc-apply", section);
+      var directory = qs("#lc-dir", section), keyword = qs("#lc-keyword", section), recursive = qs("#lc-recursive", section);
+      var status = qs("#lc-status", section), table = qs("#lc-table", section), report = qs("#lc-report", section);
+      var filter = qs("#lc-group", section), results = qs("#lc-results", section);
+      var items = [], selected = new Set(), options, busy = false, stale = true;
+      function updateSelection() {
+        var bytes = items.reduce(function(sum, item) { return sum + (selected.has(item.id) ? item.bytes : 0); }, 0);
+        qs("#lc-selected", section).textContent = "已选 " + selected.size + " 项 · " + fmtBytes(bytes);
+        apply.disabled = busy || stale || selected.size === 0;
+      }
+      function setBusy(value) {
+        busy = value;
+        scan.disabled = directory.disabled = keyword.disabled = recursive.disabled = value;
+        updateSelection();
+      }
+      function drawTable() {
+        var visible = items.filter(function(item) { return !filter.value || item.group === filter.value; });
+        table.innerHTML = '<table class="table"><thead><tr><th><input type="checkbox" id="lc-all" aria-label="全选当前类型"></th>' +
+          '<th>日志文件</th><th>占用</th><th>处理方式</th></tr></thead><tbody>' + visible.map(function(item) {
+            return '<tr><td><input type="checkbox" data-log-id="' + esc(item.id) + '" aria-label="' + esc(item.path) + '"' +
+              (selected.has(item.id) ? " checked" : "") + (busy ? " disabled" : "") + '></td><td>' +
+              '<div class="mono" style="overflow-wrap:anywhere">' + esc(item.path) + '</div><small class="help">' + esc(item.group) +
+              '</small></td><td style="white-space:nowrap">' + fmtBytes(item.bytes) +
+              '</td><td style="white-space:nowrap">' + (item.archived ? "删除归档" : "清空内容") + '</td></tr>';
+          }).join("") + '</tbody></table>';
+        var all = qs("#lc-all", table), checks = qsa("[data-log-id]", table);
+        function refreshAll() {
+          var count = visible.filter(function(it) { return selected.has(it.id); }).length;
+          all.checked = visible.length > 0 && count === visible.length;
+          all.indeterminate = count > 0 && count < visible.length;
+          all.disabled = busy || visible.length === 0;
+          updateSelection();
+        }
+        all.onchange = function() {
+          checks.forEach(function(box) {
+            box.checked = all.checked;
+            if (all.checked) selected.add(box.dataset.logId);
+            else selected.delete(box.dataset.logId);
+          });
+          refreshAll();
+        };
+        checks.forEach(function(box) {
+          box.onchange = function() {
+            if (box.checked) selected.add(box.dataset.logId);
+            else selected.delete(box.dataset.logId);
+            refreshAll();
+          };
+        });
+        refreshAll();
+      }
+      async function scanLogs() {
+        if (busy) return;
+        setBusy(true);
+        selected.clear();
+        stale = true;
+        results.hidden = true;
+        status.textContent = "正在扫描日志…";
+        options = {directory:directory.value.trim(), keyword:keyword.value.trim(), recursive:recursive.checked};
+        try {
+          items = await api("/system/log-cleanup/scan", {method:"POST", body:options, timeout:0});
+          if (!section.isConnected) return;
+          filter.replaceChildren(new Option("所有类型", ""));
+          new Set(items.map(function(item) { return item.group; })).forEach(function(group) {
+            filter.add(new Option(group, group));
+          });
+          var bytes = items.reduce(function(sum, item) { return sum + item.bytes; }, 0);
+          status.textContent = items.length ? "找到 " + items.length + " 项日志 · " + fmtBytes(bytes) : "没有找到可清理的日志";
+          results.hidden = !items.length;
+          stale = false;
+        } catch (e) {
+          status.textContent = e.message;
+        } finally {
+          setBusy(false);
+          if (!stale && section.isConnected) drawTable();
+        }
+      }
+      filter.onchange = drawTable;
+      scan.onclick = function() {
+        report.textContent = "";
+        scanLogs();
+      };
+      function invalidate() {
+        stale = true;
+        selected.clear();
+        results.hidden = true;
+        status.textContent = "扫描设置已变更，请重新扫描。";
+        updateSelection();
+      }
+      directory.oninput = keyword.oninput = recursive.onchange = invalidate;
+      apply.onclick = async function() {
+        if (busy || stale || !selected.size) return;
+        var ids = Array.from(selected);
+        setBusy(true);
+        drawTable();
+        try {
+          if (!(await confirmDlg("确定清理选中的 " + ids.length + " 项日志？已清理的内容无法恢复。", {danger:true})) || !section.isConnected) return;
+          var result = await api("/system/log-cleanup/apply", {method:"POST", timeout:0, body:Object.assign({ids:ids}, options)});
+          report.textContent = "已清理 " + result.cleared + " 项 · " + fmtBytes(result.bytes) +
+            (result.skipped ? " · " + result.skipped + " 项已变化或不存在" : "");
+          if (result.errors && result.errors.length) {
+            var details = document.createElement("details"), title = document.createElement("summary");
+            title.textContent = result.errors.length + " 项清理失败";
+            details.append(title);
+            var errors = document.createElement("pre");
+            errors.className = "am-raw";
+            errors.textContent = result.errors.join("\n");
+            details.append(errors);
+            report.append(details);
+          }
+          setBusy(false);
+          await scanLogs();
+        } catch (e) {
+          report.textContent = e.message;
+        } finally {
+          setBusy(false);
+          if (section.isConnected && !results.hidden) drawTable();
+        }
+      };
     }
 
     function renderAbout() {
