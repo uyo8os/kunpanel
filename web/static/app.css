@@ -1504,10 +1504,10 @@ button.hub-tab:hover { background-color: var(--primary-light); }
 /* 编辑器弹窗:body 纵向 flex,编辑器填满剩余高度(最大化时不再留大片空白) */
 .modal-body.cm-body { display: flex; flex-direction: column; overflow: hidden; }
 .modal-body.cm-body .cm-toolbar { flex: none; }
-.modal-body.cm-body #cme-host { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-.modal-body.cm-body #cme-host .CodeMirror { flex: 1; height: auto; min-height: 320px; }
-.modal-box.modal-max .modal-body.cm-body #cme-host .CodeMirror { min-height: 0; }
-.modal-body.cm-body #cme-host textarea { flex: 1; height: auto; min-height: 320px; }
+/* 确定的 flex 基准让 CodeMirror 的内部滚动区按可视高度布局。 */
+.modal-body.cm-body #cme-host { flex: 1 1 58vh; display: flex; flex-direction: column; min-height: 0; }
+.modal-body.cm-body #cme-host > .CodeMirror,
+.modal-body.cm-body #cme-host > textarea { flex: 1 1 0px; height: auto; min-height: 0; }
 .cm-fontsize { display: inline-flex; gap: 4px; margin-left: 6px; }
 .cm-fontsize .btn { padding-left: 9px; padding-right: 9px; }
 .CodeMirror-gutters { background: var(--bg); border-right: 1px solid var(--border); }
