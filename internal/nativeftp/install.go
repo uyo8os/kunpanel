@@ -158,26 +158,10 @@ func build(version string, log io.Writer) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(work)
-	name := "pure-ftpd-" + version + ".tar.gz"
-	archive := filepath.Join(work, name)
-	if err := util.SecureDownload(releasesURL+name, archive, log, 2*time.Minute, 12<<20); err != nil {
-		return "", err
-	}
-	if err := util.SecureDownload(releasesURL+name+".minisig", archive+".minisig", nil, 30*time.Second, 16<<10); err != nil {
-		return "", err
-	}
-	payload, err := os.ReadFile(archive)
+	archive, err := downloadRelease(version, work, log)
 	if err != nil {
 		return "", err
 	}
-	signature, err := os.ReadFile(archive + ".minisig")
-	if err != nil {
-		return "", err
-	}
-	if err := verifyArchive(payload, signature, name); err != nil {
-		return "", err
-	}
-	fmt.Fprintln(log, "Pure-FTPd 官方源码签名校验通过")
 	tmp := filepath.Join(work, "tmp")
 	if err := os.Mkdir(tmp, 0o700); err != nil {
 		return "", err
@@ -220,4 +204,31 @@ func build(version string, log io.Writer) (string, error) {
 		}
 	}
 	return target, nil
+}
+
+func downloadRelease(version, work string, log io.Writer) (string, error) {
+	name := "pure-ftpd-" + version + ".tar.gz"
+	archive := filepath.Join(work, name)
+	fmt.Fprintln(log, "下载 Pure-FTPd 官方源码", name)
+	if err := util.SecureDownload(releasesURL+name, archive, log, 2*time.Minute, 12<<20); err != nil {
+		return "", fmt.Errorf("下载 Pure-FTPd 源码包 %s 失败: %w", name, err)
+	}
+	signatureName := name + ".minisig"
+	signaturePath := filepath.Join(work, signatureName)
+	if err := util.SecureDownloadWithSizeRange(releasesURL+signatureName, signaturePath, nil, 30*time.Second, 1, 16<<10); err != nil {
+		return "", fmt.Errorf("下载 Pure-FTPd 签名 %s 失败: %w", signatureName, err)
+	}
+	payload, err := os.ReadFile(archive)
+	if err != nil {
+		return "", err
+	}
+	signature, err := os.ReadFile(signaturePath)
+	if err != nil {
+		return "", err
+	}
+	if err := verifyArchive(payload, signature, name); err != nil {
+		return "", err
+	}
+	fmt.Fprintln(log, "Pure-FTPd 官方源码签名校验通过")
+	return archive, nil
 }

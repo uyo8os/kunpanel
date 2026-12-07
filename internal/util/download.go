@@ -78,6 +78,11 @@ func PublicHTTPClient(timeout time.Duration) *http.Client {
 // SecureDownload 带重定向校验的下载:每一跳重新解析并拒绝内网地址,
 // 写盘限 maxSize 字节,进度每 2 秒写入 progress(可为 nil)。
 func SecureDownload(raw, dst string, progress io.Writer, timeout time.Duration, maxSize int64) error {
+	return SecureDownloadWithSizeRange(raw, dst, progress, timeout, 1024, maxSize)
+}
+
+// SecureDownloadWithSizeRange 与 SecureDownload 使用相同的下载流程，允许为小文件指定大小下限。
+func SecureDownloadWithSizeRange(raw, dst string, progress io.Writer, timeout time.Duration, minSize, maxSize int64) error {
 	if err := ValidatePublicURL(raw); err != nil {
 		return err
 	}
@@ -121,7 +126,7 @@ func SecureDownload(raw, dst string, progress io.Writer, timeout time.Duration, 
 			done += int64(n)
 			if done > maxSize {
 				out.Close()
-				return fmt.Errorf("超过大小上限(%d MB)", maxSize>>20)
+				return fmt.Errorf("超过大小上限(%s)", HumanBytes(uint64(maxSize)))
 			}
 			if _, werr := out.Write(buf[:n]); werr != nil {
 				return werr
@@ -141,8 +146,8 @@ func SecureDownload(raw, dst string, progress io.Writer, timeout time.Duration, 
 		default:
 		}
 	}
-	if done < 1024 {
-		return fmt.Errorf("下载内容异常(小于 1KB)")
+	if done < minSize {
+		return fmt.Errorf("下载内容异常(小于 %d 字节)", minSize)
 	}
 	return nil
 }
