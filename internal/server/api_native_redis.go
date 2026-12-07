@@ -170,6 +170,10 @@ func (s *Server) nativeRedisRuntimeAction(w http.ResponseWriter, r *http.Request
 		return
 	}
 	switch r.PathValue("action") {
+	case "config", "config-save", "performance", "performance-save", "persistence", "persistence-save", "keys-enable", "snapshot-info":
+		s.redisSettingsAction(w, r, r.PathValue("action"))
+	case "databases", "keys", "key", "key-write", "keys-delete", "keys-clear", "key-ttl":
+		s.redisKeysAction(w, r, r.PathValue("action"))
 	case "logs":
 		logs, err := nativeredis.Logs()
 		if err != nil {

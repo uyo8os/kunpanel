@@ -63,6 +63,7 @@ func (s *Server) registerAPI() {
 	m.Handle("GET /api/v1/apps/mysql/versions", wrap(http.HandlerFunc(s.handleNativeMySQLVersions)))
 	m.Handle("GET /api/v1/apps/postgresql/versions", wrap(http.HandlerFunc(s.handleNativePGVersions)))
 	m.Handle("GET /api/v1/apps/redis/versions", wrap(http.HandlerFunc(s.handleNativeRedisVersions)))
+	m.Handle("GET /api/v1/apps/redis/snapshot", wrap(http.HandlerFunc(s.nativeRedisSnapshotDownload)))
 	m.Handle("GET /api/v1/apps/php/versions", wrap(http.HandlerFunc(s.handleNativePHPVersions)))
 	m.Handle("GET /api/v1/apps/phpmyadmin/versions", wrap(http.HandlerFunc(s.handleNativePMAVersion)))
 	m.Handle("GET /api/v1/apps/instances/{key}/runtime", wrap(http.HandlerFunc(s.handleAppRuntimeInfo)))

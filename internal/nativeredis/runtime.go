@@ -67,18 +67,16 @@ func Version() string {
 }
 
 func Port() (int, error) {
-	content, err := os.ReadFile(filepath.Join(Prefix(), "redis.conf"))
+	content, err := ReadConfig()
 	if err != nil {
 		return 0, err
 	}
-	for _, line := range strings.Split(string(content), "\n") {
-		if field, ok := strings.CutPrefix(line, "port "); ok {
-			port, err := strconv.Atoi(field)
-			if err == nil && port > 0 && port <= 65535 {
-				return port, nil
-			}
-			break
-		}
+	values, err := parseSettings(content)
+	if err != nil {
+		return 0, err
+	}
+	if port, err := strconv.Atoi(values["port"]); err == nil && port > 0 && port <= 65535 {
+		return port, nil
 	}
 	return 0, fmt.Errorf("Redis 配置中的端口无效")
 }
@@ -171,7 +169,9 @@ func Metrics() (map[string]string, error) {
 	for _, line := range strings.Split(text, "\n") {
 		key, value, _ := strings.Cut(strings.TrimSuffix(line, "\r"), ":")
 		switch key {
-		case "used_memory_human", "connected_clients", "aof_enabled", "aof_last_write_status", "rdb_last_bgsave_status", "rdb_last_save_time", "rdb_bgsave_in_progress":
+		case "used_memory_human", "used_memory_peak_human", "connected_clients", "blocked_clients", "instantaneous_ops_per_sec",
+			"total_commands_processed", "total_connections_received", "uptime_in_seconds", "keyspace_hits", "keyspace_misses",
+			"evicted_keys", "expired_keys", "aof_enabled", "aof_last_write_status", "rdb_last_bgsave_status", "rdb_last_save_time", "rdb_bgsave_in_progress":
 			metrics[key] = value
 		}
 	}
@@ -191,6 +191,9 @@ func ValidatePassword(password string) error {
 }
 
 func aclContent(password string, token []byte) string {
-	return fmt.Sprintf("user default reset on #%x ~* &* +@all\nuser %s reset on #%x +info +bgsave\n",
-		sha256.Sum256([]byte(password)), panelUser, sha256.Sum256(token))
+	return defaultACL(password) + "\n" + managementACL(token) + "\n"
+}
+
+func defaultACL(password string) string {
+	return fmt.Sprintf("user default reset on #%x ~* &* +@all", sha256.Sum256([]byte(password)))
 }

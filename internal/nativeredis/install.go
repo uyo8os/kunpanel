@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"kunpanel/internal/util"
@@ -64,8 +65,8 @@ func writeACL(data []byte, gid int) error {
 	return os.Chmod(path, 0o640)
 }
 
-func writeConfig(target string, port int) error {
-	text := fmt.Sprintf(`bind 127.0.0.1
+func configText(target string, port int) string {
+	return fmt.Sprintf(`bind 127.0.0.1
 protected-mode yes
 port %d
 unixsocket %q
@@ -81,7 +82,10 @@ appendfilename appendonly.aof
 appenddirname appendonlydir
 appendfsync everysec
 `, port, Socket(), filepath.Join(target, "data"), aclPath())
-	return util.AtomicWriteString(filepath.Join(target, "redis.conf"), text, 0o644)
+}
+
+func writeConfig(target string, port int) error {
+	return util.AtomicWriteString(filepath.Join(target, "redis.conf"), configText(target, port), 0o644)
 }
 
 func installUnit() error {
@@ -291,7 +295,15 @@ func Upgrade(release Release, log io.Writer) error {
 	if err := privateDir(newData, worker); err != nil {
 		return err
 	}
-	if err := writeConfig(target, port); err != nil {
+	conf, err := ReadConfig()
+	if err != nil {
+		return err
+	}
+	if _, err := validateSettings(conf, old, port); err != nil {
+		return err
+	}
+	conf = replaceSettings(conf, map[string]string{"dir": strconv.Quote(newData)})
+	if err := util.AtomicWriteString(filepath.Join(target, "redis.conf"), conf, 0o644); err != nil {
 		return err
 	}
 	state, err := systemctl("show", "--property=ActiveState", "--value", ServiceName)
@@ -351,10 +363,6 @@ func ChangePassword(password string, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	token, err := os.ReadFile(tokenPath())
-	if err != nil {
-		return err
-	}
 	old, err := os.ReadFile(aclPath())
 	if err != nil {
 		return err
@@ -372,7 +380,20 @@ func ChangePassword(password string, log io.Writer) error {
 			return err
 		}
 	}
-	err = writeACL([]byte(aclContent(password, token)), worker.gid)
+	lines := strings.Split(string(old), "\n")
+	changed := false
+	for i, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "user" && fields[1] == "default" {
+			lines[i] = defaultACL(password)
+			changed = true
+		}
+	}
+	if !changed {
+		err = fmt.Errorf("Redis ACL 缺少默认账号")
+	} else {
+		err = writeACL([]byte(strings.Join(lines, "\n")), worker.gid)
+	}
 	if err == nil && running {
 		err = control("start")
 	}

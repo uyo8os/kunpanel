@@ -924,6 +924,9 @@ func List() ([]Instance, error) {
 			if version := nativeredis.Version(); list[i].Params != nil && version != "" {
 				list[i].Params["Version"] = version
 			}
+			if port, err := nativeredis.Port(); list[i].Params != nil && err == nil {
+				list[i].Params["Port"] = strconv.Itoa(port)
+			}
 			continue
 		}
 		if list[i].Key == NativePGKey && list[i].InstallMode == "native" {

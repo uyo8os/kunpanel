@@ -3470,80 +3470,194 @@ PAGES.apps = {
     };
     load();
   },
-  nativeRedisManagerDialog(instance, pageEl) {
-    var self = this, url = "/apps/instances/" + encodeURIComponent(instance.key) + "/runtime";
-    var m = modal({
-      title: "应用管理 · Redis", width: 620,
-      body: '<div id="native-redis-info">' + skeletonTable(3, 2) + '</div>',
-      footer: '<button class="btn btn-plain" data-act="close">关闭</button><button class="btn btn-primary" data-act="upgrade" disabled>检查版本 / 升级</button>'
+  redisRequest(action, body) {
+    return api("/apps/instances/redis-native/runtime/" + action, {method: "POST", body: body || {}});
+  },
+  redisSnapshotDialog() {
+    var self = this;
+    var layer = openLayer({
+      title: "Redis RDB 快照", width: 500,
+      body: '<div id="redis-rdb-info" role="status"></div><p class="help">Redis 将当前实例的所有逻辑库写入同一个快照文件，每次生成会替换上一个快照。</p>',
+      footer: '<button class="btn btn-plain" data-act="refresh">刷新</button><button class="btn btn-plain" data-act="download" disabled>下载快照</button><button class="btn btn-primary" data-act="create">生成快照</button>'
     });
-    var view = qs("#native-redis-info", m.el), upgrade = qs('[data-act="upgrade"]', m.el);
-    qs('[data-act="close"]', m.el).onclick = m.close;
-    upgrade.onclick = function() {
-      m.close();
-      self.installNativeRedisDialog(pageEl, instance);
-    };
-    function field(label, value) {
-      return '<div class="form-item"><label>' + label + '</label><div class="mono" style="overflow-wrap:anywhere">' + esc(value || "—") + '</div></div>';
-    }
+    var info = qs("#redis-rdb-info", layer.el), download = qs('[data-act="download"]',layer.el);
     async function load() {
       try {
-        var data = await api(url), stats = data.metrics || {};
-        var status = { running: "运行中", exited: "已停止", missing: "安装异常" }[data.status] || "未知";
-        view.innerHTML = field("版本", data.version) + field("服务状态", status) +
-          field("本机连接地址", data.port ? data.host + ":" + data.port : "") +
-          field("数据目录", data.data_dir) +
-          (data.status === "running" ? field("内存 / 客户端连接", (stats.used_memory_human || "—") + " / " + (stats.connected_clients || "—")) +
-            field("AOF 持久化", stats.aof_enabled === "1" ? (stats.aof_last_write_status === "ok" ? "已启用，最近写入正常" : "已启用，最近写入异常") :
-              stats.aof_enabled === "0" ? "已停用" : "状态不可用") : "") +
-          (data.metrics_error ? '<div class="help">' + esc(data.metrics_error) + '</div>' : "") +
-          '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-sm btn-plain" data-act="refresh">刷新</button>' +
-          '<button class="btn btn-sm btn-plain" data-act="logs">服务日志</button>' +
-          '<button class="btn btn-sm btn-plain" data-act="snapshot"' + (data.status !== "running" ? " disabled" : "") + '>生成 RDB 快照</button>' +
-          '<button class="btn btn-sm btn-plain" data-act="password"' + (data.status === "missing" ? " disabled" : "") + '>修改访问密码</button></div>';
-        upgrade.disabled = data.status === "missing" || !data.version;
-        qs('[data-act="refresh"]', view).onclick = load;
-        qs('[data-act="snapshot"]', view).onclick = async function() {
-          this.disabled = true;
-          try {
-            await api(url + "/snapshot", {method: "POST", body: {}});
-            toast("已启动 RDB 快照，文件保存在数据目录");
-          } catch (e) { toast(e.message || "无法生成快照", "error"); }
-          finally { this.disabled = false; }
-        };
-        qs('[data-act="logs"]', view).onclick = async function() {
-          view.innerHTML = '<button class="btn btn-sm btn-plain" data-act="back">返回运行状态</button><pre class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:380px;overflow:auto;margin-top:12px"></pre>';
-          qs('[data-act="back"]', view).onclick = load;
-          var output = qs("pre", view);
-          output.textContent = "正在读取服务日志…";
-          try {
-            var result = await api(url + "/logs", {method: "POST", body: {}});
-            output.textContent = result.logs || "暂无日志";
-          } catch (e) { output.textContent = e.message || "读取日志失败"; }
-        };
-        qs('[data-act="password"]', view).onclick = function() {
-          m.close();
-          var pm = modal({
-            title: "修改 Redis 访问密码", width: 460,
-            body: '<div class="form-item required"><label for="native-redis-new-password">新密码</label><input class="input" id="native-redis-new-password" type="password" autocomplete="new-password" placeholder="至少 8 位"></div>' +
-              '<div class="help">运行中的 Redis 会重启，应用需要使用新密码重新连接。</div>',
-            footer: '<button class="btn btn-plain" data-act="no">取消</button><button class="btn btn-primary" data-act="save">保存</button>'
-          });
-          qs('[data-act="no"]', pm.el).onclick = function() { pm.close(); self.nativeRedisManagerDialog(instance, pageEl); };
-          qs('[data-act="save"]', pm.el).onclick = async function() {
-            var password = qs("#native-redis-new-password", pm.el).value;
-            if (new TextEncoder().encode(password).length < 8) { toast("密码至少需要 8 个字节", "error"); return; }
-            this.disabled = true;
-            try {
-              var task = await api(url + "/password", {method: "POST", body: {password: password}});
-              pm.close();
-              taskModal(task.task_id, function() { self.render(pageEl); });
-            } catch (e) { toast(e.message || "修改密码失败", "error"); this.disabled = false; }
-          };
-        };
-      } catch (e) { view.innerHTML = emptyState("warn", "加载失败", e.message); }
+        var data = await self.redisRequest("snapshot-info");
+        info.textContent = data.available ? new Date(data.modified_at).toLocaleString() + " · " + fmtBytes(data.size) : "暂无 RDB 快照";
+        download.disabled = !data.available;
+      } catch (e) { info.textContent = e.message; }
     }
+    qs('[data-act="refresh"]',layer.el).onclick = load;
+    qs('[data-act="create"]',layer.el).onclick = async function() {
+      this.disabled = true;
+      try {
+        await self.redisRequest("snapshot");
+        toast("快照已在后台生成，可刷新查看");
+      } catch (e) { toast(e.message,"error"); }
+      finally { this.disabled = false; }
+    };
+    download.onclick = async function() {
+      try {
+        var response = await fetch("/api/v1/apps/redis/snapshot", {headers:{Authorization:"Bearer " + localStorage.getItem(TOKEN_KEY)}});
+        if (!response.ok) throw new Error("无法下载 Redis 快照");
+        var link = document.createElement("a");
+        link.href = URL.createObjectURL(await response.blob());
+        link.download = "redis-dump.rdb";
+        link.click();
+        setTimeout(function() { URL.revokeObjectURL(link.href); }, 1000);
+      } catch (e) { toast(e.message,"error"); }
+    };
     load();
+  },
+  nativeRedisManagerDialog(instance, pageEl) {
+    var self = this, url = "/apps/instances/" + encodeURIComponent(instance.key) + "/runtime";
+    var tabs = {service:"服务", version:"版本切换", performance:"性能调整", config:"配置文件", load:"负载状态", persistence:"持久化", logs:"日志"};
+    var seq = 0, timer, tab, dirty;
+    var m = modal({
+      title:"应用管理 · Redis",width:850,
+      body:'<div class="hub-tabs">' + Object.keys(tabs).map(function(key) {
+        return '<button type="button" class="hub-tab" data-redis-tab="' + key + '">' + tabs[key] + '</button>';
+      }).join("") + '<a class="hub-tab" href="#/databases" id="redis-key-entry">键管理</a></div><div id="native-redis-view"></div>',
+      footer:'<button class="btn btn-plain" data-act="close">关闭</button>',
+      onClose:function() { clearTimeout(timer); seq++; }
+    });
+    var view = qs("#native-redis-view",m.el);
+    function confirmExit() { return !dirty || !dirty() ? Promise.resolve(true) : confirmDlg("有未保存的 Redis 配置，确定放弃吗？",{danger:true}); }
+    m.setVeto(function() {
+      if (!dirty || !dirty()) return false;
+      confirmExit().then(function(ok) { if (ok) m.doClose(); }); return true;
+    });
+    qs('[data-act="close"]',m.el).onclick = m.close;
+    qs("#redis-key-entry",m.el).onclick = async function(e) {
+      e.preventDefault();
+      if (await confirmExit()) { PAGES.databases.tab = {key:"redis-native"}; m.doClose(); location.hash = "#/databases"; }
+    };
+    function info(label,value) {
+      return '<div class="am-info-row"><div class="am-info-label">' + esc(label) + '</div><div class="am-info-val mono" style="overflow-wrap:anywhere">' + esc(String(value || "—")) + '</div></div>';
+    }
+    async function task(request,button,id) {
+      button.disabled = true;
+      try {
+        var data = await request();
+        taskModal(data.task_id || data.id,function(status) {
+          if (status === "success" && id === seq) show(tab);
+        });
+      } catch (e) { if (id === seq) toast(e.message,"error"); }
+      finally { button.disabled = false; }
+    }
+    function formFields(fields) {
+      return fields.map(function(field) {
+        var id = "redis-setting-" + field.key;
+        var options = {
+          "maxmemory-policy":["noeviction","allkeys-lru","allkeys-lfu","allkeys-random","volatile-lru","volatile-lfu","volatile-random","volatile-ttl"],
+          appendfsync:["always","everysec","no"],rdbcompression:["yes","no"]
+        }[field.key];
+        if (options && field.value && !options.includes(field.value)) options.push(field.value);
+        var control = options
+          ? '<select class="select" name="' + field.key + '" id="' + id + '"><option value="">默认（' + esc(field.default) + '）</option>' + options.map(function(option) { return '<option value="' + esc(option) + '">' + esc(option) + '</option>'; }).join("") + '</select>'
+          : '<input class="input mono" name="' + esc(field.key) + '" id="' + esc(id) + '" placeholder="' + esc(field.default) + '">';
+        return '<div class="form-item"><label for="' + esc(id) + '">' + esc(field.label) + ' <small class="mono">' + esc(field.key) + '</small></label>' + control + '</div>';
+      }).join("");
+    }
+    async function show(next) {
+      clearTimeout(timer);
+      var id = ++seq;
+      tab = next;
+      dirty = null;
+      qsa("[data-redis-tab]",m.el).forEach(function(button) {
+        var active = button.dataset.redisTab === next;
+        button.classList.toggle("active",active);
+        button.setAttribute("aria-pressed",active);
+      });
+      view.innerHTML = '<div class="boot-loading" style="height:60px"><div class="spinner"></div></div>';
+      if (next === "load") {
+        async function poll() {
+          if (seq !== id || !view.isConnected) return;
+          try {
+            var data = await api(url), metrics = data.metrics || {};
+            if (seq !== id) return;
+            if (data.status !== "running" || data.metrics_error) {
+              view.innerHTML = emptyState("warn","无法读取 Redis 状态",data.metrics_error || "请先启动 Redis");
+            } else {
+              var fields = {used_memory_human:"已用内存",used_memory_peak_human:"峰值内存",connected_clients:"客户端连接",blocked_clients:"阻塞客户端",instantaneous_ops_per_sec:"每秒操作",total_commands_processed:"累计命令",total_connections_received:"累计连接",keyspace_hits:"键命中",keyspace_misses:"键未命中",evicted_keys:"淘汰键",expired_keys:"过期键"};
+              view.innerHTML = '<div class="am-status-grid">' + Object.keys(fields).map(function(key) {
+                return '<div class="am-st-cell"><b>' + esc(metrics[key] || "—") + '</b><span>' + fields[key] + '</span></div>';
+              }).join("") + '</div><p class="help">每 4 秒刷新</p>';
+            }
+          } catch (e) { if (seq === id) view.innerHTML = emptyState("warn","读取失败",e.message); }
+          if (seq === id && view.isConnected) timer = setTimeout(poll,4000);
+        }
+        poll(); return;
+      }
+      try {
+        if (next === "service" || next === "version") {
+          var data = await api(url);
+          if (seq !== id) return;
+          if (next === "version") {
+            view.innerHTML = info("当前版本",data.version) + '<button class="btn btn-primary btn-sm" id="redis-upgrade">检查官方版本 / 升级</button>';
+            qs("#redis-upgrade",view).onclick = function() { m.doClose(); self.installNativeRedisDialog(pageEl,instance); };
+          } else {
+            var running = data.status === "running";
+            view.innerHTML = info("服务状态",running ? "运行中" : data.status === "missing" ? "安装异常" : "已停止") +
+              info("本机连接地址",data.host + ":" + data.port) + info("数据目录",data.data_dir) + info("进程守护","systemd 在服务异常退出时重启") +
+              '<div class="am-ops"><button class="btn btn-sm btn-plain" data-redis-service="' + (running ? "stop" : "start") + '">' + (running ? "停止" : "启动") + '</button>' +
+              (running ? '<button class="btn btn-sm btn-plain" data-redis-service="restart">重启并应用配置</button>' : '') +
+              '<button class="btn btn-sm btn-plain" id="redis-password">修改访问密码</button></div>';
+            qsa("[data-redis-service]",view).forEach(function(button) {
+              button.onclick = async function() {
+                var action = button.dataset.redisService;
+                if (action !== "start" && !(await confirmDlg("此操作会中断 Redis 客户端连接，确定继续？",{danger:true}))) return;
+                if (seq === id) task(function() { return api("/apps/instances/redis-native/" + action,{method:"POST",body:{}}); },button,id);
+              };
+            });
+            qs("#redis-password",view).onclick = async function() {
+              var values = await promptDlg("修改 Redis 访问密码（服务运行中会重启）",[{key:"password",label:"新密码",required:true,type:"password",placeholder:"至少 8 字节"}]);
+              if (values && seq === id) task(function() { return self.redisRequest("password",values); },this,id);
+            };
+          }
+          return;
+        }
+        var result = await self.redisRequest(next);
+        if (seq !== id) return;
+        if (next === "logs") {
+          view.innerHTML = '<p class="help">最近 120 行服务日志</p><pre class="am-raw">' + esc(result.logs || "暂无日志") + '</pre><button class="btn btn-plain btn-sm" id="redis-log-refresh">刷新</button>';
+          qs("#redis-log-refresh",view).onclick = function() { show("logs"); };
+          return;
+        }
+        var raw = next === "config";
+        var help = raw ? esc(result.path) + " · 保存前校验配置。监听地址、认证文件和数据路径由面板管理。"
+          : next === "persistence" ? 'AOF 保持启用。RDB 规则按“秒数 写入次数”成对填写，填两个半角引号关闭自动快照。' : "内存上限支持 mb、gb 等单位。修改淘汰策略可能导致缓存键被淘汰。";
+        view.innerHTML = '<form id="redis-settings-form"><p class="help">' + help + '</p>' +
+          (raw ? '<textarea name="content" class="textarea mono" aria-label="redis.conf" rows="18" spellcheck="false"></textarea>' : '<div class="form-grid">' + formFields(result) + '</div>') +
+          '<div class="am-ops" style="margin-top:12px"><button type="submit" class="btn btn-primary btn-sm">保存配置</button>' +
+          (next === "persistence" ? '<button type="button" class="btn btn-plain btn-sm" id="redis-rdb-open">RDB 快照</button>' : '') + '</div></form>';
+        var form = qs("#redis-settings-form",view);
+        if (raw) form.elements.content.value = result.content;
+        else result.forEach(function(field) { form.elements[field.key].value = field.value; });
+        function changes() {
+          var values = {};
+          result.forEach(function(field) {
+            var value = form.elements[field.key].value.trim();
+            if (value !== field.value) values[field.key] = value;
+          });
+          return values;
+        }
+        dirty = function() { return raw ? form.elements.content.value !== result.content : Object.keys(changes()).length > 0; };
+        form.onsubmit = async function(e) {
+          e.preventDefault();
+          if (!dirty()) { toast("配置未修改"); return; }
+          if (await confirmDlg("保存后会重启运行中的 Redis，确定继续？",{danger:true}) && seq === id) {
+            task(function() { return self.redisRequest(next + "-save",raw ? {content:form.elements.content.value} : {settings:changes()}); },qs('button[type="submit"]',form),id);
+          }
+        };
+        if (next === "persistence") qs("#redis-rdb-open",view).onclick = function() { self.redisSnapshotDialog(); };
+      } catch (e) { if (seq === id) view.innerHTML = emptyState("warn","加载失败",e.message); }
+    }
+    qsa("[data-redis-tab]",m.el).forEach(function(button) {
+      button.onclick = async function() { if (tab !== this.dataset.redisTab && await confirmExit() && this.isConnected) show(this.dataset.redisTab); };
+    });
+    show("service");
   },
   installNativeRedisDialog(el, instance, sideBySide) {
     var self = this, upgrading = !!instance;
@@ -4162,20 +4276,210 @@ PAGES.databases = {
   title: "数据库",
   tab: {},
   SYSTEM_DBS: ["information_schema", "mysql", "performance_schema", "sys", "postgres", "template0", "template1"],
+  async renderRedis(el, instance, switcher) {
+    var self = this, app = PAGES.apps;
+    el.innerHTML = '<div class="waf-hero db-hero"><div class="waf-hero-left">' + iconBox("database",46) +
+      '<div class="stat-meta"><h3>原生 Redis ' + stateTag(instance.status === "running","运行中","已停止") + '</h3></div></div>' +
+      '<a class="btn btn-sm btn-plain" href="#/apps?tab=installed">应用管理</a></div>' + switcher +
+      '<div class="card page-fade" style="margin-top:12px" id="redis-db-card"></div>';
+    qsa("[data-inst]",el).forEach(function(button) {
+      button.onclick = function() { self.tab = {key:this.dataset.inst}; self.render(el); };
+    });
+    var card = qs("#redis-db-card",el);
+    if (instance.status !== "running") {
+      card.innerHTML = emptyState("warn","Redis 未运行","请在应用商店启动 Redis 后管理键");
+      return;
+    }
+    var catalog, db = 0, cursor = "0", next = "0", history = [], keys = [], sequence = 0;
+    card.innerHTML = '<div class="card-title"><span>Redis 键管理</span></div><div id="redis-db-inner"></div>';
+    var body = qs("#redis-db-inner",card);
+    async function renderCatalog() {
+      try {
+        catalog = await app.redisRequest("databases");
+        if (!body.isConnected) return;
+        if (!catalog.enabled) {
+          body.innerHTML = '<p class="help">首次启用会为面板专用账号增加键管理权限并重启 Redis。</p><button class="btn btn-primary btn-sm" id="redis-keys-enable">启用键管理</button>';
+          qs("#redis-keys-enable",body).onclick = async function() {
+            var button = this;
+            if (!(await confirmDlg("启用键管理会重启 Redis，确定继续？",{danger:true}))) return;
+            button.disabled = true;
+            try {
+              var task = await app.redisRequest("keys-enable");
+              taskModal(task.task_id,function(status) { if (status === "success" && body.isConnected) renderCatalog(); });
+            } catch (e) { toast(e.message,"error"); }
+            finally { button.disabled = false; }
+          };
+          return;
+        }
+        setup();
+      } catch (e) { body.innerHTML = emptyState("warn","读取 Redis 逻辑库失败",e.message); }
+    }
+    function setup() {
+      body.innerHTML = '<div class="am-ops"><button class="btn btn-sm btn-primary" id="redis-key-add">添加键</button>' +
+        '<button class="btn btn-sm btn-plain" id="redis-key-snapshot">RDB 快照</button>' +
+        '<button class="btn btn-sm btn-plain" id="redis-key-delete" disabled>删除所选</button>' +
+        '<button class="btn btn-sm btn-danger" id="redis-db-clear">清空当前库</button></div>' +
+        '<form id="redis-key-filter" class="am-ops" style="margin:14px 0"><select name="db" class="select" aria-label="逻辑库"></select>' +
+        '<input name="pattern" class="input" style="max-width:260px" placeholder="键名或模式，例如 session:*" aria-label="搜索键名">' +
+        '<button class="btn btn-sm btn-plain" type="submit">搜索 / 刷新</button></form>' +
+        '<div id="redis-db-table"></div><div class="am-ops" style="margin-top:12px">' +
+        '<button class="btn btn-sm btn-plain" id="redis-key-prev" disabled>上一批</button>' +
+        '<button class="btn btn-sm btn-plain" id="redis-key-next" disabled>下一批</button></div>';
+      var filter = qs("#redis-key-filter",body);
+      var selected = filter.elements.db;
+      selected.innerHTML = catalog.databases.map(function(item) {
+        return '<option value="' + item.index + '">DB' + item.index + '（' + item.keys + ' 个键）</option>';
+      }).join("");
+      selected.value = String(db);
+      selected.onchange = function() { db = Number(this.value); reload(); };
+      filter.onsubmit = function(e) { e.preventDefault(); reload(); };
+      qs("#redis-key-prev",body).onclick = function() { if (history.length) { cursor = history.pop(); scan(); } };
+      qs("#redis-key-next",body).onclick = function() { if (next !== "0") { history.push(cursor); cursor = next; scan(); } };
+      qs("#redis-key-snapshot",body).onclick = function() { app.redisSnapshotDialog(); };
+      qs("#redis-key-add",body).onclick = createKey;
+      qs("#redis-key-delete",body).onclick = function() {
+        var ids = qsa("[data-redis-selection]:checked",body).map(function(input) { return keys[Number(input.dataset.redisSelection)].id; });
+        removeKeys(ids);
+      };
+      qs("#redis-db-clear",body).onclick = async function() {
+        var active = db, label = "DB" + active;
+        var values = await promptDlg("清空 " + label,[{key:"confirmation",label:"输入 " + label + " 确认永久删除本库所有键",required:true}]);
+        if (!values || !body.isConnected) return;
+        try {
+          await app.redisRequest("keys-clear",{db:active,confirmation:values.confirmation.trim()});
+          toast(label + " 已清空");
+          reload();
+        } catch (e) { toast(e.message,"error"); }
+      };
+      reload();
+    }
+    function reload() { cursor = "0"; next = "0"; history = []; scan(); }
+    async function scan() {
+      var id = ++sequence, filter = qs("#redis-key-filter",body);
+      var table = qs("#redis-db-table",body), currentDB = db;
+      qs("#redis-key-delete",body).disabled = true;
+      qs("#redis-key-prev",body).disabled = qs("#redis-key-next",body).disabled = true;
+      table.innerHTML = skeletonTable(3,4);
+      try {
+        var raw = await app.redisRequest("keys",{db:currentDB,cursor:cursor,pattern:filter.elements.pattern.value.trim()});
+        if (id !== sequence || !table.isConnected) return;
+        keys = raw.keys;
+        next = raw.cursor;
+        filter.elements.db.options[filter.elements.db.selectedIndex].text = "DB" + currentDB + "（" + raw.total + " 个键）";
+        qs("#redis-key-prev",body).disabled = !history.length;
+        qs("#redis-key-next",body).disabled = next === "0";
+        if (!keys.length) {
+          table.innerHTML = emptyState("database","本批没有匹配的键",next === "0" ? "" : "可继续查看下一批。");
+          return;
+        }
+        table.innerHTML = '<div class="table-scroll"><table class="table"><thead><tr><th><input type="checkbox" id="redis-select-all" aria-label="选择本批键"></th><th>键名</th><th>类型</th><th>长度</th><th>有效期</th><th>操作</th></tr></thead><tbody>' +
+          keys.map(function(key,i) {
+            return '<tr><td><input type="checkbox" aria-label="选中键" data-redis-selection="' + i + '"></td>' +
+              '<td class="mono" style="overflow-wrap:anywhere">' + esc(key.name || "（空键名）") + '</td><td>' + esc(key.type) + '</td><td>' +
+              (key.length < 0 ? "—" : key.length) + '</td><td>' + (key.ttl_ms === -1 ? "永久" : Math.ceil(key.ttl_ms / 1000) + " 秒") +
+              '</td><td><button class="btn btn-xs btn-plain" data-redis-open="' + i + '">查看</button> <button class="btn btn-xs btn-danger" data-redis-remove="' + i + '">删除</button></td></tr>';
+          }).join("") + '</tbody></table></div>';
+        var selections = qsa("[data-redis-selection]",table);
+        function selectionChanged() { qs("#redis-key-delete",body).disabled = !selections.some(function(input) { return input.checked; }); }
+        selections.forEach(function(input) { input.onchange = selectionChanged; });
+        qs("#redis-select-all",table).onchange = function() { var checked = this.checked; selections.forEach(function(input) { input.checked = checked; }); selectionChanged(); };
+        qsa("[data-redis-open]",table).forEach(function(button) { button.onclick = function() { detail(keys[Number(this.dataset.redisOpen)]); }; });
+        qsa("[data-redis-remove]",table).forEach(function(button) { button.onclick = function() { removeKeys([keys[Number(this.dataset.redisRemove)].id]); }; });
+      } catch (e) { if (id === sequence) table.innerHTML = emptyState("warn","读取键失败",e.message); }
+    }
+    async function removeKeys(ids) {
+      var active = db;
+      if (!ids.length || !(await confirmDlg("删除 DB" + active + " 中选中的 " + ids.length + " 个键？",{danger:true}))) return;
+      try { await app.redisRequest("keys-delete",{db:active,ids:ids}); reload(); }
+      catch (e) { toast(e.message,"error"); }
+    }
+    function createKey() {
+      var active = db;
+      var l = openLayer({
+        title:"添加键 · DB" + active,width:560,
+        body:'<div class="form-item"><label for="redis-new-key">键名</label><input class="input mono" id="redis-new-key"></div>' +
+          '<div class="form-item"><label for="redis-key-type">类型</label><select class="select" id="redis-key-type"><option value="string">String</option><option value="hash">Hash</option><option value="list">List</option><option value="set">Set</option><option value="zset">Sorted Set</option></select></div>' +
+          '<div class="form-item"><label for="redis-key-value">键值</label><textarea class="textarea mono" id="redis-key-value" rows="5"></textarea><div class="help" id="redis-value-format"></div></div>' +
+          '<div class="form-item"><label for="redis-key-ttl">有效期（秒）</label><input class="input" type="number" min="0" id="redis-key-ttl" placeholder="留空为永久"></div>',
+        footer:'<button class="btn btn-plain" data-act="close">取消</button><button class="btn btn-primary" data-act="save">添加</button>'
+      });
+      var kind = qs("#redis-key-type",l.el);
+      var hints = {string:"输入文本",hash:'JSON 对象，例如 {"name":"Redis"}',list:'JSON 数组，例如 ["a","b"]',set:'JSON 数组，例如 ["a","b"]',zset:'JSON 数组，例如 [{"member":"a","score":1}]'};
+      kind.onchange = function() { qs("#redis-value-format",l.el).textContent = hints[kind.value]; };
+      kind.onchange();
+      qs('[data-act="close"]',l.el).onclick = l.close;
+      qs('[data-act="save"]',l.el).onclick = async function() {
+        this.disabled = true;
+        try {
+          var value = qs("#redis-key-value",l.el).value, ttl = qs("#redis-key-ttl",l.el).value;
+          if (kind.value !== "string") { try { value = JSON.parse(value); } catch (e) { throw new Error(hints[kind.value]); } }
+          await app.redisRequest("key-write",{db:active,name:qs("#redis-new-key",l.el).value,type:kind.value,value:value,ttl_seconds:ttl === "" ? null : Number(ttl)});
+          l.close(); reload();
+        } catch (e) { toast(e.message,"error"); }
+        finally { this.disabled = false; }
+      };
+    }
+    async function detail(key) {
+      var active = db;
+      try {
+        var data = await app.redisRequest("key",{db:active,id:key.id});
+        if (!body.isConnected) return;
+        var l = openLayer({
+          title:"Redis 键 · DB" + active,width:640,
+          body:'<p class="mono" style="overflow-wrap:anywhere">' + esc(data.name || "（空键名）") + '</p><p class="help">' + esc(data.type) +
+            (data.preview ? " · 值预览" : "") + '</p><textarea class="textarea mono" aria-label="键值" rows="8" id="redis-detail-value"' + (data.editable ? '' : ' readonly') + '></textarea>' +
+            '<div class="form-item"><label for="redis-detail-ttl">有效期（秒）</label><input class="input" type="number" min="0" id="redis-detail-ttl" placeholder="留空保留，填 0 设为永久"></div>',
+          footer:'<button class="btn btn-plain" data-act="close">关闭</button><button class="btn btn-primary" data-act="save">' + (data.editable ? "保存" : "更新有效期") + '</button>'
+        });
+        var value = qs("#redis-detail-value",l.el);
+        value.value = typeof data.value === "string" ? data.value : JSON.stringify(data.value,null,2);
+        qs('[data-act="close"]',l.el).onclick = l.close;
+        qs('[data-act="save"]',l.el).onclick = async function() {
+          var ttl = qs("#redis-detail-ttl",l.el).value;
+          if (!data.editable && ttl === "") { toast("请输入新的有效期"); return; }
+          this.disabled = true;
+          try {
+            var req = {db:active,id:key.id,ttl_seconds:ttl === "" ? null : Number(ttl)};
+            if (data.editable) req.value = value.value;
+            await app.redisRequest(data.editable ? "key-write" : "key-ttl",req);
+            l.close(); reload();
+          } catch (e) { toast(e.message,"error"); }
+          finally { this.disabled = false; }
+        };
+      } catch (e) { toast(e.message,"error"); }
+    }
+    await renderCatalog();
+  },
   async render(el) {
     el.innerHTML = skeletonCards(2);
-    let instances = [];
-    try { instances = (await api("/db/instances")) || []; }
+    let instances = [], appInstances = [];
+    try { [instances, appInstances] = await Promise.all([api("/db/instances"), api("/apps/instances").catch(function() { return []; })]); }
     catch (e) { el.innerHTML = emptyState("warn", "加载失败", e.message); return; }
+    instances = instances || [];
+    appInstances = appInstances || [];
     var running = instances.filter((i) => i.running);
     var typeNames = Object.fromEntries(instances.map(function(i) { return [i.key, i.native && i.type === "mysql" ? "原生 MySQL" : i.name]; }));
 
     var self = this;
+    var redis = appInstances.find(function(i) { return PAGES.apps.isNativeRedis(i); });
+    var choices = running.slice();
+    if (redis) choices.push({key:redis.key,name:"原生 Redis"});
+    if (!choices.some(function(i) { return i.key === self.tab.key; }) && choices.length) {
+      this.tab = {key:choices[0].key,database:"",table:""};
+    }
+    var instBar = choices.length > 1 ? '<div class="db-chipbar">' + choices.map(function(i) {
+      return '<button type="button" class="db-chip' + (self.tab.key === i.key ? ' active' : '') + '" data-inst="' +
+        esc(i.key) + '"><span class="dot"></span>' + esc(typeNames[i.key] || i.name) + '</button>';
+    }).join("") + '</div>' : "";
+    if (redis && this.tab.key === redis.key) {
+      await this.renderRedis(el,redis,instBar);
+      return;
+    }
     if (!running.length) {
       // 有安装记录但容器被删:给出重建指引,而不是笼统引导"去安装"(商店会显示已安装,无路可走)
       var missingDb = "";
       try {
-        var appInsts0 = (await api("/apps/instances")) || [];
+        var appInsts0 = appInstances;
         var dbTypes = ["mysql", "mariadb", "postgresql"];
         var m = appInsts0.find(function(i) { return dbTypes.indexOf(i.key) >= 0 && i.status === "missing" && i.install_mode !== "native"; });
         if (m) missingDb = ({ mysql: "MySQL", mariadb: "MariaDB", postgresql: "PostgreSQL" })[m.key] || m.key;
@@ -4204,7 +4508,7 @@ PAGES.databases = {
     // phpMyAdmin 快捷入口(应用商店已安装且运行时显示真实访问地址)
     var pma = null, nativePMA = false;
     try {
-      const appInsts = (await api("/apps/instances").catch(function() { return []; })) || [];
+      const appInsts = appInstances;
       nativePMA = appInsts.some(function(i) { return PAGES.apps.isNativePMA(i) && i.status === "running"; });
       const pmaInst = appInsts.find(function(i) { return i.key === "phpmyadmin" && i.status === "running"; });
       if (pmaInst) pma = { url: "http://" + location.hostname + ":" + (pmaInst.params && pmaInst.params.Port || "8082") + "/", label: "phpMyAdmin" };
@@ -4224,15 +4528,6 @@ PAGES.databases = {
       (nativePMA && isMySQLLike ? '<button class="btn btn-sm btn-plain" id="db-pma">' + I("external") + ' phpMyAdmin</button>' :
         pma && !activeDB.native && isMySQLLike ? '<a class="btn btn-sm btn-plain" href="' + esc(pma.url) + '" target="_blank" rel="noopener">' + I("external") + " " + esc(pma.label) + "</a>" : "") +
       '<button class="btn btn-sm btn-plain" id="db-refresh" title="刷新">' + I("refresh") + "</button></div></div>";
-    // 实例切换 chips(多个数据库服务同时运行时)
-    var instBar = "";
-    if (running.length > 1) {
-      instBar = '<div class="db-chipbar">' + running.map(function(i) {
-        var on = self.tab.key === i.key;
-        return '<span class="db-chip' + (on ? " active" : "") + '" data-inst="' + esc(i.key) + '"><span class="dot"></span>' + esc(typeNames[i.key] || i.key) + "</span>";
-      }).join("") + "</div>";
-    }
-
     el.innerHTML = head + instBar +
       '<div class="card page-fade" style="margin-top:12px">' +
       '<div class="card-title"><span>数据库<span id="db-sys-slot" style="margin-left:8px"></span></span><span class="title-actions"><button class="btn btn-sm btn-primary" id="db-new">' + I("plus") + " 添加数据库</button></span></div>" +
