@@ -37,7 +37,7 @@ type Job struct {
 	BackupDir string `json:"backup_dir,omitempty"`
 	DBKey     string `json:"db_key,omitempty"`  // dbbackup:数据库类型 mysql/mariadb/postgresql
 	DBName    string `json:"db_name,omitempty"` // dbbackup:库名
-	Remote    bool   `json:"remote,omitempty"`  // 备份完成后同时上传到 SFTP 远程
+	Remote    bool   `json:"remote,omitempty"`  // 备份完成后同时上传到远程
 	Keep      int    `json:"keep,omitempty"`
 	Enabled   bool   `json:"enabled"`
 	CreatedAt string `json:"created_at"`

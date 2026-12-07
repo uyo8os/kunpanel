@@ -68,7 +68,7 @@ func Templates() []Template {
 	// 目录只提供维护中的内置应用。自定义应用属于用户数据，仍保留。
 	allowed := map[string]bool{
 		"nginx": true, "php": true, "mysql": true,
-		"postgresql": true, "phpmyadmin": true, "redis": true,
+		"postgresql": true, "phpmyadmin": true, "redis": true, "pure-ftpd": true,
 	}
 	var templates []Template
 	for _, tpl := range builtinTemplates() {
@@ -723,6 +723,10 @@ networks:
 			WebURL: func(p map[string]string) string { return fmt.Sprintf("http://<IP>:%s", pval(p, "HttpPort", "8080")) },
 		},
 		{
+			Key: "pure-ftpd", Name: "Pure-FTPd", Category: "运行环境", Icon: "folder", Version: "官方版本",
+			Desc: "原生 FTP 文件传输服务，支持显式 FTPS、虚拟账号、独立根目录和传输日志。",
+		},
+		{
 			Key: "vsftpd", Name: "FTP 服务(vsftpd)", Category: "运行环境", Icon: "folder", Version: "latest",
 			Desc: "vsftpd FTP 服务端:账号密码登录,支持被动模式,FTP 客户端直连管理文件",
 			Params: []Param{
@@ -919,6 +923,10 @@ func List() ([]Instance, error) {
 		}
 	}
 	for i := range list {
+		if list[i].Key == NativeFTPKey && list[i].InstallMode == "native" {
+			refreshNativeFTP(&list[i])
+			continue
+		}
 		if list[i].Key == NativeRedisKey && list[i].InstallMode == "native" {
 			list[i].Status = nativeredis.Status()
 			if version := nativeredis.Version(); list[i].Params != nil && version != "" {
@@ -1042,6 +1050,9 @@ func SanitizeParamsPublic(tpl Template, params map[string]string) map[string]str
 
 // RenderComposePublic 供测试与外部调用的 compose 渲染入口
 func RenderComposePublic(tpl Template, params map[string]string, w io.Writer) error {
+	if tpl.ComposeFrom == nil {
+		return fmt.Errorf("%s 仅支持原生安装", tpl.Name)
+	}
 	_, err := io.WriteString(w, tpl.ComposeFrom(sanitizeParams(tpl, params)))
 	return err
 }
@@ -1056,6 +1067,9 @@ func Install(key string, params map[string]string) (string, error) {
 	tpl, ok := GetTemplate(key)
 	if !ok {
 		return "", fmt.Errorf("未知应用: %s", key)
+	}
+	if tpl.ComposeFrom == nil {
+		return "", fmt.Errorf("%s 仅支持原生安装", tpl.Name)
 	}
 	for _, p := range tpl.Params {
 		if p.Required && strings.TrimSpace(params[p.Key]) == "" && p.Default == "" {
@@ -1451,6 +1465,9 @@ func ReRenderCompose(key string) error {
 	tpl, ok := instanceTemplate(templateKeyOf(key))
 	if !ok {
 		return fmt.Errorf("未知应用: %s", key)
+	}
+	if tpl.ComposeFrom == nil {
+		return fmt.Errorf("%s 仅支持原生安装", tpl.Name)
 	}
 	list := loadInstances()
 	var inst *Instance

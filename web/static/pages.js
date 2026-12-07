@@ -2196,6 +2196,9 @@ PAGES.websites = {
 
 /* ================= 应用商店 ================= */
 PAGES.apps = {
+  isNativeFTP(instance) {
+    return !!instance && instance.key === "pure-ftpd-native" && instance.install_mode === "native";
+  },
   isNativeRedis(instance) {
     return !!instance && instance.key === "redis-native" && instance.install_mode === "native";
   },
@@ -2275,6 +2278,7 @@ PAGES.apps = {
         if (t.key === "phpmyadmin") inst = instances.find(function(x) { return self.isNativePMA(x); });
         if (t.key === "postgresql") inst = instances.find(function(x) { return self.isNativePG(x); });
         if (t.key === "redis") inst = instances.find(function(x) { return self.isNativeRedis(x); });
+        if (t.key === "pure-ftpd") inst = instances.find(function(x) { return self.isNativeFTP(x); });
         if (!inst) inst = instances.find(function(x) { return t.key === "php" ? /^php[0-9]*$/.test(x.key) : x.key === t.key; });
         // 新手推荐标识:建站三件套
         var rec = { php: "建站必装", mysql: "网站数据库", wordpress: "一键建站" }[t.key];
@@ -2416,7 +2420,8 @@ PAGES.apps = {
           var nativePMA = self.isNativePMA(r);
           var nativePG = self.isNativePG(r);
           var nativeRedis = self.isNativeRedis(r);
-          var nativeApp = nativeNginx || nativePHP || nativeMySQL || nativePMA || nativePG || nativeRedis;
+          var nativeFTP = self.isNativeFTP(r);
+          var nativeApp = nativeNginx || nativePHP || nativeMySQL || nativePMA || nativePG || nativeRedis || nativeFTP;
           var statusTag = r.status === "running"
             ? '<span class="tag tag-success"><span class="dot on"></span>运行中</span>'
             : (r.status === "missing"
@@ -2425,7 +2430,7 @@ PAGES.apps = {
           var ver = r.params && r.params.Version ? '<span class="tag tag-info" style="margin-left:6px">' + esc(r.params.Version) + '</span>' : "";
           html += '<tr><td><b>' + esc(r.name) + '</b>' + ver + (nativeApp ? ' <span class="tag tag-info">原生</span>' : '') + '<span data-upd-badge="' + r.key + '" style="margin-left:6px"></span></td><td><span class="mono">' + esc(r.key) + '</span></td>';
           html += '<td>' + statusTag + '</td>';
-          var canManage = nativePMA || nativePG || nativeRedis || r.key === "nginx" || r.key === "openresty" ||
+          var canManage = nativePMA || nativePG || nativeRedis || nativeFTP || r.key === "nginx" || r.key === "openresty" ||
             nativeMySQL || r.key === "mysql" || r.key === "mariadb" || r.key === "postgresql" || r.key === "redis" ||
             r.key === "python" || r.key === "nodejs" || r.key === "golang" ||
             /^php[0-9]*$/.test(r.key);
@@ -2476,6 +2481,11 @@ PAGES.apps = {
           var badge = body.querySelector('[data-upd-badge="' + r.key + '"]');
           if (!badge) return null;
           var base = /^php[0-9]*$/.test(r.key) ? "php" : r.key;
+          if (self.isNativeFTP(r)) {
+            return api("/apps/pure-ftpd/versions").then(function(result) {
+              return {r: r, badge: badge, tags: [result.latest], native: true};
+            }).catch(function() { return {r: r, badge: badge, tags: [], native: true}; });
+          }
           if (self.isNativeRedis(r)) {
             return api("/apps/redis/versions").then(function(result) {
               var major = ((r.params && r.params.Version) || "").split(".")[0];
@@ -2542,6 +2552,7 @@ PAGES.apps = {
                   if (self.isNativePMA(inst)) self.installNativePMADialog(el, inst);
                   else if (self.isNativePG(inst)) self.installNativePGDialog(el, inst);
                   else if (self.isNativeRedis(inst)) self.installNativeRedisDialog(el, inst);
+                  else if (self.isNativeFTP(inst)) self.installNativeFTPDialog(el, inst);
                   else if (self.isNativeMySQL(inst)) self.installNativeMySQLDialog(el, inst);
                   else if (isPHP) self.installNativePHPDialog(el, inst);
                   else self.installNativeNginxDialog(el, templates.find(function(x) { return x.key === "nginx"; }), inst);
@@ -2598,6 +2609,8 @@ PAGES.apps = {
               ? "卸载原生 <b>PostgreSQL</b>？服务将停止，数据库文件、角色和配置会保留。"
               : self.isNativeRedis(target)
               ? "卸载原生 <b>Redis</b>？服务将停止，持久化数据、端口和密码会保留。"
+              : self.isNativeFTP(target)
+              ? "卸载原生 <b>Pure-FTPd</b>？服务将停止，FTP 账号、目录和文件会保留。"
               : self.isNativeMySQL(target)
               ? "卸载原生 <b>MySQL</b>？服务会停止，数据库文件、账号和配置会保留。"
               : target && target.install_mode === "native" && key === "nginx"
@@ -2752,6 +2765,7 @@ PAGES.apps = {
   appManagerDialog(key, instance, pageEl, template) {
     if (this.isNativePMA(instance)) return this.nativePMAManagerDialog(instance, pageEl);
     if (this.isNativeRedis(instance)) return this.nativeRedisManagerDialog(instance, pageEl);
+    if (this.isNativeFTP(instance)) return this.nativeFTPManagerDialog(instance, pageEl);
     if (this.isNativeMySQL(instance)) return this.nativeMySQLManagerDialog(instance, pageEl);
     if (this.isNativePG(instance)) return this.nativeDatabaseManagerDialog(instance, pageEl);
     if (/^php[0-9]*$/.test(key) && instance && instance.install_mode === "native") {
@@ -3596,6 +3610,245 @@ PAGES.apps = {
     };
     load();
   },
+  installNativeFTPDialog(el, instance) {
+    var self = this, latest;
+    var m = modal({
+      title: instance ? "升级 Pure-FTPd" : "安装 Pure-FTPd",
+      body: '<p id="ftp-release" class="help" role="status"></p>' +
+        '<div class="form-item"><label for="ftp-install-port">FTP 控制端口</label>' +
+        '<input type="number" class="input" id="ftp-install-port" value="21" min="1" max="65535" required></div>',
+      footer: '<button class="btn btn-plain" data-act="close">关闭</button>' +
+        '<button class="btn btn-plain" data-act="refresh">刷新版本</button>' +
+        '<button class="btn btn-primary" data-act="install" disabled>' + (instance ? "升级" : "安装") + '</button>'
+    });
+    var state = qs("#ftp-release", m.el), port = qs("#ftp-install-port", m.el);
+    var install = qs('[data-act="install"]', m.el), refresh = qs('[data-act="refresh"]', m.el);
+    async function load() {
+      install.disabled = refresh.disabled = true;
+      state.textContent = "正在查询官方正式版…";
+      try {
+        var data = await api("/apps/pure-ftpd/versions");
+        if (!state.isConnected) return;
+        latest = data.latest;
+        if (data.retained_port) port.value = data.retained_port;
+        port.readOnly = !!data.retained_port || !!instance;
+        var newer = !instance || self.isNewerVersion(latest, data.installed);
+        state.textContent = (instance ? "当前版本 " + data.installed + " · " : "") +
+          "官方正式版 " + latest + (newer ? "" : " · 已是最新版本");
+        install.disabled = !newer;
+      } catch (e) { state.textContent = e.message; }
+      finally { refresh.disabled = false; }
+    }
+    qs('[data-act="close"]', m.el).onclick = m.close;
+    refresh.onclick = load;
+    install.onclick = async function() {
+      if (!latest || !port.reportValidity()) return;
+      install.disabled = true;
+      try {
+        var task = await api("/apps/install", {method:"POST", body:{key:"pure-ftpd", params:{
+          Version:latest, Port:port.value, UpgradeKey:instance ? instance.key : ""
+        }}});
+        m.close();
+        taskModal(task.id || task.task_id, function() { self.render(el); });
+      } catch (e) { toast(e.message, "error"); install.disabled = false; }
+    };
+    load();
+  },
+  nativeFTPManagerDialog(instance, pageEl) {
+    var self = this, appURL = "/apps/instances/" + encodeURIComponent(instance.key);
+    var runtimeURL = appURL + "/runtime";
+    var tabs = {service:"服务", accounts:"用户管理", ports:"端口配置", config:"配置文件", logs:"日志管理"};
+    var seq = 0;
+    var m = modal({
+      title:"应用管理 · Pure-FTPd", width:850,
+      body:'<div class="hub-tabs">' + Object.keys(tabs).map(function(key) {
+        return '<button type="button" class="hub-tab" data-ftp-tab="' + key + '">' + tabs[key] + '</button>';
+      }).join("") + '</div><div id="ftp-view"></div>',
+      footer:'<button class="btn btn-plain" data-act="close">关闭</button>',
+      onClose:function() { seq++; }
+    });
+    var view = qs("#ftp-view", m.el);
+    qs('[data-act="close"]', m.el).onclick = m.close;
+    function post(path, body) {
+      return api(path, {method:"POST", body:body || {}, timeout:0});
+    }
+    function info(label, value) {
+      return '<div class="am-info-row"><div class="am-info-label">' + label +
+        '</div><div class="am-info-val mono">' + esc(value || "—") + '</div></div>';
+    }
+    function connection(data, account) {
+      var text = "FTP 显式 TLS\n主机 " + location.hostname + "\n端口 " + data.settings.port +
+        (account ? "\n用户名 " + account.name : "") +
+        (data.fingerprint ? "\n证书 SHA-256 " + data.fingerprint.match(/.{1,2}/g).join(":") : "") +
+        (data.tls_public_key_pin ? "\nFTPS 公钥指纹 " + data.tls_public_key_pin : "");
+      var layer = openLayer({
+        title:"连接信息", width:560, body:'<pre class="am-raw">' + esc(text) + '</pre>',
+        footer:'<button class="btn btn-plain" data-act="close">关闭</button>'
+      });
+      qs('[data-act="close"]', layer.el).onclick = layer.close;
+    }
+    async function run(button, path, data, tab, id, message) {
+      if (id !== seq) return false;
+      button.disabled = true;
+      try {
+        await post(path, data);
+        if (message) toast(message);
+        if (id === seq) show(tab);
+        return true;
+      } catch (e) {
+        toast(e.message, "error");
+        return false;
+      } finally { button.disabled = false; }
+    }
+    function service(data, id) {
+      var state = {running:"运行中", exited:"已停止", missing:"安装异常"}[data.status];
+      view.innerHTML = info("服务状态", state) + info("当前版本", data.version) +
+        info("连接方式", "FTP 显式 TLS · " + location.hostname + ":" + data.settings.port) +
+        '<div class="am-ops">' + (data.status === "running"
+          ? '<button class="btn btn-plain btn-sm" data-ftp-act="stop">停止</button><button class="btn btn-plain btn-sm" data-ftp-act="restart">重启</button>'
+          : '<button class="btn btn-plain btn-sm" data-ftp-act="start">启动</button>') +
+        '<button class="btn btn-plain btn-sm" id="ftp-connect">连接信息</button>' +
+        '<button class="btn btn-plain btn-sm" id="ftp-upgrade">检查版本 / 升级</button></div>';
+      qsa("[data-ftp-act]", view).forEach(function(button) {
+        button.onclick = async function() {
+          var action = button.dataset.ftpAct;
+          if (action !== "start" && !(await confirmDlg("此操作会中断当前 FTP 连接，确定继续？"))) return;
+          if (await run(button, appURL + "/" + action, {}, "service", id)) self.render(pageEl);
+        };
+      });
+      qs("#ftp-connect", view).onclick = function() { connection(data); };
+      qs("#ftp-upgrade", view).onclick = function() { m.close(); self.installNativeFTPDialog(pageEl, instance); };
+    }
+    async function accountDialog(account, id) {
+      var layer = openLayer({
+        title:account ? "编辑 FTP 账号" : "添加 FTP 账号", width:540,
+        body:'<form id="ftp-account-form"><div class="form-item"><label for="ftp-user">用户名</label>' +
+          '<input class="input mono" id="ftp-user" name="username" maxlength="32" required' + (account ? ' readonly' : '') + '></div>' +
+          '<div class="form-item"><label for="ftp-password">' + (account ? "新密码（留空保留原密码）" : "密码") +
+          '</label><input type="password" class="input" id="ftp-password" name="password" autocomplete="new-password"' + (account ? '' : ' required') + '></div>' +
+          '<div class="form-item"><label for="ftp-home">根目录</label><select class="select" id="ftp-home" name="site" disabled>' +
+          '<option value="">FTP 专用目录（自动创建）</option></select><div class="help" id="ftp-home-help">网站根目录沿用服务器文件权限。</div></div></form>',
+        footer:'<button class="btn btn-plain" data-act="close">取消</button>' +
+          '<button class="btn btn-primary" form="ftp-account-form" type="submit" disabled>保存</button>'
+      });
+      var form = qs("form", layer.el), button = qs('[type="submit"]', layer.el);
+      form.elements.username.value = account ? account.name : "";
+      qs('[data-act="close"]', layer.el).onclick = layer.close;
+      form.onsubmit = async function(e) {
+        e.preventDefault();
+        var values = {name:form.elements.username.value.trim(), password:form.elements.password.value, site_id:form.elements.site.value};
+        if (await run(button, runtimeURL + (account ? "/account-edit" : "/account-add"), values, "accounts", id, "FTP 账号已保存")) layer.close();
+      };
+      try {
+        var sites = await api("/websites");
+        sites.forEach(function(site) {
+          form.elements.site.add(new Option((site.alias || site.domain) + " · " + site.root, site.id));
+        });
+        if (account && account.site_id && !sites.some(function(site) { return site.id === account.site_id; })) {
+          form.elements.site.add(new Option("原网站已移除，请选择根目录", account.site_id));
+        }
+        if (account) form.elements.site.value = account.site_id || "";
+        form.elements.site.disabled = button.disabled = false;
+      } catch (e) { qs("#ftp-home-help", layer.el).textContent = e.message; }
+    }
+    function accounts(data, id) {
+      view.innerHTML = '<div class="store-toolbar" style="margin-bottom:12px"><button class="btn btn-primary" id="ftp-add">添加 FTP 账号</button>' +
+        '<input class="input" id="ftp-search" aria-label="搜索 FTP 用户名" placeholder="搜索用户名"></div><div id="ftp-account-list"></div>';
+      var list = qs("#ftp-account-list", view), filter = qs("#ftp-search", view);
+      function rows() {
+        var visible = data.accounts.filter(function(a) { return a.name.toLowerCase().includes(filter.value.trim().toLowerCase()); });
+        list.innerHTML = visible.length ? '<div class="table-wrap"><table class="table"><thead><tr><th>用户名</th><th>状态</th><th>根目录</th><th>操作</th></tr></thead><tbody>' +
+          visible.map(function(a, i) {
+            return '<tr><td class="mono">' + esc(a.name) + '</td><td>' + stateTag(a.enabled,"已启用","已停用") + '</td>' +
+              '<td><a class="mono" data-ftp-home href="#/files?path=' + esc(encodeURIComponent(a.home)) + '">' + esc(a.home) + '</a></td>' +
+              '<td><div class="am-ops">' + Object.entries({connect:"连接信息", edit:"编辑", toggle:a.enabled ? "停用" : "启用", delete:"删除"}).map(function(pair) {
+                return '<button class="btn btn-xs ' + (pair[0] === "delete" ? "btn-danger-plain" : "btn-plain") +
+                  '" data-ftp-row="' + i + '" data-op="' + pair[0] + '">' + pair[1] + '</button>';
+              }).join("") + '</div></td></tr>';
+          }).join("") + '</tbody></table></div>' : '<p class="help">' + (data.accounts.length ? "没有匹配的账号" : "暂无 FTP 账号") + '</p>';
+        qsa("[data-ftp-home]", list).forEach(function(link) { link.onclick = m.close; });
+        qsa("[data-ftp-row]", list).forEach(function(button) {
+          button.onclick = async function() {
+            var a = visible[Number(button.dataset.ftpRow)], action = button.dataset.op;
+            if (action === "connect") return connection(data, a);
+            if (action === "edit") return accountDialog(a, id);
+            if (action === "delete" && !(await confirmDlg("删除 FTP 账号 <b>" + esc(a.name) + "</b>？目录和文件会保留。", {danger:true}))) return;
+            run(button, runtimeURL + "/account-" + action, {name:a.name, enabled:!a.enabled}, "accounts", id,
+              action === "toggle" && a.enabled ? "已停用，新登录将被拒绝" : "FTP 账号已更新");
+          };
+        });
+      }
+      filter.oninput = rows;
+      qs("#ftp-add", view).onclick = function() { accountDialog(null, id); };
+      rows();
+    }
+    function settings(data, tab, id) {
+      var port = tab === "ports";
+      var fields = port
+        ? [["port","控制端口",1,65535], ["passive_first","被动端口起点",1024,65535], ["passive_last","被动端口终点",1024,65535], ["passive_ip","被动模式公网 IPv4（可选）"]]
+        : [["max_clients","最大连接数",1,500], ["max_per_ip","单 IP 最大连接数",1,500], ["idle_minutes","空闲超时（分钟）",1,120]];
+      view.innerHTML = '<form id="ftp-settings"><div class="form-grid">' + fields.map(function(field) {
+        return '<div class="form-item"><label for="ftp-' + field[0] + '">' + field[1] + '</label><input class="input" id="ftp-' +
+          field[0] + '" name="' + field[0] + '"' +
+          (field.length > 2 ? ' type="number" min="' + field[2] + '" max="' + field[3] + '" required' : '') + '></div>';
+      }).join("") + '</div>' + (port ? '<p class="help">远程使用时，防火墙和 NAT 需要允许控制端口及被动端口范围。</p>' :
+        '<div class="form-item"><label for="ftp-conf">当前配置文件</label><p class="help mono">' + esc(data.path) +
+        '</p><textarea class="textarea mono" id="ftp-conf" rows="10" readonly>' + esc(data.config) + '</textarea></div>') +
+        '<button class="btn btn-primary" type="submit">保存设置</button></form>';
+      var form = qs("#ftp-settings", view);
+      fields.forEach(function(field) { form.elements[field[0]].value = data.settings[field[0]]; });
+      form.onsubmit = async function(event) {
+        event.preventDefault();
+        if (data.status === "running" && !(await confirmDlg("保存后将重启服务并中断当前 FTP 连接，确定继续？"))) return;
+        var values = {};
+        fields.forEach(function(field) {
+          var input = form.elements[field[0]];
+          values[field[0]] = input.type === "number" ? input.valueAsNumber : input.value.trim();
+        });
+        run(qs('[type="submit"]', form), runtimeURL + (port ? "/ports" : "/limits"), values, tab, id, "Pure-FTPd 设置已保存");
+      };
+    }
+    function logs(id) {
+      view.innerHTML = '<div class="am-ops"><select class="select" id="ftp-log-kind" aria-label="日志类型" style="width:auto">' +
+        '<option value="service-log">服务日志</option><option value="transfer-log">传输日志</option></select>' +
+        '<button class="btn btn-plain btn-sm" id="ftp-log-refresh">刷新</button></div><pre class="am-raw" id="ftp-log-content" tabindex="0" style="max-height:45vh"></pre>';
+      var kind = qs("#ftp-log-kind", view), content = qs("#ftp-log-content", view), revision = 0;
+      async function refresh() {
+        var current = ++revision;
+        content.textContent = "加载中…";
+        try {
+          var result = await api(runtimeURL + "/" + kind.value, {method:"POST", body:{}});
+          if (id === seq && current === revision) {
+            content.textContent = result.content || "暂无日志";
+            content.scrollTop = content.scrollHeight;
+          }
+        } catch (e) { if (id === seq && current === revision) content.textContent = e.message; }
+      }
+      kind.onchange = qs("#ftp-log-refresh", view).onclick = refresh;
+      refresh();
+    }
+    async function show(tab) {
+      var id = ++seq;
+      qsa("[data-ftp-tab]", m.el).forEach(function(button) {
+        var active = button.dataset.ftpTab === tab;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", active);
+      });
+      view.innerHTML = '<div class="boot-loading" style="height:65px"><div class="spinner"></div></div>';
+      if (tab === "logs") return logs(id);
+      try {
+        var data = await api(runtimeURL);
+        if (id !== seq) return;
+        if (tab === "service") service(data, id);
+        else if (tab === "accounts") accounts(data, id);
+        else settings(data, tab, id);
+      } catch (e) { if (id === seq) view.innerHTML = emptyState("warn", "读取 Pure-FTPd 失败", e.message); }
+    }
+    qsa("[data-ftp-tab]", m.el).forEach(function(button) {
+      button.onclick = function() { show(button.dataset.ftpTab); };
+    });
+    show("service");
+  },
   nativeRedisManagerDialog(instance, pageEl) {
     var self = this, url = "/apps/instances/" + encodeURIComponent(instance.key) + "/runtime";
     var tabs = {service:"服务", version:"版本切换", performance:"性能调整", config:"配置文件", load:"负载状态", persistence:"持久化", logs:"日志"};
@@ -4292,6 +4545,7 @@ PAGES.apps = {
     loadVersions();
   },
   installDialog(el, t) {
+    if (t.key === "pure-ftpd") return this.installNativeFTPDialog(el);
     if (t.key === "nginx") return this.installNativeNginxDialog(el, t);
     if (t.key === "php") return this.installNativePHPDialog(el);
     if (t.key === "mysql") return this.installNativeMySQLDialog(el);
@@ -5348,19 +5602,19 @@ PAGES.cron = {
         '<div class="form-item required"><label>备份源目录</label><input class="input mono" id="cr-src" value="' + esc(job.backup_src || "") + '"></div>' +
         '<div class="form-item required"><label>备份保存目录</label><input class="input mono" id="cr-dir" value="' + esc(job.backup_dir || "") + '"></div>' +
         '<div class="form-item"><label>保留份数</label><input class="input" id="cr-keep" type="number" value="' + (job.keep || 5) + '" style="max-width:140px"></div>' +
-        '<div class="form-item"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cr-remote" ' + (job.remote ? "checked" : "") + '> 同时上传到 SFTP 远程(需先在 面板设置→备份与清理 中配置)</label></div></div>' +
+        '<div class="form-item"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cr-remote" ' + (job.remote ? "checked" : "") + '> 同时上传到远程备份目标（在「备份与清理」中配置）</label></div></div>' +
         '<div id="cr-dbbackup" style="display:none">' +
         '<div class="form-item required"><label>数据库类型</label><select class="select" id="cr-dbkey"><option value="mysql">MySQL</option><option value="mariadb">MariaDB</option><option value="postgresql">PostgreSQL</option></select></div>' +
         '<div class="form-item required"><label>库名</label><input class="input mono" id="cr-dbname" value="' + esc(job.db_name || "") + '"></div>' +
         '<div class="form-item"><label>保留份数</label><input class="input" id="cr-db-keep" type="number" value="' + (job.keep || 7) + '" style="max-width:140px"></div>' +
-        '<div class="form-item"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cr-db-remote" ' + (job.remote ? "checked" : "") + '> 同时上传到 SFTP 远程</label></div></div>' +
+        '<div class="form-item"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cr-db-remote" ' + (job.remote ? "checked" : "") + '> 同时上传到远程备份目标</label></div></div>' +
         '<div id="cr-logrotate" style="display:none">' +
         '<div class="help" style="line-height:1.7">轮转网关(Nginx/OpenResty)容器的站点访问/错误日志,自动压缩归档到面板日志目录,防止磁盘被日志撑满。无需额外参数。</div>' +
         '<div class="form-item" style="margin-top:10px"><label>归档保留份数</label><input class="input" id="cr-lr-keep" type="number" value="' + (job.keep || 10) + '" style="max-width:140px"></div></div>' +
         '<div id="cr-panelbackup" style="display:none">' +
-        '<div class="help" style="line-height:1.7">定时打包面板配置(面板设置/SSL 证书/站点配置/应用 compose),自动滚动保留。建议每 1~7 天一次;可勾选上传到 SFTP 远程异地容灾。</div>' +
+        '<div class="help" style="line-height:1.7">定时打包面板配置（面板设置、SSL 证书、站点配置和应用 compose），可同时上传到远程备份目标。</div>' +
         '<div class="form-item" style="margin-top:10px"><label>保留份数</label><input class="input" id="cr-pb-keep" type="number" value="' + (job.keep || 10) + '" style="max-width:140px"></div>' +
-        '<div class="form-item"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cr-pb-remote" ' + (job.remote ? "checked" : "") + '> 同时上传到 SFTP 远程</label></div></div>' +
+        '<div class="form-item"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cr-pb-remote" ' + (job.remote ? "checked" : "") + '> 同时上传到远程备份目标</label></div></div>' +
         '<div id="cr-containerlog" style="display:none">' +
         '<div class="help" style="line-height:1.7">清理所有运行中容器的 json-file 日志文件,并顺带清空网关(Nginx/OpenResty)容器的站点错误日志 /var/log/nginx/error.log,防止日志无限增长占满磁盘。不影响容器运行;站点访问日志请用「网站日志切割」归档。</div>' +
         '<div class="form-item" style="margin-top:10px"><label>执行频率说明</label><div class="help" style="margin:0">建议每周执行一次(0 3 * * 0)</div></div></div>' +
@@ -6823,7 +7077,6 @@ PAGES.settings = {
     }
 
     function renderBackup() {
-      var rb = {};
       body.innerHTML =
         '<div class="settings-section">' +
         '<div class="settings-section-title">面板备份 / 恢复</div>' +
@@ -6834,16 +7087,25 @@ PAGES.settings = {
         '<button class="btn btn-plain btn-sm" id="bk-restore">上传恢复</button>' +
         '<input type="file" id="bk-file" accept=".tar.gz,.tgz" style="display:none"></div></div>' +
         '<div class="settings-section">' +
-        '<div class="settings-section-title">远程备份目标 (SFTP)<span class="help" style="margin:0">配置后面板备份与计划任务可一键上云;兼容 NAS / 独立服务器 / 支持 SSH 的对象存储网关</span></div>' +
-        '<div class="settings-grid"><div><label>主机地址</label><input class="input" id="rb-host" value="' + esc(rb.host || "") + '" placeholder="如 192.168.1.10 或 backup.example.com"></div>' +
-        '<div><label>端口</label><input class="input" id="rb-port" type="number" value="' + (rb.port || 22) + '" style="max-width:140px"></div></div>' +
-        '<div class="settings-grid"><div><label>用户名</label><input class="input" id="rb-user" value="' + esc(rb.user || "") + '"></div>' +
-        '<div><label>密码</label><input class="input" id="rb-pass" type="password" value="' + esc(rb.password || "") + '"></div></div>' +
-        '<div class="settings-row"><label>远程目录</label><input class="input" id="rb-dir" value="' + esc(rb.dir || "") + '" placeholder="如 /backups/kunpanel(不存在会自动创建)" style="max-width:420px"></div>' +
+        '<div class="settings-section-title">远程备份目标</div>' +
+        '<form id="rb-form"><label style="display:flex;align-items:center;gap:8px;margin-bottom:12px">' +
+        '<button type="button" class="switch on" id="rb-sftp" role="switch" aria-checked="true" aria-label="使用 SFTP 进行数据传输" style="border:0;padding:0"></button>使用 SFTP 进行数据传输</label>' +
+        '<div class="form-item" id="rb-ftp-mode" hidden><label for="rb-ftp">传输方式</label>' +
+        '<select class="select" id="rb-ftp"><option value="ftps">显式 FTPS</option><option value="ftp">FTP（明文）</option></select></div>' +
+        '<p class="help" id="rb-plain-hint" hidden>FTP 会以明文传输密码和备份文件。</p>' +
+        '<div class="settings-grid"><div><label for="rb-host">主机地址</label><input class="input" id="rb-host" placeholder="如 192.168.1.10 或 backup.example.com"></div>' +
+        '<div><label for="rb-port">端口</label><input class="input" id="rb-port" type="number" min="1" max="65535" value="22" style="max-width:140px"></div></div>' +
+        '<div class="settings-grid"><div><label for="rb-user">用户名</label><input class="input" id="rb-user"></div>' +
+        '<div><label for="rb-pass">密码</label><input class="input" id="rb-pass" type="password" autocomplete="new-password"></div></div>' +
+        '<div class="form-item" id="rb-ssh-block"><label for="rb-ssh-pin">SSH 主机指纹</label><input class="input mono" id="rb-ssh-pin" placeholder="SHA256:…">' +
+        '<div class="help">首次连接可用「测试连接」获取主机指纹，核对后填入。</div></div>' +
+        '<div class="form-item" id="rb-tls-block" hidden><label for="rb-tls-pin">FTPS 公钥指纹（可选）</label>' +
+        '<input class="input mono" id="rb-tls-pin" placeholder="sha256//…"><div class="help">留空使用系统证书校验。连接使用自签证书的 Pure-FTPd 时，可从远程面板的「连接信息」复制公钥指纹。</div></div>' +
+        '<div class="settings-row"><label for="rb-dir">远程目录</label><input class="input" id="rb-dir" placeholder="如 /backups/kunpanel" style="max-width:420px"></div>' +
         '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">' +
-        '<button class="btn btn-primary btn-sm" id="rb-save">保存远程配置</button>' +
-        '<button class="btn btn-plain btn-sm" id="rb-test">测试连接</button></div>' +
-        '<div class="settings-hint">计划任务「目录备份」可勾选「同时上传到 SFTP 远程」,自动上云并清理本地副本</div></div>' +
+        '<button class="btn btn-primary btn-sm" id="rb-save" type="submit" disabled>保存远程配置</button>' +
+        '<button class="btn btn-plain btn-sm" id="rb-test" type="button" disabled>测试连接</button></div></form>' +
+        '<div class="settings-hint">手动备份和启用远程上传的计划任务共用这个目标。</div></div>' +
         '<div class="settings-section">' +
         '<div class="settings-section-title">系统清理</div>' +
         '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
@@ -6853,27 +7115,79 @@ PAGES.settings = {
         '<button class="btn btn-plain btn-sm" data-clean="tmp">临时文件</button></div>' +
         '<div id="clean-result" class="settings-hint" style="margin-top:8px"></div></div>';
 
-      api("/remote-backup/settings").then(function(c) {
-        qs("#rb-host", body).value = c.host || "";
-        qs("#rb-port", body).value = c.port || 22;
-        qs("#rb-user", body).value = c.user || "";
-        qs("#rb-pass", body).value = c.password || "";
-        qs("#rb-dir", body).value = c.dir || "";
-      }).catch(function() {});
-      var rbCfg = function() {
+      var form = qs("#rb-form", body), sftp = qs("#rb-sftp", form), ftp = qs("#rb-ftp", form);
+      var port = qs("#rb-port", form), password = qs("#rb-pass", form);
+      var saved = {}, previousProtocol = "sftp";
+      function usesSFTP() { return sftp.getAttribute("aria-checked") === "true"; }
+      function protocol() { return usesSFTP() ? "sftp" : ftp.value; }
+      function defaultPort(mode) { return mode === "sftp" ? 22 : 21; }
+      function updatePasswordHint() {
+        var c = rbCfg();
+        var same = c.protocol === saved.protocol && c.host.toLowerCase() === (saved.host || "").toLowerCase() &&
+          c.user === saved.user && c.port === saved.port && c.tls_public_key_pin === (saved.tls_public_key_pin || "") &&
+          (!c.host_key_fingerprint || !saved.host_key_fingerprint || c.host_key_fingerprint === saved.host_key_fingerprint);
+        password.placeholder = saved.password_set ? (same ? "已保存，留空沿用" : "更换连接目标时请重新输入") : "";
+      }
+      function updateMode(changePort) {
+        var use = protocol();
+        if (changePort && (!port.value || Number(port.value) === defaultPort(previousProtocol))) {
+          port.value = defaultPort(use);
+        }
+        previousProtocol = use;
+        sftp.classList.toggle("on", use === "sftp");
+        qs("#rb-ftp-mode", form).hidden = use === "sftp";
+        qs("#rb-ssh-block", form).hidden = use !== "sftp";
+        qs("#rb-tls-block", form).hidden = use !== "ftps";
+        qs("#rb-plain-hint", form).hidden = use !== "ftp";
+        updatePasswordHint();
+      }
+      function rbCfg() {
+        var mode = protocol();
         return {
-          host: qs("#rb-host", body).value.trim(),
-          port: parseInt(qs("#rb-port", body).value) || 22,
-          user: qs("#rb-user", body).value.trim(),
-          password: qs("#rb-pass", body).value,
-          dir: qs("#rb-dir", body).value.trim() || ".",
+          protocol: mode, host: qs("#rb-host", form).value.trim(),
+          port: Number(port.value) || defaultPort(mode),
+          user: qs("#rb-user", form).value.trim(), password: password.value,
+          dir: qs("#rb-dir", form).value.trim() || ".",
+          host_key_fingerprint: mode === "sftp" ? qs("#rb-ssh-pin", form).value.trim() : "",
+          tls_public_key_pin: mode === "ftps" ? qs("#rb-tls-pin", form).value.trim() : ""
         };
+      }
+      var save = qs("#rb-save", form), test = qs("#rb-test", form);
+      api("/remote-backup/settings").then(function(c) {
+        if (!form.isConnected) return;
+        saved = c;
+        sftp.setAttribute("aria-checked", c.protocol !== "ftp" && c.protocol !== "ftps");
+        if (!usesSFTP()) ftp.value = c.protocol;
+        qs("#rb-host", form).value = c.host || "";
+        port.value = c.port || defaultPort(protocol());
+        qs("#rb-user", form).value = c.user || "";
+        qs("#rb-dir", form).value = c.dir || "";
+        qs("#rb-ssh-pin", form).value = c.host_key_fingerprint || "";
+        qs("#rb-tls-pin", form).value = c.tls_public_key_pin || "";
+        updateMode(false);
+      }).catch(function(e) { if (form.isConnected) toast(e.message, "error"); })
+        .finally(function() { save.disabled = test.disabled = false; });
+      sftp.onclick = function() {
+        sftp.setAttribute("aria-checked", !usesSFTP());
+        updateMode(true);
       };
-      qs("#rb-save", body).onclick = async function() {
-        try { await api("/remote-backup/settings", { method: "POST", body: rbCfg() }); toast("远程备份配置已保存"); }
-        catch (e) { toast(e.message, "error"); }
+      ftp.onchange = function() { updateMode(true); };
+      form.oninput = updatePasswordHint;
+      form.onsubmit = async function(e) {
+        e.preventDefault();
+        if (save.disabled) return;
+        var c = rbCfg();
+        save.disabled = true;
+        try {
+          saved = await api("/remote-backup/settings", {method:"POST", body:c});
+          if (password.value === c.password) password.value = "";
+          updatePasswordHint();
+          toast("远程备份配置已保存");
+        } catch (err) { toast(err.message, "error"); }
+        finally { save.disabled = false; }
       };
-      qs("#rb-test", body).onclick = async function() {
+      test.onclick = async function() {
+        if (!form.reportValidity()) return;
         var b = this;
         b.disabled = true; b.textContent = "测试中...";
         try { var msg = await api("/remote-backup/test", { method: "POST", body: rbCfg() }); toast(msg || "连接成功"); }

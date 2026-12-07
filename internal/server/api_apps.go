@@ -100,6 +100,10 @@ func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
 		s.installNativeRedis(w, req.Params)
 		return
 	}
+	if req.Key == "pure-ftpd" {
+		s.installNativeFTP(w, req.Params)
+		return
+	}
 	if req.Key == "phpmyadmin" {
 		s.installNativePMA(w, req.Params)
 		return
@@ -146,6 +150,10 @@ func (s *Server) handleAppAction(w http.ResponseWriter, r *http.Request) {
 	_ = readJSON(r, &req)
 	if key == appstore.NativeRedisKey {
 		s.nativeRedisAction(w, action)
+		return
+	}
+	if key == appstore.NativeFTPKey {
+		s.nativeFTPAction(w, action)
 		return
 	}
 	if key == appstore.NativePGKey {
@@ -290,6 +298,10 @@ func (s *Server) handleAppRuntimeInfo(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	if key == appstore.NativeRedisKey {
 		s.nativeRedisRuntime(w, r)
+		return
+	}
+	if key == appstore.NativeFTPKey {
+		s.nativeFTPRuntime(w)
 		return
 	}
 	if key == appstore.NativePGKey {
@@ -465,6 +477,10 @@ func (s *Server) handleAppRuntimeAction(w http.ResponseWriter, r *http.Request) 
 	key := r.PathValue("key")
 	if key == appstore.NativeRedisKey {
 		s.nativeRedisRuntimeAction(w, r)
+		return
+	}
+	if key == appstore.NativeFTPKey {
+		s.nativeFTPRuntimeAction(w, r)
 		return
 	}
 	if key == appstore.NativePMAKey {

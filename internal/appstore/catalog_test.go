@@ -8,7 +8,7 @@ import (
 
 func TestCatalogKeepsOnlyRequestedBuiltinApps(t *testing.T) {
 	t.Setenv("KP_DATA_DIR", t.TempDir())
-	want := map[string]bool{"nginx": true, "php": true, "mysql": true, "postgresql": true, "phpmyadmin": true, "redis": true}
+	want := map[string]bool{"nginx": true, "php": true, "mysql": true, "postgresql": true, "phpmyadmin": true, "redis": true, "pure-ftpd": true}
 	for _, tpl := range Templates() {
 		if !want[tpl.Key] {
 			t.Errorf("unexpected application in catalog: %s", tpl.Key)
@@ -17,6 +17,9 @@ func TestCatalogKeepsOnlyRequestedBuiltinApps(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Errorf("missing catalog applications: %v", want)
+	}
+	if _, err := Install("pure-ftpd", nil); err == nil {
+		t.Error("Pure-FTPd should only be installable through its native installer")
 	}
 	for _, key := range []string{"mariadb", "wordpress"} {
 		if _, ok := GetTemplate(key); ok {
