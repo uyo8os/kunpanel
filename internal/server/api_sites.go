@@ -363,6 +363,15 @@ func (s *Server) handleSiteExtras(w http.ResponseWriter, r *http.Request) {
 
 // handleGzipGet / Set 全站 Gzip 开关
 func (s *Server) handleGzipGet(w http.ResponseWriter, r *http.Request) {
+	if _, ok := appstore.NativeNginxInstance(); ok {
+		value, err := nativeNginxGzip()
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		OK(w, map[string]bool{"enabled": value == "on"})
+		return
+	}
 	OK(w, map[string]bool{"enabled": websites.GzipEnabled()})
 }
 
@@ -373,6 +382,26 @@ func (s *Server) handleGzipSet(w http.ResponseWriter, r *http.Request) {
 	if err := readJSON(r, &req); err != nil {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
+	}
+	if _, ok := appstore.NativeNginxInstance(); ok {
+		unlock := lockAppOp("nginx")
+		defer unlock()
+		value, err := nativeNginxGzip()
+		if err == nil && (value != "" || websites.GzipEnabled()) {
+			setting := "off"
+			if req.Enabled {
+				setting = "on"
+			}
+			_, err = updateNativeNginxPerformance(map[string]string{"gzip": setting})
+			if err == nil {
+				OK(w, nil)
+				return
+			}
+		}
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if err := websites.ApplyGzip(req.Enabled); err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())

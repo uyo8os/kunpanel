@@ -8,8 +8,8 @@ import (
 	"kunpanel/internal/util"
 )
 
-func gzipFlag() string { return filepath.Join(baseDir(), "gzip_on") }
-func gzipConf() string { return filepath.Join(confDir(), "kungzip.conf") }
+func gzipFlag() string       { return filepath.Join(baseDir(), "gzip_on") }
+func GzipConfigPath() string { return filepath.Join(confDir(), "kungzip.conf") }
 
 const gzipContent = `# 坤面板生成:Gzip 压缩(全站)
 gzip on;
@@ -30,12 +30,12 @@ func ApplyGzip(enabled bool) error {
 		if err := util.AtomicWrite(gzipFlag(), []byte("1"), 0o644); err != nil {
 			return err
 		}
-		if err := util.AtomicWrite(gzipConf(), []byte(gzipContent), 0o644); err != nil {
+		if err := util.AtomicWrite(GzipConfigPath(), []byte(gzipContent), 0o644); err != nil {
 			return err
 		}
 	} else {
 		_ = os.Remove(gzipFlag())
-		_ = os.Remove(gzipConf())
+		_ = os.Remove(GzipConfigPath())
 	}
 	return Reload()
 }

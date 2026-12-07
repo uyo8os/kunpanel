@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,9 +16,18 @@ import (
 )
 
 type nativeNginxConfOps struct {
-	test    func(string) (string, error)
-	running func() bool
-	reload  func() error
+	test                         func(string) (string, error)
+	running                      func() bool
+	reload                       func() error
+	applyInclude, restoreInclude func() error
+}
+
+func nativeNginxConfigOps() nativeNginxConfOps {
+	return nativeNginxConfOps{
+		test:    nativeNginxTest,
+		running: func() bool { return nativenginx.Status() == "running" },
+		reload:  func() error { return nativenginx.Action("reload") },
+	}
 }
 
 // saveNativeNginxConfig validates an isolated candidate before replacing the
@@ -59,14 +69,32 @@ func saveNativeNginxConfig(path, content string, ops nativeNginxConfOps) (string
 		return "", fmt.Errorf("配置校验失败: %s (%v)", strings.TrimSpace(output), err)
 	}
 	running := ops.running()
-	if err := util.AtomicWrite(path, []byte(content), fi.Mode().Perm()); err != nil {
-		return "", fmt.Errorf("保存配置失败: %w", err)
+	restoreInclude := func() error {
+		if ops.restoreInclude != nil {
+			return ops.restoreInclude()
+		}
+		return nil
+	}
+	if ops.applyInclude != nil {
+		if err := ops.applyInclude(); err != nil {
+			return "", fmt.Errorf("保存配置片段失败: %w", err)
+		}
+	}
+	mainChanged := string(old) != content
+	if mainChanged {
+		if err := util.AtomicWrite(path, []byte(content), fi.Mode().Perm()); err != nil {
+			return "", errors.Join(fmt.Errorf("保存配置失败: %w", err), restoreInclude())
+		}
 	}
 	if !running {
 		return "nginx.conf 已保存；服务当前未运行", nil
 	}
 	if err := ops.reload(); err != nil {
-		if restoreErr := util.AtomicWrite(path, old, fi.Mode().Perm()); restoreErr != nil {
+		restoreErr := restoreInclude()
+		if mainChanged {
+			restoreErr = errors.Join(restoreErr, util.AtomicWrite(path, old, fi.Mode().Perm()))
+		}
+		if restoreErr != nil {
 			return "", fmt.Errorf("重载失败: %v；恢复原配置失败: %v", err, restoreErr)
 		}
 		if restoreErr := ops.reload(); restoreErr != nil {
@@ -117,6 +145,10 @@ func nativeNginxTail(path string, n int) (string, error) {
 }
 
 func (s *Server) nativeNginxRuntimeAction(w http.ResponseWriter, r *http.Request, action string) {
+	if action == "status" {
+		s.nativeNginxLoad(w, r)
+		return
+	}
 	unlock := lockAppOp("nginx")
 	defer unlock()
 	if !nativenginx.Installed() {
@@ -163,11 +195,38 @@ func (s *Server) nativeNginxRuntimeAction(w http.ResponseWriter, r *http.Request
 			Fail(w, http.StatusBadRequest, "参数错误")
 			return
 		}
-		msg, err := saveNativeNginxConfig(nativenginx.ConfigPath(), req.Content, nativeNginxConfOps{
-			test:    nativeNginxTest,
-			running: func() bool { return nativenginx.Status() == "running" },
-			reload:  func() error { return nativenginx.Action("reload") },
-		})
+		msg, err := saveNativeNginxConfig(nativenginx.ConfigPath(), req.Content, nativeNginxConfigOps())
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		OK(w, msg)
+	case "status-enable":
+		if nativenginx.Status() != "running" {
+			Fail(w, http.StatusBadRequest, "请先启动原生 Nginx")
+			return
+		}
+		if err := enableNativeNginxLoad(); err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		OK(w, nil)
+	case "performance-get":
+		fields, err := nativeNginxPerformance()
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		OK(w, fields)
+	case "performance-save":
+		var req struct {
+			Settings map[string]string `json:"settings"`
+		}
+		if err := readJSON(r, &req); err != nil || len(req.Settings) == 0 {
+			Fail(w, http.StatusBadRequest, "未提供需要调整的参数")
+			return
+		}
+		msg, err := updateNativeNginxPerformance(req.Settings)
 		if err != nil {
 			Fail(w, http.StatusBadRequest, err.Error())
 			return

@@ -1284,6 +1284,7 @@ tr.fm-selected { background: var(--primary-light); }
 .am-ext-card .am-ext-install { align-self: flex-start; }
 /* Nginx 运行状态网格 / 原始输出块 */
 .am-status-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.am-status-grid[hidden], #native-nginx-status-enable[hidden] { display: none; }
 .am-st-cell {
   background: var(--bg); border-radius: 10px; padding: 12px 14px;
   display: flex; flex-direction: column; gap: 4px;

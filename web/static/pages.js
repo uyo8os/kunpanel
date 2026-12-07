@@ -2671,20 +2671,26 @@ PAGES.apps = {
       return this.nativePHPManagerDialog(key, instance, pageEl);
     }
     if (key === "nginx" && instance && instance.install_mode === "native") {
+      var nativeSeq = 0;
+      var loadTimer;
       var nativeModal = modal({
         title: "应用管理 · NGINX", width: 780,
         body: '<div class="hub-tabs" style="margin-bottom:14px">' +
           '<div class="hub-tab active" data-native-tab="info">运行状态</div>' +
           '<div class="hub-tab" data-native-tab="conf">主配置</div>' +
+          '<div class="hub-tab" data-native-tab="load">负载状态</div>' +
+          '<div class="hub-tab" data-native-tab="performance">性能调整</div>' +
           '<div class="hub-tab" data-native-tab="log">错误日志</div></div><div id="native-nginx-view"></div>',
-        footer: '<button class="btn btn-plain" data-act="close">关 闭</button><button class="btn btn-primary" data-act="upgrade">升级 / 切换版本</button>'
+        footer: '<button class="btn btn-plain" data-act="close">关 闭</button><button class="btn btn-primary" data-act="upgrade">升级 / 切换版本</button>',
+        onClose: function() { clearTimeout(loadTimer); nativeSeq++; }
       });
       var nativeView = qs("#native-nginx-view", nativeModal.el);
       var nativeOriginal = null;
       var nativeTab = "info";
-      var nativeSeq = 0;
+      var performanceChanges = null;
       function nativeDirty() {
         var input = qs("#native-nginx-conf", nativeView);
+        if (performanceChanges) return Object.keys(performanceChanges()).length > 0;
         return input && nativeOriginal !== null && input.value !== nativeOriginal;
       }
       nativeModal.setVeto(function() {
@@ -2704,10 +2710,106 @@ PAGES.apps = {
       function nativeAction(action) {
         return api("/apps/instances/nginx/runtime/" + action, { method: "POST", body: {} });
       }
+      function showNativeLoad(seq) {
+        var previous = null;
+        var enable = qs("#native-nginx-status-enable", nativeView);
+        var grid = qs("#native-nginx-load", nativeView);
+        var message = qs("#native-nginx-load-message", nativeView);
+        var metrics = [
+          ["活动连接", "active"], ["每秒请求", "rate"], ["累计连接", "accepted"],
+          ["已处理连接", "handled"], ["累计请求", "requests"], ["读取请求头", "reading"],
+          ["写入响应", "writing"], ["空闲长连接", "waiting"]
+        ];
+        async function poll() {
+          if (seq !== nativeSeq || !grid.isConnected) return;
+          try {
+            var data = await nativeAction("status");
+            if (seq !== nativeSeq || !grid.isConnected) return;
+            enable.hidden = !data.can_enable;
+            message.textContent = data.stats ? "" : (data.can_enable ? "启用后，面板可读取本机 Nginx 的连接和请求统计。" : data.error || "暂无统计数据");
+            grid.hidden = !data.stats;
+            if (data.stats) {
+              var stats = data.stats;
+              var now = performance.now();
+              stats.rate = previous && stats.requests >= previous.requests && stats.accepted >= previous.accepted
+                ? ((stats.requests - previous.requests) * 1000 / (now - previous.time)).toFixed(1) : "—";
+              previous = { requests: stats.requests, accepted: stats.accepted, time: now };
+              grid.innerHTML = metrics.map(function(metric) {
+                return '<div class="am-st-cell"><b>' + esc(String(stats[metric[1]])) + '</b><span>' + metric[0] + '</span></div>';
+              }).join("");
+            } else {
+              previous = null;
+            }
+          } catch (e) {
+            if (seq !== nativeSeq || !grid.isConnected) return;
+            previous = null;
+            grid.hidden = true;
+            message.textContent = e.message;
+          }
+          if (seq === nativeSeq && grid.isConnected) loadTimer = setTimeout(poll, 4000);
+        }
+        enable.onclick = async function() {
+          enable.disabled = true;
+          clearTimeout(loadTimer);
+          try {
+            await nativeAction("status-enable");
+            if (seq === nativeSeq) showNativeTab("load");
+          } catch (e) {
+            if (seq === nativeSeq) {
+              toast(e.message, "error", 8000);
+              clearTimeout(loadTimer);
+              loadTimer = setTimeout(poll, 4000);
+            }
+          } finally {
+            enable.disabled = false;
+          }
+        };
+        poll();
+      }
+      function showNativePerformance(fields, seq) {
+        nativeView.innerHTML = '<form id="native-nginx-tuning"><p class="help">调整全局参数。留空时沿用其他配置文件或 Nginx 默认值。保存前会校验配置。</p>' +
+          '<div class="form-grid">' + fields.map(function(field) {
+            var id = "native-tune-" + field.name;
+            var control = field.name === "gzip"
+              ? '<select class="input" id="' + id + '" name="' + field.name + '"><option value="">默认</option><option value="on">开启</option><option value="off">关闭</option></select>'
+              : '<input class="input mono" id="' + id + '" name="' + field.name + '" spellcheck="false" placeholder="' + esc(field.placeholder || "") + '">';
+            return '<div class="form-item"><label for="' + id + '">' + esc(field.label) +
+              ' <small class="mono">' + esc(field.name) + '</small></label>' + control +
+              (field.help ? '<div class="help">' + esc(field.help) + '</div>' : '') + '</div>';
+          }).join("") + '</div><button type="submit" class="btn btn-primary btn-sm">保存参数</button></form>';
+        var form = qs("#native-nginx-tuning", nativeView);
+        fields.forEach(function(field) { form.elements[field.name].value = field.value; });
+        performanceChanges = function() {
+          var changes = {};
+          fields.forEach(function(field) {
+            var value = form.elements[field.name].value.trim();
+            if (value !== field.value) changes[field.name] = value;
+          });
+          return changes;
+        };
+        form.onsubmit = async function(e) {
+          e.preventDefault();
+          var changes = performanceChanges();
+          if (!Object.keys(changes).length) { toast("参数未更改"); return; }
+          var button = qs('button[type="submit"]', form);
+          button.disabled = true;
+          try {
+            var msg = await api("/apps/instances/nginx/runtime/performance-save", { method: "POST", body: { settings: changes } });
+            if (seq !== nativeSeq) return;
+            toast(msg);
+            showNativeTab("performance");
+          } catch (e) {
+            if (seq === nativeSeq) toast(e.message, "error", 8000);
+          } finally { button.disabled = false; }
+        };
+      }
       async function showNativeTab(tab) {
         if (tab !== nativeTab && nativeDirty() && !(await confirmDlg("配置有未保存的修改，确定放弃吗？", { danger: true }))) return;
+        if (!nativeView.isConnected) return;
+        clearTimeout(loadTimer);
         nativeTab = tab;
         nativeOriginal = null;
+        performanceChanges = null;
         var seq = ++nativeSeq;
         qsa("[data-native-tab]", nativeModal.el).forEach(function(x) { x.classList.toggle("active", x.getAttribute("data-native-tab") === tab); });
         if (tab === "info") {
@@ -2726,11 +2828,22 @@ PAGES.apps = {
           }).catch(function() {});
           return;
         }
+        if (tab === "load") {
+          nativeView.innerHTML = '<div class="settings-section"><div class="settings-section-title">连接与请求<span class="help">每 4 秒刷新</span></div>' +
+            '<p class="help" id="native-nginx-load-message" role="status">读取中…</p>' +
+            '<div class="am-status-grid" id="native-nginx-load" hidden></div>' +
+            '<button type="button" class="btn btn-primary btn-sm" id="native-nginx-status-enable" hidden>启用负载统计</button></div>';
+          showNativeLoad(seq);
+          return;
+        }
         nativeView.innerHTML = '<div class="boot-loading" style="height:60px"><div class="spinner"></div></div>';
         try {
-          var data = await nativeAction(tab === "conf" ? "conf-get" : "errorlog");
+          var action = { conf: "conf-get", performance: "performance-get", log: "errorlog" }[tab];
+          var data = await nativeAction(action);
           if (seq !== nativeSeq) return;
-          if (tab === "conf") {
+          if (tab === "performance") {
+            showNativePerformance(data, seq);
+          } else if (tab === "conf") {
             nativeOriginal = data.content || "";
             nativeView.innerHTML = '<div class="settings-section"><div class="settings-section-title">nginx.conf 主配置<span class="help" style="margin:0">保存时校验配置；服务运行中则重载</span></div>' +
               '<textarea class="textarea mono" id="native-nginx-conf" rows="22" spellcheck="false" style="font-size:12px;line-height:1.5">' + esc(nativeOriginal) + '</textarea>' +
