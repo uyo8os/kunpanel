@@ -179,11 +179,14 @@ func TestConfigIsPrivate(t *testing.T) {
 }
 
 func TestValidateModulesRequiresActualLoadedModule(t *testing.T) {
-	modules := "[PHP Modules]\nmysqli\npdo_mysql\npgsql\npdo_pgsql\ncurl\nmbstring\nxml\nzip\ngd\nintl\nbcmath\nsockets\n[Zend Modules]\nZend OPcache\n"
+	modules := "[PHP Modules]\nmysqli\npdo_mysql\npgsql\npdo_pgsql\ncurl\nmbstring\nxml\nzip\ngd\nintl\nbcmath\nsockets\npcntl\n[Zend Modules]\nZend OPcache\n"
 	if err := validateModules(modules); err != nil {
 		t.Fatal(err)
 	}
 	if err := validateModules(strings.Replace(modules, "mbstring\n", "warning: unable to load mbstring\n", 1)); err == nil {
 		t.Fatal("startup warning was mistaken for a loaded module")
+	}
+	if err := validateModules(strings.Replace(modules, "pcntl\n", "", 1)); err == nil || !strings.Contains(err.Error(), "pcntl") {
+		t.Fatalf("missing pcntl did not fail validation: %v", err)
 	}
 }

@@ -467,7 +467,7 @@ func validateModules(output string) error {
 	for _, line := range strings.Split(output, "\n") {
 		loaded[strings.ToLower(strings.TrimSpace(line))] = true
 	}
-	for _, name := range []string{"zend opcache", "mysqli", "pdo_mysql", "pgsql", "pdo_pgsql", "curl", "mbstring", "xml", "zip", "gd", "intl", "bcmath", "sockets"} {
+	for _, name := range []string{"zend opcache", "mysqli", "pdo_mysql", "pgsql", "pdo_pgsql", "curl", "mbstring", "xml", "zip", "gd", "intl", "bcmath", "sockets", "pcntl"} {
 		if !loaded[name] {
 			return fmt.Errorf("PHP 扩展未加载: %s", name)
 		}
@@ -603,7 +603,7 @@ func Install(minor, version string, w io.Writer) error {
 		"--prefix=" + target,
 		"--with-config-file-path=" + filepath.Dir(IniPath(m)),
 		"--with-config-file-scan-dir=" + ScanDir(m),
-		"--enable-fpm", "--enable-mbstring", "--enable-bcmath", "--enable-exif",
+		"--enable-fpm", "--enable-mbstring", "--enable-bcmath", "--enable-exif", "--enable-pcntl",
 		"--enable-intl", "--enable-soap", "--enable-sockets", "--enable-gd",
 		"--with-jpeg", "--with-freetype", "--with-curl", "--with-openssl",
 		"--with-zlib", "--with-zip", "--with-mysqli=mysqlnd", "--with-pdo-mysql=mysqlnd",
