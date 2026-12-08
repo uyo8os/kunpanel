@@ -67,6 +67,7 @@ func (s *Server) registerAPI() {
 	m.Handle("GET /api/v1/apps/redis/snapshot", wrap(http.HandlerFunc(s.nativeRedisSnapshotDownload)))
 	m.Handle("GET /api/v1/apps/php/versions", wrap(http.HandlerFunc(s.handleNativePHPVersions)))
 	m.Handle("GET /api/v1/apps/phpmyadmin/versions", wrap(http.HandlerFunc(s.handleNativePMAVersion)))
+	m.Handle("GET /api/v1/apps/instances/phpmyadmin-native/runtime/access-password", wrap(http.HandlerFunc(s.nativePMAAccessPasswordGet)))
 	m.Handle("GET /api/v1/apps/instances/{key}/runtime", wrap(http.HandlerFunc(s.handleAppRuntimeInfo)))
 	m.Handle("POST /api/v1/apps/instances/{key}/runtime/{action}", wrap(http.HandlerFunc(s.handleAppRuntimeAction)))
 	m.Handle("GET /api/v1/apps/instances", wrap(http.HandlerFunc(s.handleAppInstances)))

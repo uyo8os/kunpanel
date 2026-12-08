@@ -3457,10 +3457,12 @@ PAGES.apps = {
   nativePMAManagerDialog(instance, pageEl) {
     var self = this;
     var base = "/apps/instances/phpmyadmin-native/runtime";
+    var hidePassword;
     var m = modal({
       title: "应用管理 · phpMyAdmin", width: 560,
       body: '<div id="pma-info">' + skeletonTable(3, 2) + '</div>',
-      footer: '<button class="btn btn-plain" data-act="close">关闭</button><button class="btn btn-primary" data-act="upgrade" disabled>检查版本 / 升级</button>'
+      footer: '<button class="btn btn-plain" data-act="close">关闭</button><button class="btn btn-primary" data-act="upgrade" disabled>检查版本 / 升级</button>',
+      onClose: function() { if (hidePassword) hidePassword(); }
     });
     var view = qs("#pma-info", m.el), upgrade = qs('[data-act="upgrade"]', m.el);
     qs('[data-act="close"]', m.el).onclick = m.close;
@@ -3470,24 +3472,33 @@ PAGES.apps = {
       view.innerHTML = '<div class="form-item"><label>版本与运行状态</label><div>phpMyAdmin ' + esc(result.version) + ' · PHP ' + esc(result.settings.php) + ' · ' + status + '</div></div>' +
         '<div class="form-item"><label>HTTPS 地址</label><div class="mono" style="overflow-wrap:anywhere">' + esc(result.url) + '</div></div>' +
         '<div class="form-item"><label>访问账号</label><div class="mono">' + esc(result.username) + '</div><div class="help">通过访问认证后，用数据库账号登录。</div></div>' +
+        currentPasswordField("当前访问密码") +
         (result.settings.self_signed ? '<div class="help" style="margin-bottom:12px">此入口使用自签名证书。</div>' : '') +
         '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
         (result.status === "running" ? '<button class="btn btn-sm btn-primary" data-act="open">打开 phpMyAdmin</button>' : '') +
         '<button class="btn btn-sm btn-plain" data-act="password">修改访问密码</button></div>';
+      hidePassword = bindCurrentPassword(qs("[data-current-password]", view),
+        function() { return api(base + "/access-password"); },
+        "旧版只保存了密码哈希，请修改一次访问密码后再查看。");
       var open = qs('[data-act="open"]', view);
       if (open) open.onclick = function() { self.openNativePMA(); };
       qs('[data-act="password"]', view).onclick = function() {
-        var pm = modal({title: "修改 phpMyAdmin 访问密码", width: 470,
+        hidePassword();
+        var pm = openLayer({title: "修改 phpMyAdmin 访问密码", width: 470,
           body: '<div class="form-item required"><label for="pma-new-password">新密码</label><input class="input" id="pma-new-password" type="password" autocomplete="new-password" minlength="12" maxlength="72"></div>',
-          footer: '<button class="btn btn-plain" data-act="no">取消</button><button class="btn btn-primary" data-act="save">保存</button>'});
+          footer: '<button class="btn btn-plain" data-act="no">取消</button><button class="btn btn-primary" data-act="save">保存</button>',
+          onClose: function() { input.value = ""; }
+        });
+        var input = qs("#pma-new-password", pm.el);
         qs('[data-act="no"]', pm.el).onclick = pm.close;
         qs('[data-act="save"]', pm.el).onclick = async function() {
           var button = this;
-          var password = qs("#pma-new-password", pm.el).value;
+          var password = input.value;
           if (password.length < 12) { toast("访问密码至少 12 位", "error"); return; }
           button.disabled = true;
           try {
             await api(base + "/access-password", {method: "POST", body: {password: password}});
+            hidePassword();
             pm.close();
             toast("访问密码已更新");
           } catch (e) { toast(e.message, "error", 6000); }

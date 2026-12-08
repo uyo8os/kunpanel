@@ -192,6 +192,22 @@ func (s *Server) nativePMAAccess(w http.ResponseWriter, r *http.Request) {
 	OK(w, map[string]string{"url": address})
 }
 
+func (s *Server) nativePMAAccessPasswordGet(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	unlock := lockAppOp(appstore.NativePMAKey)
+	defer unlock()
+	if _, ok := appstore.NativePMAInstance(); !ok {
+		Fail(w, http.StatusNotFound, "原生 phpMyAdmin 未安装")
+		return
+	}
+	password, err := nativepma.AccessPassword()
+	if err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	OK(w, map[string]string{"password": password})
+}
+
 func (s *Server) nativePMAAccessPassword(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Password string `json:"password"`

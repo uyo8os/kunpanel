@@ -20,7 +20,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
 	"kunpanel/internal/config"
 	"kunpanel/internal/nativenginx"
 	"kunpanel/internal/util"
@@ -103,11 +102,11 @@ func writeAccessPassword(password string) error {
 	if err != nil {
 		return err
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	entry, err := accessPasswordEntry(password)
 	if err != nil {
 		return err
 	}
-	return writeGroupFile(accessFile(), AccessUser+":"+string(hash)+"\n", n)
+	return writeGroupFile(accessFile(), entry, n)
 }
 
 func certificatePaths(selfSigned bool) (string, string) {

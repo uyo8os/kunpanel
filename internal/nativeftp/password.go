@@ -1,36 +1,15 @@
 package nativeftp
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
-	"crypto/rand"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"kunpanel/internal/util"
 )
 
 func passwordCipher(create bool) (cipher.AEAD, error) {
-	path := filepath.Join(root(), "password.key")
-	key, err := os.ReadFile(path)
-	if create && errors.Is(err, os.ErrNotExist) {
-		key = make([]byte, 32)
-		rand.Read(key)
-		err = util.AtomicWrite(path, key, 0o600)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if len(key) != 32 {
-		return nil, fmt.Errorf("FTP 密码密钥无效")
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCMWithRandomNonce(block)
+	return util.OpenCredentialCipher(filepath.Join(root(), "password.key"), create)
 }
 
 // AccountPassword returns an empty password for accounts created before encrypted storage.

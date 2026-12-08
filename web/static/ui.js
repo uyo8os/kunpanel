@@ -274,8 +274,8 @@ document.addEventListener(
   true
 );
 
-function currentPasswordField() {
-  return '<div class="form-item" data-current-password><label for="current-password">当前密码</label>' +
+function currentPasswordField(label = "当前密码") {
+  return '<div class="form-item" data-current-password><label for="current-password">' + esc(label) + '</label>' +
     '<div class="db-secret-field"><input class="input mono" id="current-password" type="password" ' +
     'placeholder="••••••••" autocomplete="off" readonly>' +
     '<button type="button" class="btn btn-plain" data-password-show>显示</button>' +
