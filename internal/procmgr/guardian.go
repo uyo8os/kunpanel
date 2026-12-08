@@ -124,6 +124,15 @@ func (c *GuardConfig) validate() error {
 	if _, err := user.Lookup(c.User); err != nil {
 		return fmt.Errorf("找不到运行用户 %s", c.User)
 	}
+	if c.User == SupervisorUser {
+		ready, err := SupervisorAccountReady()
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return fmt.Errorf("进程守护专用账号 %s 不可用", SupervisorUser)
+		}
+	}
 	if !filepath.IsAbs(c.Directory) || !utf8.ValidString(c.Directory) || strings.IndexFunc(c.Directory, unicode.IsControl) >= 0 || len(c.Directory) > 4096 {
 		return fmt.Errorf("请输入有效的绝对运行目录")
 	}
@@ -161,6 +170,10 @@ func guardUnitText(c GuardConfig, worker bool) []byte {
 	} else if c.ProcessCount > 1 {
 		wants = "Wants=" + strings.Join(guardUnits(c.Name, c.ProcessCount)[1:], " ") + "\n"
 	}
+	hardening := ""
+	if c.User == SupervisorUser {
+		hardening = "Group=" + SupervisorUser + "\nNoNewPrivileges=yes\n"
+	}
 	return fmt.Appendf(nil, `%s%s
 [Unit]
 Description=KunPanel process guardian (%s)
@@ -171,14 +184,14 @@ StartLimitBurst=5
 [Service]
 Type=exec
 User=%s
-%s
+%s%s
 Restart=%s
 RestartSec=3s
 TimeoutStopSec=15s
 KillMode=control-group
 StandardOutput=journal
 StandardError=journal
-%s`, marker, meta, c.Name, wants, c.User, exec, restart, install)
+%s`, marker, meta, c.Name, wants, c.User, hardening, exec, restart, install)
 }
 
 func (g *Guardian) read(name string) (GuardConfig, []byte, error) {

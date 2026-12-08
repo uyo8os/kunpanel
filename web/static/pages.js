@@ -110,7 +110,7 @@ PAGES.tools = {
         body: '<form id="guard-form"><div class="form-grid">' +
           '<div class="form-item required"><label for="guard-name">名称</label><input class="input mono" id="guard-name" name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]*" placeholder="例如 queue-worker"' + (p ? ' readonly' : '') + '></div>' +
           '<div class="form-item required"><label for="guard-user">运行用户</label><select class="select" id="guard-user" name="user" required disabled>' +
-          '<option value="">正在读取系统用户…</option></select></div></div>' +
+          '<option value="">正在读取系统用户…</option></select><div class="help" id="guard-user-warning" role="status" hidden></div></div></div>' +
           '<div class="form-item required"><label for="guard-dir">运行目录</label><input class="input mono" id="guard-dir" name="directory" required maxlength="4096" placeholder="/srv/my-app"></div>' +
           '<div class="form-item required"><label for="guard-command">启动命令</label><input class="input mono" id="guard-command" name="command" required maxlength="4096" spellcheck="false" placeholder="/usr/bin/python3 worker.py">' +
           '<div class="help">填写前台运行命令，例如直接启动应用脚本。</div></div>' +
@@ -146,12 +146,21 @@ PAGES.tools = {
           { method: p ? "PUT" : "POST", body: body, timeout: 0 }, "守护进程已保存", m);
       };
       try {
-        const users = await api(base + "/users");
+        const data = await api(base + "/users?details=1");
         if (!form.isConnected) return;
         fields.user.replaceChildren(new Option("请选择运行用户", ""));
+        const users = data.users;
         if (p && !users.includes(p.user)) users.push(p.user);
-        users.forEach(name => fields.user.add(new Option(name === "root" ? "root（管理员）" : name, name)));
-        fields.user.value = p ? p.user : "";
+        users.forEach(name => {
+          const label = name === data.default_user ? name + "（守护专用）" : name === "root" ? "root（管理员）" : name;
+          fields.user.add(new Option(label, name));
+        });
+        fields.user.value = p ? p.user : data.default_user || "";
+        if (data.warning && (!p || p.user === "kunpanel-supervisor")) {
+          const warning = qs("#guard-user-warning", form);
+          warning.textContent = data.warning;
+          warning.hidden = false;
+        }
         fields.user.disabled = save.disabled = false;
       } catch (e) {
         if (form.isConnected) fields.user.options[0].textContent = "读取系统用户失败：" + e.message;

@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 
 	"kunpanel/internal/procmgr"
@@ -32,7 +33,26 @@ func (s *Server) handleGuardUsers(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusInternalServerError, "无法读取系统用户列表")
 		return
 	}
-	OK(w, users)
+	if r.URL.Query().Get("details") != "1" {
+		OK(w, users)
+		return
+	}
+	ready, err := procmgr.SupervisorAccountReady()
+	reply := struct {
+		Users       []string `json:"users"`
+		DefaultUser string   `json:"default_user"`
+		Warning     string   `json:"warning,omitempty"`
+	}{Users: users}
+	if ready && err == nil && slices.Contains(users, procmgr.SupervisorUser) {
+		reply.DefaultUser = procmgr.SupervisorUser
+	} else {
+		reply.Users = slices.DeleteFunc(users, func(name string) bool { return name == procmgr.SupervisorUser })
+		reply.Warning = "进程守护专用账号 kunpanel-supervisor 不可用，请选择其他运行用户。"
+		if err != nil {
+			reply.Warning = "进程守护专用账号 kunpanel-supervisor 校验失败，请选择其他运行用户或检查面板服务日志。"
+		}
+	}
+	OK(w, reply)
 }
 
 func (s *Server) handleGuardSave(w http.ResponseWriter, r *http.Request) {

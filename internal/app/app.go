@@ -25,6 +25,7 @@ import (
 	"kunpanel/internal/notifyx"
 	"kunpanel/internal/panelupdate"
 	"kunpanel/internal/plugins"
+	"kunpanel/internal/procmgr"
 	"kunpanel/internal/server"
 	"kunpanel/internal/system"
 	"kunpanel/internal/upmon"
@@ -63,6 +64,9 @@ func Run(o Options) error {
 
 	// 旧版 systemd 单元自愈:移除存量安装的文件系统沙箱(曾致包管理/Docker 安装失败)
 	HealSystemdUnit()
+	if err := procmgr.EnsureSupervisorAccount(); err != nil {
+		log.Printf("[进程守护] %v", err)
+	}
 
 	// 计划任务调度器
 	stop := make(chan struct{})
