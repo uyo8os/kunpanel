@@ -11,16 +11,20 @@ function clearPageTimers() { _pageTimers.forEach(clearInterval); _pageTimers.len
 PAGES.tools = {
   title: "工具",
   render(el) {
-    const base = "/tools/supervisor";
+    return this.renderGuardPanel(el);
+  },
+  renderGuardPanel(el, site) {
+    const base = site ? "/websites/" + encodeURIComponent(site.id) + "/queues" : "/tools/supervisor";
     const endpoint = name => base + "/" + encodeURIComponent(name);
-    el.innerHTML = '<div class="card"><div class="hub-tabs"><span class="hub-tab active">进程守护</span></div>' +
-      '<div class="tool-guard-top"><div><h3>守护进程</h3><p class="help">通过 systemd 管理需要持续运行的程序。</p></div>' +
+    el.innerHTML = (site ? '<div class="settings-section">' : '<div class="card"><div class="hub-tabs"><span class="hub-tab active">进程守护</span></div>') +
+      '<div class="tool-guard-top"><div>' + (site ? '<div data-guard-runtime class="help" aria-live="polite"></div>' : '<h3>守护进程</h3><p class="help">通过 systemd 管理需要持续运行的程序。</p>') + '</div>' +
       '<div class="am-ops"><button type="button" class="btn btn-plain btn-sm" data-refresh>' + I("refresh") + ' 刷新</button>' +
-      '<button type="button" class="btn btn-primary btn-sm" data-add disabled>' + I("plus") + ' 添加守护进程</button></div></div>' +
+      '<button type="button" class="btn btn-primary btn-sm" data-add disabled>' + I("plus") + (site ? ' 添加队列' : ' 添加守护进程') + '</button></div></div>' +
       '<div data-guard-list>' + skeletonTable(4, 5) + '</div></div>';
     const list = qs("[data-guard-list]", el);
     const add = qs("[data-add]", el);
-    let revision = 0, loading = false, pending = 0, maxProcesses = 1;
+    let revision = 0, loading = false, pending = 0, maxProcesses = 1, siteRuntime;
+    const label = p => p.label || p.name;
 
     async function refresh(quiet) {
       if (!list.isConnected || (quiet && (loading || pending))) return;
@@ -29,7 +33,12 @@ PAGES.tools = {
       try {
         const data = await api(base);
         if (current !== revision || !list.isConnected) return;
-        add.disabled = !data.available;
+        siteRuntime = data.runtime;
+        add.disabled = !data.available || !!site && !siteRuntime;
+        if (site) {
+          const runtime = qs("[data-guard-runtime]", el);
+          runtime.innerHTML = siteRuntime ? '运行用户 <code>' + esc(siteRuntime.user) + '</code><br>PHP CLI <code>' + esc(siteRuntime.php) + '</code>' : esc(data.runtime_error || "");
+        }
         if (!data.available) {
           list.innerHTML = emptyState("server", "进程守护不可用", "此功能需要面板以 root 身份运行在使用 systemd 的 Linux 上。");
           return;
@@ -46,7 +55,7 @@ PAGES.tools = {
     }
     function renderRows(processes) {
       if (!processes.length) {
-        list.innerHTML = emptyState("tool", "暂无守护进程", "添加一个程序，设置它的启动命令和运行用户。");
+        list.innerHTML = emptyState("tool", site ? "暂无队列守护" : "暂无守护进程", site ? "添加 Laravel 队列、Horizon 或自定义启动命令。" : "添加一个程序，设置它的启动命令和运行用户。");
         return;
       }
       const labels = { start: "启动", stop: "停止", restart: "重启", logs: "日志", edit: "编辑", delete: "删除" };
@@ -64,7 +73,7 @@ PAGES.tools = {
           if (started) ops.push("stop", "restart");
           const pids = p.instances.map(instance => instance.pid).filter(Boolean);
           const restarts = p.instances.reduce((total, instance) => total + instance.restarts, 0);
-          return '<tr><td><strong>' + esc(p.name) + '</strong>' +
+          return '<tr><td><strong>' + esc(label(p)) + '</strong>' +
             (p.note ? '<span class="help tool-guard-note">' + esc(p.note) + '</span>' : '') +
             '<code title="' + esc(p.command) + '">' + esc(p.command) + '</code>' +
             '<a class="mono" href="#/files?path=' + encodeURIComponent(p.directory) + '">' + esc(p.directory) + '</a></td>' +
@@ -72,16 +81,16 @@ PAGES.tools = {
             '<div class="help">' + (p.process_count > 1 ? '运行 ' + running + ' / ' + p.process_count + ' · ' : '') +
             (pids.length ? 'PID ' + esc(pids.join(", ")) : '—') + (restarts ? ' · 重启 ' + esc(restarts) + ' 次' : '') + '</div></td>' +
             '<td>' + (p.auto_start ? "已启用" : "已关闭") + '</td><td><div class="am-ops">' +
-            ops.concat(["logs", "edit", "delete"]).map(action => '<button type="button" class="btn btn-xs ' +
+            ops.concat(["logs"], site ? (siteRuntime ? ["edit"] : []) : p.site_id ? [] : ["edit"], ["delete"]).map(action => '<button type="button" class="btn btn-xs ' +
               (action === "delete" ? "btn-danger-plain" : "btn-plain") + '" data-index="' + i + '" data-action="' + action + '">' +
-              labels[action] + '</button>').join("") + '</div></td></tr>';
+              labels[action] + '</button>').join("") + (!site && p.site_id ? '<a class="btn btn-xs btn-plain" href="#/websites?queues=' + encodeURIComponent(p.site_id) + '">网站设置</a>' : '') + '</div></td></tr>';
         }).join("") + '</tbody></table></div>';
       qsa("[data-action]", list).forEach(button => {
         button.onclick = async () => {
           const p = processes[Number(button.dataset.index)], action = button.dataset.action;
           if (action === "edit") return editGuard(p);
           if (action === "logs") return showLogs(p);
-          if (action === "delete" && !(await confirmDlg("删除守护进程 <b>" + esc(p.name) + "</b>？该进程会先停止。"))) return;
+          if (action === "delete" && !(await confirmDlg("删除守护进程 <b>" + esc(label(p)) + "</b>？该进程会先停止。"))) return;
           await mutate(button, endpoint(p.name) + (action === "delete" ? "" : "/" + action),
             { method: action === "delete" ? "DELETE" : "POST", body: {}, timeout: 0 }, labels[action] + "操作已完成");
         };
@@ -105,19 +114,19 @@ PAGES.tools = {
       }
     }
     async function editGuard(p) {
-      const m = modal({
-        title: p ? "编辑守护进程 · " + p.name : "添加守护进程", width: 620,
+      const m = (site ? openLayer : modal)({
+        title: p ? "编辑守护进程 · " + label(p) : site ? "添加队列守护" : "添加守护进程", width: 620,
         body: '<form id="guard-form"><div class="form-grid">' +
-          '<div class="form-item required"><label for="guard-name">名称</label><input class="input mono" id="guard-name" name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]*" placeholder="例如 queue-worker"' + (p ? ' readonly' : '') + '></div>' +
-          '<div class="form-item required"><label for="guard-user">运行用户</label><select class="select" id="guard-user" name="user" required disabled>' +
-          '<option value="">正在读取系统用户…</option></select><div class="help" id="guard-user-warning" role="status" hidden></div></div></div>' +
-          '<div class="form-item required"><label for="guard-dir">运行目录</label><input class="input mono" id="guard-dir" name="directory" required maxlength="4096" placeholder="/srv/my-app"></div>' +
-          '<div class="form-item required"><label for="guard-command">启动命令</label><input class="input mono" id="guard-command" name="command" required maxlength="4096" spellcheck="false" placeholder="/usr/bin/python3 worker.py">' +
+          '<div class="form-item required"><label for="guard-name">名称</label><input class="input mono" id="guard-name" name="name" required maxlength="' + (site ? 30 : 48) + '" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]*" placeholder="例如 queue-worker"' + (p ? ' readonly' : '') + '></div>' +
+          '<div class="form-item required"><label for="guard-user">运行用户</label>' + (site ? '<input class="input mono" id="guard-user" name="user" readonly>' : '<select class="select" id="guard-user" name="user" required disabled><option value="">正在读取系统用户…</option></select><div class="help" id="guard-user-warning" role="status" hidden></div>') + '</div></div>' +
+          '<div class="form-item required"><label for="guard-dir">运行目录</label><input class="input mono" id="guard-dir" name="directory" required maxlength="4096" placeholder="/srv/my-app"' + (site ? ' readonly' : '') + '></div>' +
+          (site && !p ? '<div class="form-item"><label for="guard-preset">队列预设</label><select class="select" id="guard-preset"><option value="">自定义命令</option><option value="queue-worker">Laravel Queue Worker</option><option value="horizon">Laravel Horizon</option></select></div>' : '') +
+          '<div class="form-item required"><label for="guard-command">启动命令</label><input class="input mono" id="guard-command" name="command" required maxlength="4096" spellcheck="false" placeholder="' + (site ? 'php artisan queue:work' : '/usr/bin/python3 worker.py') + '">' +
           '<div class="help">填写前台运行命令，例如直接启动应用脚本。</div></div>' +
           '<div class="form-item required"><label for="guard-count">进程数量</label><input class="input" id="guard-count" name="process_count" type="number" min="1" max="' +
           esc(maxProcesses) + '" step="1" required><div class="help">运行同一条命令的实例数。</div></div>' +
           '<div class="form-item"><label for="guard-note">备注</label><input class="input" id="guard-note" name="note" maxlength="512"></div>' +
-          '<div class="tool-guard-options"><label><input type="checkbox" name="restart_on_failure"> 异常退出后重启</label>' +
+          '<div class="tool-guard-options"><label><input type="checkbox" name="restart_on_failure"> ' + (site ? '退出后自动重启' : '异常退出后重启') + '</label>' +
           '<label><input type="checkbox" name="auto_start"> 开机自启</label>' +
           (p ? '<div class="help">保存后，正在运行的进程会重启以加载新配置。</div>' :
             '<label><input type="checkbox" name="start_now" checked> 保存后启动</label>') +
@@ -131,6 +140,7 @@ PAGES.tools = {
       for (const field of ["name", "directory", "command", "note"]) {
         fields[field].value = p ? p[field] : "";
       }
+      if (p) fields.name.value = label(p);
       fields.process_count.value = p ? p.process_count : 1;
       fields.restart_on_failure.checked = !p || p.restart_on_failure;
       fields.auto_start.checked = !!p && p.auto_start;
@@ -145,6 +155,20 @@ PAGES.tools = {
         mutate(save, p ? endpoint(p.name) : base,
           { method: p ? "PUT" : "POST", body: body, timeout: 0 }, "守护进程已保存", m);
       };
+      if (site) {
+        fields.user.value = siteRuntime.user;
+        fields.directory.value = siteRuntime.directory;
+        save.disabled = false;
+        const preset = qs("#guard-preset", m.el);
+        if (preset) preset.onchange = () => {
+          if (preset.value === "") return;
+          if (!fields.name.value) fields.name.value = preset.value;
+          fields.command.value = preset.value === "horizon" ? "exec php artisan horizon" : "exec php artisan queue:work";
+          fields.process_count.value = 1;
+        };
+        if (preset && site.deploy_profile === "v2board") { preset.value = "horizon"; preset.onchange(); }
+        return;
+      }
       try {
         const data = await api(base + "/users?details=1");
         if (!form.isConnected) return;
@@ -167,8 +191,8 @@ PAGES.tools = {
       }
     }
     function showLogs(p) {
-      const m = modal({
-        title: "运行日志 · " + p.name, width: 840,
+      const m = (site ? openLayer : modal)({
+        title: "运行日志 · " + label(p), width: 840,
         body: '<p class="help">最近 200 行，包含程序输出和 systemd 运行记录。</p>' +
           (p.process_count > 1 ? '<div class="form-item"><label for="guard-log-instance">进程实例</label><select id="guard-log-instance" class="select">' +
             '<option value="">全部实例</option>' + p.instances.map(instance =>
@@ -198,7 +222,7 @@ PAGES.tools = {
     }
     add.onclick = () => editGuard();
     qs("[data-refresh]", el).onclick = () => refresh();
-    setPageTimer(() => { if (document.visibilityState === "visible") refresh(true); }, 5000);
+    if (!site) setPageTimer(() => { if (document.visibilityState === "visible") refresh(true); }, 5000);
     return refresh();
   },
 };
@@ -440,6 +464,7 @@ PAGES.websites = {
   title: "网站",
   async render(el) {
     var self = this;
+    const route = location.hash;
     el.innerHTML = skeletonTable(4, 5);
     let data = [], nginx = { mode: "none" }, certs = [];
     try {
@@ -605,6 +630,14 @@ PAGES.websites = {
     qs("#site-stats", el).onclick = () => this.statsDialog();
     const io = qs("#btn-install-openresty", el);
     if (io) io.onclick = () => { location.hash = "#/apps"; };
+    if (location.hash === route && route.includes("?")) {
+      const queueSite = new URLSearchParams(route.split("?")[1]).get("queues");
+      const target = queueSite && data.find(item => item.id === queueSite && item.php_mode === "native");
+      if (target) {
+        history.replaceState(history.state, "", "#/websites");
+        this.settingsDialog(target, el, "queues");
+      }
+    }
   },
   /* SSL 证书管理(全局,独立于站点) */
   async sslManagerDialog(el) {
@@ -1461,6 +1494,8 @@ PAGES.websites = {
   settingsDialog(s, el, initialTab = "base") {
     var self = this;
     var directoryChanged = false;
+    const nativeSite = s.type === "php" && s.php_mode === "native";
+    const terminalLink = '<a class="btn btn-sm btn-plain" href="#/terminal?site=' + encodeURIComponent(s.id) + '" target="_blank" rel="noopener">' + I("terminal") + ' 站点终端</a>';
     var m = modal({
       title: "网站设置 · " + s.alias, width: 880,
       body: '<div class="hub-tabs" style="margin-bottom:14px">' +
@@ -1468,6 +1503,7 @@ PAGES.websites = {
         (s.type === "php" && s.deploy_profile ? '<div class="hub-tab" data-t="deployment">部署</div>' : '') +
         '<div class="hub-tab" data-t="directory">网站目录</div>' +
         '<div class="hub-tab" data-t="database">数据库</div>' +
+        (nativeSite ? '<div class="hub-tab" data-t="queues">队列守护</div>' : '') +
         '<div class="hub-tab" data-t="index">默认文档</div>' +
         '<div class="hub-tab" data-t="conf">配置文件</div>' +
         '<div class="hub-tab" data-t="auth">密码访问</div>' +
@@ -1544,6 +1580,7 @@ PAGES.websites = {
       if (cur === "base") return renderBase();
       if (cur === "deployment") return renderDeployment();
       if (cur === "database") return renderDatabase();
+      if (cur === "queues") return PAGES.tools.renderGuardPanel(body, s);
       if (cur === "directory" || cur === "index") return loadSiteOptions(cur);
       if (cur === "logs") return renderSiteLogs();
       if (cur === "conf") return renderConf();
@@ -1559,6 +1596,7 @@ PAGES.websites = {
         '<div id="ws-deploy-checks" class="help" aria-live="polite">正在检查…</div>' +
         '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
         '<a class="btn btn-sm btn-plain" id="ws-deploy-files" href="#/files?path=' + esc(encodeURIComponent(s.root)) + '&amp;from=%23%2Fwebsites">打开文件管理</a>' +
+        terminalLink +
         '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-repair">修复应用目录属主</button>' +
         '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-db">数据库</button>' +
         '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-check">重新检查</button>' +
@@ -1684,8 +1722,8 @@ PAGES.websites = {
               '<div style="display:flex;gap:8px"><input class="input mono" id="ws-php-login" readonly value="' + esc(data.php_login) + '">' +
               '<button class="btn btn-plain" type="button" id="ws-php-copy">复制命令</button></div>' +
               '<p class="help">运行用户 <code>' + esc(data.php_user) + '</code> · PHP CLI <code style="overflow-wrap:anywhere">' + esc(data.php_cli) + '</code></p>' +
-              '<p class="help">在 root 终端执行此命令，以站点用户进入网站目录并使用当前绑定的 PHP。</p>' +
-              '<button class="btn btn-sm btn-plain" type="button" id="ws-repair-owner">修复应用目录属主</button></div>'
+              '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">' + terminalLink +
+              '<button class="btn btn-sm btn-plain" type="button" id="ws-repair-owner">修复应用目录属主</button></div></div>'
             : '')
         : '<div class="form-item"><label for="ws-index">首页文件</label>' +
           '<textarea class="textarea mono" id="ws-index" rows="5" spellcheck="false">' +
@@ -6232,44 +6270,60 @@ PAGES.terminal = {
   title: "终端",
   ws: null,
   _onResize: null,
+  _revision: 0,
   async render(el) {
     el.innerHTML = "";
-    // 支持 #/terminal?container=kun-xxx 进入指定容器
-    var container = "";
-    var qm = location.hash.indexOf("?");
-    if (qm >= 0) {
-      var usp = new URLSearchParams(location.hash.slice(qm + 1));
-      container = (usp.get("container") || "").replace(/[^a-z0-9_-]/gi, "");
-    }
-    this.container = container;
-    var pageTitle = container ? "容器终端 · " + container : "Web 终端";
+    const params = new URLSearchParams(location.hash.split("?")[1]);
+    const site = params.get("site");
+    const container = site ? "" : (params.get("container") || "").replace(/[^a-z0-9_-]/gi, "");
+    const endpoint = site ? "/websites/" + encodeURIComponent(site) + "/terminal" : "/terminal";
+    var pageTitle = site ? "站点终端" : container ? "容器终端 · " + container : "Web 终端";
     var page = document.createElement("div");
     page.className = "term-page page-fade";
-    page.innerHTML = '<div class="term-header"><div class="left">' + I("terminal") + ' <b>' + esc(pageTitle) + '</b><span class="term-status off" id="t-status">连接中...</span></div><div style="display:flex;gap:10px;align-items:center"><button class="btn btn-sm btn-plain" id="t-reconnect">重连</button><button class="btn btn-sm btn-plain" id="t-clear">清屏</button></div></div><div class="term-body" id="t-body"><pre class="term-out" id="t-out"></pre></div><div class="term-input-hint">' + (container ? "输入 exit 退出容器" : "Ctrl+C 中断 · Ctrl+D 退出 · Tab 补全") + '</div>' +
-      (container ? "" : '<div style="padding:5px 14px;font-size:11.5px;color:var(--danger);background:color-mix(in srgb, var(--danger) 7%, transparent)">这是 root 权限终端:修改用户名 / SSH 配置 / 防火墙等误操作可能导致服务器失联,请谨慎执行</div>');
+    page.innerHTML = '<div class="term-header"><div class="left">' + I("terminal") + ' <b id="t-title">' + esc(pageTitle) + '</b><span class="term-status off" id="t-status">连接中...</span></div><div style="display:flex;gap:10px;align-items:center"><button class="btn btn-sm btn-plain" id="t-reconnect">重连</button><button class="btn btn-sm btn-plain" id="t-clear">清屏</button></div></div><div class="term-body" id="t-body"><pre class="term-out" id="t-out"></pre></div><div class="term-input-hint" id="t-hint">' + (container ? "输入 exit 退出容器" : "Ctrl+C 中断 · Ctrl+D 退出 · Tab 补全") + '</div>' +
+      (site || container ? "" : '<div style="padding:5px 14px;font-size:11.5px;color:var(--danger);background:color-mix(in srgb, var(--danger) 7%, transparent)">这是 root 权限终端:修改用户名 / SSH 配置 / 防火墙等误操作可能导致服务器失联,请谨慎执行</div>');
     el.appendChild(page);
     var out = qs("#t-out", page), status = qs("#t-status", page), body = qs("#t-body", page);
     var send = function(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); }.bind(this);
     var write = function(s2) { out.textContent += s2; body.scrollTop = body.scrollHeight; };
-    var decodeB64 = function(s2) { var bin = atob(s2); var bytes = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); return new TextDecoder("utf-8").decode(bytes); };
-    var encodeB64 = function(s2) { return btoa(String.fromCharCode.apply(null, new TextEncoder().encode(s2))); };
+    function sendText(value) {
+      const bytes = new TextEncoder().encode(value);
+      for (let i = 0; i < bytes.length; i += 8192) {
+        send({ t: "i", d: btoa(String.fromCharCode(...bytes.subarray(i, i + 8192))) });
+      }
+    }
     var self = this;
     var sendResize = function() { send({ t: "resize", cols: Math.max(40, Math.floor(body.clientWidth / 8.1)), rows: Math.max(10, Math.floor(body.clientHeight / 20.25)) }); };
-    var connect = function() {
-      var proto = location.protocol === "https:" ? "wss://" : "ws://";
+    var connect = async function() {
+      const revision = ++self._revision;
+      if (self.ws) self.ws.close();
+      self.ws = null;
       status.textContent = "连接中..."; status.className = "term-status off";
-      var tk = "";
-      fetch("/api/v1/terminal/ticket", { method: "POST", headers: { "Authorization": "Bearer " + localStorage.getItem(TOKEN_KEY), "Content-Type": "application/json" }, body: "{}" })
-        .then(function(r) { return r.json() }).then(function(d) {
-          tk = d.data.ticket;
-          var wsURL = "/api/v1/terminal?ticket=" + encodeURIComponent(tk);
-          if (self.container) wsURL += "&container=" + encodeURIComponent(self.container);
-          var ws = new WebSocket(proto + location.host + wsURL);
-          self.ws = ws;
-          ws.onopen = function() { status.textContent = "已连接"; status.className = "term-status on"; sendResize(); page.focus(); };
-          ws.onmessage = function(ev) { try { var m2 = JSON.parse(ev.data); if (m2.t === "o") write(decodeB64(m2.d)); } catch(e) {} };
-          ws.onclose = function() { status.textContent = "已断开"; status.className = "term-status off"; };
-        }).catch(function() { status.textContent = "鉴权失败"; });
+      try {
+        const d = await api(endpoint + "/ticket", { method: "POST", body: {} });
+        if (revision !== self._revision || !page.isConnected) return;
+        if (site) {
+          qs("#t-title", page).textContent = "站点终端 · " + d.alias;
+          qs("#t-hint", page).textContent = d.runtime.user + " · " + d.runtime.directory + " · " + d.runtime.php;
+        }
+        const protocol = location.protocol === "https:" ? "wss://" : "ws://";
+        const query = new URLSearchParams({ ticket: d.ticket });
+        if (container) query.set("container", container);
+        const ws = new WebSocket(protocol + location.host + "/api/v1" + endpoint + "?" + query);
+        const decoder = new TextDecoder("utf-8");
+        self.ws = ws;
+        ws.onopen = function() { if (self.ws === ws) { status.textContent = "已连接"; status.className = "term-status on"; sendResize(); page.focus(); } };
+        ws.onmessage = function(ev) {
+          if (self.ws !== ws) return;
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.t === "o") write(decoder.decode(Uint8Array.from(atob(msg.d), ch => ch.charCodeAt(0)), { stream: true }));
+          } catch (e) {}
+        };
+        ws.onclose = function() { if (self.ws === ws) { status.textContent = "已断开"; status.className = "term-status off"; } };
+      } catch (e) {
+        if (revision === self._revision) status.textContent = e.message;
+      }
     };
     page.tabIndex = -1; page.style.outline = "none";
     page.addEventListener("click", function() { page.focus(); });
@@ -6284,7 +6338,12 @@ PAGES.terminal = {
       else if (ev.key === "ArrowUp") data = "\x1b[A";
       else if (ev.key === "ArrowDown") data = "\x1b[B";
       else if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.length === 1) data = ev.key;
-      if (data !== null) { ev.preventDefault(); send({ t: "i", d: encodeB64(data) }); }
+      if (data !== null) { ev.preventDefault(); sendText(data); }
+    });
+    page.addEventListener("paste", function(ev) {
+      if (!self.ws || self.ws.readyState !== 1 || !ev.clipboardData) return;
+      ev.preventDefault();
+      sendText(ev.clipboardData.getData("text/plain").replace(/\r\n/g, "\n"));
     });
     this._onResize = debounce(sendResize, 200);
     window.addEventListener("resize", this._onResize);
@@ -6294,6 +6353,7 @@ PAGES.terminal = {
     setTimeout(function() { page.focus(); }, 120);
   },
   cleanup: function() {
+    this._revision++;
     try { if (this.ws) this.ws.close(); } catch (e) {}
     this.ws = null;
     if (this._onResize) { window.removeEventListener("resize", this._onResize); this._onResize = null; }

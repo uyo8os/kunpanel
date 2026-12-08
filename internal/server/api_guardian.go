@@ -2,10 +2,13 @@ package server
 
 import (
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 
 	"kunpanel/internal/procmgr"
+	"kunpanel/internal/websites"
 )
 
 func (s *Server) handleGuards(w http.ResponseWriter, r *http.Request) {
@@ -15,12 +18,27 @@ func (s *Server) handleGuards(w http.ResponseWriter, r *http.Request) {
 		OK(w, map[string]any{"available": false, "processes": []procmgr.Guard{}})
 		return
 	}
-	list, err := procmgr.Guards.List()
+	var runtime *websites.SiteRuntime
+	var runtimeError string
+	id := r.PathValue("id")
+	if id != "" {
+		site, ok := siteFromRequest(w, r)
+		if !ok {
+			return
+		}
+		data, err := websites.NativeSiteRuntime(site)
+		if err != nil {
+			runtimeError = err.Error()
+		} else {
+			runtime = &data
+		}
+	}
+	list, err := procmgr.Guards.ListForSite(id)
 	if err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	OK(w, map[string]any{"available": true, "processes": list, "max_processes": procmgr.MaxGuardProcesses})
+	OK(w, map[string]any{"available": true, "processes": list, "max_processes": procmgr.MaxGuardProcesses, "runtime": runtime, "runtime_error": runtimeError})
 }
 
 func (s *Server) handleGuardUsers(w http.ResponseWriter, r *http.Request) {
@@ -69,6 +87,8 @@ func (s *Server) handleGuardSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings := req.GuardSettings
+	// Site binding and labels come from the server, never from form fields.
+	settings.SiteID, settings.PHPBinDir, settings.Label = "", "", ""
 	if req.ProcessCount != nil {
 		if *req.ProcessCount < 1 || *req.ProcessCount > procmgr.MaxGuardProcesses {
 			Fail(w, http.StatusBadRequest, "进程数量超出允许范围")
@@ -80,7 +100,31 @@ func (s *Server) handleGuardSave(w http.ResponseWriter, r *http.Request) {
 	if editing {
 		settings.Name = r.PathValue("name")
 	}
-	warning, err := procmgr.Guards.Save(settings, editing)
+	var warning string
+	var err error
+	if id := r.PathValue("id"); id != "" {
+		if _, ok := safeID(id); !ok {
+			Fail(w, http.StatusBadRequest, "非法站点 ID")
+			return
+		}
+		settings.SiteID = id
+		if !editing {
+			settings.Label = strings.TrimSpace(settings.Name)
+			settings.Name, err = procmgr.SiteGuardName(id, settings.Label)
+			if err != nil {
+				Fail(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		err = websites.WithSiteRuntime(id, func(runtime websites.SiteRuntime) error {
+			settings.User, settings.Directory = runtime.User, runtime.Directory
+			settings.PHPBinDir = filepath.Dir(runtime.PHP)
+			warning, err = procmgr.Guards.Save(settings, editing)
+			return err
+		})
+	} else {
+		warning, err = procmgr.Guards.Save(settings, editing)
+	}
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
@@ -93,11 +137,15 @@ func (s *Server) handleGuardAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
+	var site []string
+	if id := r.PathValue("id"); id != "" {
+		site = []string{id}
+	}
 	var err error
 	if r.Method == http.MethodDelete {
-		err = procmgr.Guards.Delete(name)
+		err = procmgr.Guards.Delete(name, site...)
 	} else {
-		err = procmgr.Guards.Action(name, r.PathValue("action"))
+		err = procmgr.Guards.Action(name, r.PathValue("action"), site...)
 	}
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
@@ -120,7 +168,11 @@ func (s *Server) handleGuardLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	content, err := procmgr.Guards.Logs(r.PathValue("name"), instance)
+	var site []string
+	if id := r.PathValue("id"); id != "" {
+		site = []string{id}
+	}
+	content, err := procmgr.Guards.Logs(r.PathValue("name"), instance, site...)
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return

@@ -40,6 +40,9 @@ type GuardConfig struct {
 	Note             string `json:"note"`
 	RestartOnFailure bool   `json:"restart_on_failure"`
 	ProcessCount     int    `json:"process_count"`
+	SiteID           string `json:"site_id,omitempty"`
+	PHPBinDir        string `json:"php_bin_dir,omitempty"`
+	Label            string `json:"label,omitempty"`
 }
 
 type GuardSettings struct {
@@ -121,8 +124,17 @@ func (c *GuardConfig) validate() error {
 	if !guardUser.MatchString(c.User) {
 		return fmt.Errorf("请输入有效的运行用户")
 	}
-	if _, err := user.Lookup(c.User); err != nil {
+	account, err := user.Lookup(c.User)
+	if err != nil {
 		return fmt.Errorf("找不到运行用户 %s", c.User)
+	}
+	if c.SiteID != "" {
+		if account.Uid == "0" || account.Gid == "0" {
+			return fmt.Errorf("站点队列需要非特权的 PHP 运行用户")
+		}
+		if !filepath.IsAbs(c.PHPBinDir) || strings.Contains(c.PHPBinDir, ":") || strings.IndexFunc(c.PHPBinDir, unicode.IsControl) >= 0 {
+			return fmt.Errorf("站点 PHP CLI 路径无效")
+		}
 	}
 	if c.User == SupervisorUser {
 		ready, err := SupervisorAccountReady()
@@ -157,6 +169,11 @@ func guardUnitText(c GuardConfig, worker bool) []byte {
 	restart := "no"
 	if c.RestartOnFailure {
 		restart = "on-failure"
+		// Artisan's horizon:terminate and queue:restart exit successfully.
+		// A manual systemctl stop still keeps the unit stopped.
+		if c.SiteID != "" {
+			restart = "always"
+		}
 	}
 	arg := func(value string) string {
 		return strconv.Quote(strings.ReplaceAll(value, "%", "%%"))
@@ -164,6 +181,10 @@ func guardUnitText(c GuardConfig, worker bool) []byte {
 	// The shell and its arguments run under User=. The ':' prefix leaves shell
 	// variables intact, and passing the directory as an argument preserves spaces.
 	exec := "ExecStart=:/bin/sh -c " + arg(`cd "$1" && exec /bin/sh -c "$2"`) + " sh " + arg(c.Directory) + " " + arg(c.Command)
+	if c.SiteID != "" {
+		script := `export PATH="$3:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; cd "$1" && exec /bin/sh -c "$2"`
+		exec = "ExecStart=:/bin/sh -c " + arg(script) + " sh " + arg(c.Directory) + " " + arg(c.Command) + " " + arg(c.PHPBinDir)
+	}
 	marker, wants, install := guardMarker, "", "\n[Install]\nWantedBy=multi-user.target\n"
 	if worker {
 		marker, install = workerMarker, ""
@@ -173,6 +194,8 @@ func guardUnitText(c GuardConfig, worker bool) []byte {
 	hardening := ""
 	if c.User == SupervisorUser {
 		hardening = "Group=" + SupervisorUser + "\nNoNewPrivileges=yes\n"
+	} else if c.SiteID != "" {
+		hardening = "NoNewPrivileges=yes\n"
 	}
 	return fmt.Appendf(nil, `%s%s
 [Unit]
@@ -265,14 +288,44 @@ func (g *Guardian) states(units ...string) (map[string]GuardStatus, error) {
 }
 
 func (g *Guardian) List() ([]Guard, error) {
+	return g.ListForSite("")
+}
+
+func (g *Guardian) ListForSite(site string) ([]Guard, error) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	list, err := g.configs(site)
+	if err != nil {
+		return nil, err
+	}
+	var units []string
+	for _, cfg := range list {
+		units = append(units, guardUnits(cfg.Name, cfg.ProcessCount)...)
+	}
+	states, err := g.states(units...)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		entry := &list[i]
+		entry.GuardStatus = states[guardUnit(entry.Name)]
+		for index, unit := range guardUnits(entry.Name, entry.ProcessCount) {
+			status := states[unit]
+			entry.Instances = append(entry.Instances, GuardInstance{Index: index + 1, GuardStatus: status})
+		}
+	}
+	return list, nil
+}
+
+func (g *Guardian) configs(site string) ([]Guard, error) {
 	files, err := os.ReadDir(g.dir)
+	if os.IsNotExist(err) {
+		return []Guard{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	list := make([]Guard, 0)
-	var units []string
 	for _, f := range files {
 		name, ok := strings.CutPrefix(f.Name(), guardPrefix)
 		name, suffix := strings.CutSuffix(name, ".service")
@@ -286,19 +339,8 @@ func (g *Guardian) List() ([]Guard, error) {
 		if err != nil {
 			return nil, err
 		}
-		list = append(list, Guard{GuardConfig: cfg})
-		units = append(units, guardUnits(name, cfg.ProcessCount)...)
-	}
-	states, err := g.states(units...)
-	if err != nil {
-		return nil, err
-	}
-	for i := range list {
-		entry := &list[i]
-		entry.GuardStatus = states[guardUnit(entry.Name)]
-		for index, unit := range guardUnits(entry.Name, entry.ProcessCount) {
-			status := states[unit]
-			entry.Instances = append(entry.Instances, GuardInstance{Index: index + 1, GuardStatus: status})
+		if site == "" || cfg.SiteID == site {
+			list = append(list, Guard{GuardConfig: cfg})
 		}
 	}
 	return list, nil
@@ -418,6 +460,10 @@ func (g *Guardian) Save(settings GuardSettings, editing bool) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if old.SiteID != settings.SiteID {
+			return "", fmt.Errorf("请在所属网站的队列守护中编辑此进程")
+		}
+		settings.Label = old.Label
 		previous.primary, oldCount = data, old.ProcessCount
 	}
 	if settings.ProcessCount == 0 {
@@ -493,12 +539,15 @@ func (g *Guardian) Save(settings GuardSettings, editing bool) (string, error) {
 	return "", nil
 }
 
-func (g *Guardian) Action(name, verb string) error {
+func (g *Guardian) Action(name, verb string, site ...string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cfg, _, err := g.read(name)
 	if err != nil {
 		return err
+	}
+	if len(site) > 0 && site[0] != cfg.SiteID {
+		return errUnmanaged
 	}
 	switch verb {
 	case "start", "stop", "restart":
@@ -513,12 +562,15 @@ func (g *Guardian) Action(name, verb string) error {
 	}
 }
 
-func (g *Guardian) Delete(name string) error {
+func (g *Guardian) Delete(name string, site ...string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cfg, data, err := g.read(name)
 	if err != nil {
 		return err
+	}
+	if len(site) > 0 && site[0] != cfg.SiteID {
+		return errUnmanaged
 	}
 	worker, err := g.previousWorker(name, cfg.ProcessCount, false)
 	if err != nil {
@@ -554,12 +606,15 @@ func (g *Guardian) Delete(name string) error {
 	return errors.Join(err, restore, restoreBoot, reload, g.control("start", wasRunning))
 }
 
-func (g *Guardian) Logs(name string, instance int) (string, error) {
+func (g *Guardian) Logs(name string, instance int, site ...string) (string, error) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	cfg, _, err := g.read(name)
 	if err != nil {
 		return "", err
+	}
+	if len(site) > 0 && site[0] != cfg.SiteID {
+		return "", errUnmanaged
 	}
 	units := guardUnits(name, cfg.ProcessCount)
 	if instance < 0 || instance > len(units) {

@@ -1,11 +1,11 @@
 package terminalx
 
 import (
-	"net/url"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -49,16 +49,21 @@ var upgrader = websocket.Upgrader{
 // 一次性连接票据:面板签发(30 秒有效、用后即焚),WS 地址不再携带长期令牌
 var (
 	ticketMu  sync.Mutex
-	ticketMap = map[string]time.Time{}
+	ticketMap = map[string]connectionTicket{}
 )
 
+type connectionTicket struct {
+	expires time.Time
+	site    string
+}
+
 // IssueTicket 签发一次性连接票据
-func IssueTicket() string {
+func IssueTicket(site string) string {
 	ticketMu.Lock()
 	defer ticketMu.Unlock()
 	now := time.Now()
-	for k, exp := range ticketMap {
-		if now.After(exp) {
+	for k, entry := range ticketMap {
+		if now.After(entry.expires) {
 			delete(ticketMap, k)
 		}
 	}
@@ -67,20 +72,20 @@ func IssueTicket() string {
 		return ""
 	}
 	ticket := fmt.Sprintf("%x", tk)
-	ticketMap[ticket] = now.Add(30 * time.Second)
+	ticketMap[ticket] = connectionTicket{expires: now.Add(30 * time.Second), site: site}
 	return ticket
 }
 
 // ConsumeTicket 校验并销毁票据(单次有效)
-func ConsumeTicket(tk string) bool {
+func ConsumeTicket(tk, site string) bool {
 	ticketMu.Lock()
 	defer ticketMu.Unlock()
-	exp, ok := ticketMap[tk]
-	if !ok {
+	entry, ok := ticketMap[tk]
+	if !ok || entry.site != site {
 		return false
 	}
 	delete(ticketMap, tk)
-	return time.Now().Before(exp)
+	return time.Now().Before(entry.expires)
 }
 
 // Handle WebSocket 终端入口。Linux/macOS 使用 PTY;Windows 使用管道 shell(功能受限)。
@@ -266,16 +271,21 @@ func isValidContainer(name string) bool {
 
 // terminalSession 封装一次 PTY 会话的读写泵
 type terminalSession struct {
-	conn *websocket.Conn
-	ptmx *os.File
-	cmd  *exec.Cmd
+	conn   *websocket.Conn
+	ptmx   *os.File
+	cmd    *exec.Cmd
+	resize bool
 }
 
 func (t *terminalSession) pump() {
-	defer t.ptmx.Close()
-	defer t.cmd.Process.Kill()
-	defer t.conn.Close()
+	defer func() {
+		_ = t.conn.Close()
+		_ = t.ptmx.Close()
+		_ = t.cmd.Process.Kill()
+		_ = t.cmd.Wait()
+	}()
 	go func() {
+		defer t.conn.Close()
 		buf := make([]byte, 8192)
 		for {
 			n, err := t.ptmx.Read(buf)
@@ -301,7 +311,9 @@ func (t *terminalSession) pump() {
 				return
 			}
 		case "resize":
-			// 容器终端尺寸由内层 shell 自适应,忽略
+			if t.resize && m.Cols > 0 && m.Cols <= 65535 && m.Rows > 0 && m.Rows <= 65535 {
+				_ = pty.Setsize(t.ptmx, &pty.Winsize{Cols: uint16(m.Cols), Rows: uint16(m.Rows)})
+			}
 		}
 	}
 }

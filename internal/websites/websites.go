@@ -723,6 +723,10 @@ func Delete(id string, removeFiles bool) error {
 		mu.Unlock()
 		return fmt.Errorf("站点不存在")
 	}
+	if err := checkSiteHasNoQueues(*target); err != nil {
+		mu.Unlock()
+		return err
+	}
 	list = kept
 	if err := save(); err != nil {
 		mu.Unlock()
@@ -774,6 +778,12 @@ func DeleteMany(ids []string, removeFiles bool) (int, error) {
 	if len(removed) == 0 {
 		mu.Unlock()
 		return 0, fmt.Errorf("选中的站点均不存在")
+	}
+	for _, site := range removed {
+		if err := checkSiteHasNoQueues(site); err != nil {
+			mu.Unlock()
+			return 0, err
+		}
 	}
 	orig := list
 	list = kept
@@ -922,6 +932,10 @@ func SetSiteType(id, newType, target, phpKey, proxyHost string) error {
 	if site.Type == newType {
 		mu.Unlock()
 		return fmt.Errorf("站点已经是 %s 类型", newType)
+	}
+	if err := checkSiteHasNoQueues(*site); err != nil {
+		mu.Unlock()
+		return err
 	}
 	old := *site
 	switch newType {
@@ -1662,6 +1676,7 @@ func SetRewrite(id, content string) error {
 func UpdateSitePhp(id, phpKey string) error {
 	phpKey = normalizePHPKey(phpKey)
 	mu.Lock()
+	defer mu.Unlock()
 	load()
 	var site *Site
 	for i := range list {
@@ -1671,36 +1686,55 @@ func UpdateSitePhp(id, phpKey string) error {
 		}
 	}
 	if site == nil {
-		mu.Unlock()
 		return fmt.Errorf("站点不存在")
 	}
 	if site.Type != "php" {
-		mu.Unlock()
 		return fmt.Errorf("仅 PHP 站点支持切换 PHP 版本")
 	}
 	if site.PhpKey == phpKey {
-		mu.Unlock()
 		return nil // 无变化
 	}
-	old := *site
-	if err := bindSitePHP(site, phpKey); err != nil {
-		mu.Unlock()
+	old, next := *site, *site
+	if err := bindSitePHP(&next, phpKey); err != nil {
 		return err
 	}
+	if next.PHPMode != "native" {
+		if err := checkSiteHasNoQueues(old); err != nil {
+			return err
+		}
+	}
+	path := filepath.Join(confDir(), id+".conf")
+	previous, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	*site = next
 	if err := save(); err != nil {
 		*site = old
-		mu.Unlock()
 		return err
 	}
-	cp := *site
-	mu.Unlock()
+	restore := func(cause error) error {
+		*site = old
+		err := save()
+		if previous != nil {
+			err = errors.Join(err, util.AtomicWrite(path, previous, 0o644))
+		} else if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
+			err = errors.Join(err, removeErr)
+		}
+		return errors.Join(cause, err, Reload())
+	}
 	// 切换 PHP 实例后,自定义根目录要挂到新实例的容器(kun-<phpKey>)
-	ensureSitePHPMount(&cp, io.Discard)
-	if err := writeConf(&cp); err != nil {
-		return restoreSiteAfterPHPChange(old, cp, err)
+	ensureSitePHPMount(&next, io.Discard)
+	if err := writeConf(&next); err != nil {
+		return restore(err)
 	}
 	if err := Reload(); err != nil {
-		return restoreSiteAfterPHPChange(old, cp, err)
+		return restore(err)
+	}
+	if next.PHPMode == "native" {
+		if err := rebindSiteQueues(next); err != nil {
+			return restore(err)
+		}
 	}
 	return nil
 }

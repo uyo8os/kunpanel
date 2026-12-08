@@ -316,6 +316,16 @@ func updateSiteSettings(id string, change func(*Site) error) (SiteSettings, erro
 			}
 			return SiteSettings{}, err
 		}
+		if next.Root != old.Root && next.Type == "php" && next.PHPMode == "native" {
+			if err := rebindSiteQueues(next); err != nil {
+				list[i] = old
+				err = errors.Join(err, save())
+				if restore != nil {
+					err = errors.Join(err, restore())
+				}
+				return SiteSettings{}, err
+			}
+		}
 		return SiteSettingsFor(next), nil
 	}
 	return SiteSettings{}, fmt.Errorf("站点不存在")
