@@ -7,6 +7,159 @@ const _pageTimers = [];
 function setPageTimer(fn, ms) { const id = setInterval(fn, ms); _pageTimers.push(id); return id; }
 function clearPageTimers() { _pageTimers.forEach(clearInterval); _pageTimers.length = 0; }
 
+/* ================= 工具 ================= */
+PAGES.tools = {
+  title: "工具",
+  render(el) {
+    const base = "/tools/supervisor";
+    const endpoint = name => base + "/" + encodeURIComponent(name);
+    el.innerHTML = '<div class="card"><div class="hub-tabs"><span class="hub-tab active">进程守护</span></div>' +
+      '<div class="tool-guard-top"><div><h3>守护进程</h3><p class="help">通过 systemd 管理需要持续运行的程序。</p></div>' +
+      '<div class="am-ops"><button type="button" class="btn btn-plain btn-sm" data-refresh>' + I("refresh") + ' 刷新</button>' +
+      '<button type="button" class="btn btn-primary btn-sm" data-add disabled>' + I("plus") + ' 添加守护进程</button></div></div>' +
+      '<div data-guard-list>' + skeletonTable(4, 5) + '</div></div>';
+    const list = qs("[data-guard-list]", el);
+    const add = qs("[data-add]", el);
+    let revision = 0, loading = false, pending = 0;
+
+    async function refresh(quiet) {
+      if (!list.isConnected || (quiet && (loading || pending))) return;
+      const current = ++revision;
+      loading = true;
+      try {
+        const data = await api(base);
+        if (current !== revision || !list.isConnected) return;
+        add.disabled = !data.available;
+        if (!data.available) {
+          list.innerHTML = emptyState("server", "进程守护不可用", "此功能需要面板以 root 身份运行在使用 systemd 的 Linux 上。");
+          return;
+        }
+        renderRows(data.processes);
+      } catch (e) {
+        if (!quiet && current === revision && list.isConnected) {
+          list.innerHTML = emptyState("warn", "读取守护进程失败", e.message);
+        }
+      } finally {
+        if (current === revision) loading = false;
+      }
+    }
+    function renderRows(processes) {
+      if (!processes.length) {
+        list.innerHTML = emptyState("tool", "暂无守护进程", "添加一个程序，设置它的启动命令和运行用户。");
+        return;
+      }
+      const labels = { start: "启动", stop: "停止", restart: "重启", logs: "日志", edit: "编辑", delete: "删除" };
+      const states = { active: "运行中", inactive: "已停止", failed: "运行失败", activating: "启动中", deactivating: "停止中", reloading: "重载中" };
+      list.innerHTML = '<div class="table-wrap"><table class="table tool-guard-table"><thead><tr>' +
+        '<th scope="col">名称 / 启动命令</th><th scope="col">运行用户</th><th scope="col">状态 / PID</th>' +
+        '<th scope="col">开机自启</th><th scope="col">操作</th></tr></thead><tbody>' + processes.map((p, i) => {
+          const active = ["active", "activating", "reloading"].includes(p.state);
+          const state = p.sub_state === "auto-restart" ? "等待重启" : states[p.state] || "未知";
+          const tag = p.state === "active" ? "tag-success" : p.state === "failed" ? "tag-danger" : "tag-info";
+          const ops = active ? ["stop", "restart"] : ["start"];
+          return '<tr><td><strong>' + esc(p.name) + '</strong>' +
+            (p.note ? '<span class="help tool-guard-note">' + esc(p.note) + '</span>' : '') +
+            '<code title="' + esc(p.command) + '">' + esc(p.command) + '</code>' +
+            '<a class="mono" href="#/files?path=' + encodeURIComponent(p.directory) + '">' + esc(p.directory) + '</a></td>' +
+            '<td class="mono">' + esc(p.user) + '</td><td><span class="tag ' + tag + '">' + state + '</span>' +
+            '<div class="help">' + (p.pid ? 'PID ' + esc(p.pid) : '—') + (p.restarts ? ' · 重启 ' + esc(p.restarts) + ' 次' : '') + '</div></td>' +
+            '<td>' + (p.auto_start ? "已启用" : "已关闭") + '</td><td><div class="am-ops">' +
+            ops.concat(["logs", "edit", "delete"]).map(action => '<button type="button" class="btn btn-xs ' +
+              (action === "delete" ? "btn-danger-plain" : "btn-plain") + '" data-index="' + i + '" data-action="' + action + '">' +
+              labels[action] + '</button>').join("") + '</div></td></tr>';
+        }).join("") + '</tbody></table></div>';
+      qsa("[data-action]", list).forEach(button => {
+        button.onclick = async () => {
+          const p = processes[Number(button.dataset.index)], action = button.dataset.action;
+          if (action === "edit") return editGuard(p);
+          if (action === "logs") return showLogs(p.name);
+          if (action === "delete" && !(await confirmDlg("删除守护进程 <b>" + esc(p.name) + "</b>？该进程会先停止。"))) return;
+          await mutate(button, endpoint(p.name) + (action === "delete" ? "" : "/" + action),
+            { method: action === "delete" ? "DELETE" : "POST", body: {}, timeout: 0 }, labels[action] + "操作已完成");
+        };
+      });
+    }
+    async function mutate(button, path, options, message, layer) {
+      button.disabled = true;
+      pending++;
+      try {
+        const result = await api(path, options);
+        if (layer) layer.close();
+        if (result && result.warning) toast(result.warning, "error", 6000);
+        else toast(message);
+        await refresh();
+      } catch (e) {
+        toast(e.message, "error", 6000);
+        if (!layer) await refresh();
+      } finally {
+        pending--;
+        button.disabled = false;
+      }
+    }
+    function editGuard(p) {
+      const m = modal({
+        title: p ? "编辑守护进程 · " + p.name : "添加守护进程", width: 620,
+        body: '<form id="guard-form"><div class="form-grid">' +
+          '<div class="form-item required"><label for="guard-name">名称</label><input class="input mono" id="guard-name" name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]*" placeholder="例如 queue-worker"' + (p ? ' readonly' : '') + '></div>' +
+          '<div class="form-item required"><label for="guard-user">运行用户</label><input class="input mono" id="guard-user" name="user" required maxlength="64" placeholder="例如 www-data"></div></div>' +
+          '<div class="form-item required"><label for="guard-dir">运行目录</label><input class="input mono" id="guard-dir" name="directory" required maxlength="4096" placeholder="/srv/my-app"></div>' +
+          '<div class="form-item required"><label for="guard-command">启动命令</label><input class="input mono" id="guard-command" name="command" required maxlength="4096" spellcheck="false" placeholder="/usr/bin/python3 worker.py">' +
+          '<div class="help">填写前台运行命令，例如直接启动应用脚本。</div></div>' +
+          '<div class="form-item"><label for="guard-note">备注</label><input class="input" id="guard-note" name="note" maxlength="512"></div>' +
+          '<div class="tool-guard-options"><label><input type="checkbox" name="restart_on_failure"> 异常退出后重启</label>' +
+          '<label><input type="checkbox" name="auto_start"> 开机自启</label>' +
+          (p ? '<div class="help">保存后，正在运行的进程会重启以加载新配置。</div>' :
+            '<label><input type="checkbox" name="start_now" checked> 保存后启动</label>') +
+          '</div></form>',
+        footer: '<button type="button" class="btn btn-plain" data-cancel>取消</button>' +
+          '<button type="submit" class="btn btn-primary" form="guard-form" data-save>保存</button>'
+      });
+      const form = qs("form", m.el);
+      const fields = form.elements;
+      for (const field of ["name", "user", "directory", "command", "note"]) {
+        fields[field].value = p ? p[field] : "";
+      }
+      fields.restart_on_failure.checked = !p || p.restart_on_failure;
+      fields.auto_start.checked = !!p && p.auto_start;
+      qs("[data-cancel]", m.el).onclick = m.close;
+      form.onsubmit = event => {
+        event.preventDefault();
+        const body = { name: fields.name.value.trim(), user: fields.user.value.trim(), directory: fields.directory.value.trim(),
+          command: fields.command.value, note: fields.note.value.trim(), restart_on_failure: fields.restart_on_failure.checked,
+          auto_start: fields.auto_start.checked, start_now: !!fields.start_now && fields.start_now.checked };
+        mutate(qs("[data-save]", m.el), p ? endpoint(p.name) : base,
+          { method: p ? "PUT" : "POST", body: body, timeout: 0 }, "守护进程已保存", m);
+      };
+    }
+    function showLogs(name) {
+      const m = modal({
+        title: "运行日志 · " + name, width: 840,
+        body: '<p class="help">最近 200 行，包含程序输出和 systemd 运行记录。</p>' +
+          '<pre class="log-view tool-guard-log" tabindex="0">加载中…</pre>',
+        footer: '<button type="button" class="btn btn-plain" data-close>关闭</button>' +
+          '<button type="button" class="btn btn-primary" data-reload>刷新日志</button>'
+      });
+      const log = qs("pre", m.el), button = qs("[data-reload]", m.el);
+      async function fetchLogs() {
+        button.disabled = true;
+        try {
+          const data = await api(endpoint(name) + "/logs");
+          log.textContent = data.content || "暂无日志";
+          log.scrollTop = log.scrollHeight;
+        } catch (e) { log.textContent = e.message; }
+        finally { button.disabled = false; }
+      }
+      qs("[data-close]", m.el).onclick = m.close;
+      button.onclick = fetchLogs;
+      fetchLogs();
+    }
+    add.onclick = () => editGuard();
+    qs("[data-refresh]", el).onclick = () => refresh();
+    setPageTimer(() => { if (document.visibilityState === "visible") refresh(true); }, 5000);
+    return refresh();
+  },
+};
+
 /* ================= 概览 ================= */
 PAGES.dashboard = {
   title: "概览",

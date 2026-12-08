@@ -6,6 +6,7 @@ const MENU = [
   { key: "websites", icon: "globe", label: "网站", tip: "创建网站、绑定域名、HTTPS 证书" },
   { key: "databases", icon: "database", label: "数据库", tip: "MySQL 等数据库的建库、账号与备份" },
   { key: "apps", icon: "store", label: "应用商店", tip: "一键安装 WordPress、PHP、数据库等应用" },
+  { key: "tools", icon: "tool", label: "工具", tip: "配置进程守护、开机自启与运行日志" },
   { key: "docker", icon: "cube", label: "容器", tip: "管理服务器上的 Docker 容器与镜像" },
   { key: "files", icon: "folder", label: "文件", tip: "服务器文件管理:上传、编辑、压缩打包" },
   { key: "cron", icon: "clock", label: "计划任务", tip: "定时备份、日志清理等自动化任务" },

@@ -342,6 +342,12 @@ func (s *Server) registerAPI() {
 	// 进程管理器
 	m.Handle("GET /api/v1/processes", wrap(http.HandlerFunc(s.handleProcList)))
 	m.Handle("POST /api/v1/processes/kill", wrap(http.HandlerFunc(s.handleProcKill)))
+	m.Handle("GET /api/v1/tools/supervisor", wrap(http.HandlerFunc(s.handleGuards)))
+	m.Handle("POST /api/v1/tools/supervisor", wrap(http.HandlerFunc(s.handleGuardSave)))
+	m.Handle("PUT /api/v1/tools/supervisor/{name}", wrap(http.HandlerFunc(s.handleGuardSave)))
+	m.Handle("DELETE /api/v1/tools/supervisor/{name}", wrap(http.HandlerFunc(s.handleGuardAction)))
+	m.Handle("POST /api/v1/tools/supervisor/{name}/{action}", wrap(http.HandlerFunc(s.handleGuardAction)))
+	m.Handle("GET /api/v1/tools/supervisor/{name}/logs", wrap(http.HandlerFunc(s.handleGuardLogs)))
 
 	// 防火墙管理
 	m.Handle("GET /api/v1/firewall", wrap(http.HandlerFunc(s.handleFwStatus)))
