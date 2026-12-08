@@ -48,7 +48,11 @@ func bindSitePHP(site *Site, key string) error {
 		if err != nil {
 			return fmt.Errorf("PHP 运行时版本无效: %w", err)
 		}
-		if err := checkExistingNativePHPSiteDirectory(siteDocumentRoot(*site)); err != nil {
+		username, err := nativephp.WorkerUser(minor)
+		if err != nil {
+			return err
+		}
+		if err := checkExistingNativePHPSiteDirectory(siteDocumentRoot(*site), username); err != nil {
 			return err
 		}
 		if err := checkNativeNginxSocketAccess(nativephp.Socket(minor)); err != nil {
@@ -80,6 +84,23 @@ func bindSitePHP(site *Site, key string) error {
 	site.FpmPass = ""
 	site.ProxyTo = PhpUpstreamFor(key, dockerPHPPath(site.Root))
 	return nil
+}
+
+func sitePHPMinor(site Site) (string, error) {
+	socket, unix := strings.CutPrefix(site.FpmPass, "unix:")
+	minor, err := nativephp.Minor(filepath.Base(filepath.Dir(socket)))
+	if !unix || err != nil || socket != nativephp.Socket(minor) {
+		return "", fmt.Errorf("站点未绑定有效的原生 PHP 运行时")
+	}
+	return minor, nil
+}
+
+func sitePHPUser(site Site) (string, error) {
+	minor, err := sitePHPMinor(site)
+	if err != nil {
+		return "", err
+	}
+	return nativephp.WorkerUser(minor)
 }
 
 // Restore a native PHP binding when regenerating or reloading its site fails.

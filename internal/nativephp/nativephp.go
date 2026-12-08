@@ -69,8 +69,6 @@ func ScanDir(m string) string     { return filepath.Join(root(m), "conf.d") }
 func Socket(m string) string      { return filepath.Join(root(m), "php-fpm.sock") }
 func ServiceName(m string) string { return "kunpanel-php" + strings.ReplaceAll(m, ".", "") }
 
-// WorkerUser is the unprivileged account used for panel-managed FPM pools.
-func WorkerUser() string { return "nobody" }
 func unitPath(m string) string {
 	return filepath.Join("/etc/systemd/system", ServiceName(m)+".service")
 }
@@ -300,18 +298,18 @@ func checkedPath(s string) error {
 	}
 	return nil
 }
-func phpUser() (string, string, error) {
-	u, e := user.Lookup(WorkerUser())
+func phpUserGroup(username string) (string, error) {
+	u, e := user.Lookup(username)
 	if e != nil {
-		return "", "", fmt.Errorf("找不到 nobody 用户: %w", e)
+		return "", fmt.Errorf("找不到 %s 用户: %w", username, e)
 	}
 	g, e := user.LookupGroupId(u.Gid)
 	if e != nil {
-		return "", "", e
+		return "", e
 	}
-	return u.Username, g.Name, nil
+	return g.Name, nil
 }
-func configContents(m, usr, group string) (string, error) {
+func configContents(m, usr, group, socketGroup string) (string, error) {
 	for _, s := range []string{root(m), Socket(m)} {
 		if e := checkedPath(s); e != nil {
 			return "", e
@@ -320,7 +318,7 @@ func configContents(m, usr, group string) (string, error) {
 	if len(Socket(m)) > 100 {
 		return "", fmt.Errorf("PHP-FPM socket 路径过长")
 	}
-	return fmt.Sprintf("[global]\ndaemonize = no\nerror_log = %s\n[www]\nuser = %s\ngroup = %s\nlisten = %s\nlisten.owner = %s\nlisten.group = %s\nlisten.mode = 0660\npm = dynamic\npm.max_children = 10\npm.start_servers = 2\npm.min_spare_servers = 1\npm.max_spare_servers = 3\nclear_env = yes\n", filepath.Join(root(m), "php-fpm.log"), usr, group, Socket(m), usr, group), nil
+	return fmt.Sprintf("[global]\ndaemonize = no\nerror_log = %s\n[www]\nuser = %s\ngroup = %s\nlisten = %s\nlisten.owner = %s\nlisten.group = %s\nlisten.mode = 0660\npm = dynamic\npm.max_children = 10\npm.start_servers = 2\npm.min_spare_servers = 1\npm.max_spare_servers = 3\nclear_env = yes\n", filepath.Join(root(m), "php-fpm.log"), usr, group, Socket(m), legacyWorkerUser, socketGroup), nil
 }
 func writeConfig(m, sourceDir string) error {
 	for _, d := range []string{root(m), filepath.Dir(ConfigPath(m)), ScanDir(m)} {
@@ -329,11 +327,15 @@ func writeConfig(m, sourceDir string) error {
 		}
 	}
 	if _, e := os.Stat(ConfigPath(m)); os.IsNotExist(e) {
-		u, g, e := phpUser()
+		group, e := phpUserGroup(SharedWorkerUser)
 		if e != nil {
 			return e
 		}
-		v, e := configContents(m, u, g)
+		socketGroup, e := phpUserGroup(legacyWorkerUser)
+		if e != nil {
+			return e
+		}
+		v, e := configContents(m, SharedWorkerUser, group, socketGroup)
 		if e != nil {
 			return e
 		}
@@ -518,7 +520,11 @@ func Install(minor, version string, w io.Writer) error {
 	if len(Socket(m)) > 100 {
 		return fmt.Errorf("PHP-FPM socket 路径过长")
 	}
-	if _, _, err := phpUser(); err != nil {
+	if _, err := os.Stat(ConfigPath(m)); os.IsNotExist(err) {
+		if err := EnsureWorkerAccount(); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
 	}
 	if unit, err := os.ReadFile(unitPath(m)); err == nil {
@@ -744,6 +750,11 @@ func Uninstall(minor string, w io.Writer) error {
 	}
 	if err = run(w, 30*time.Second, "", "systemctl", "daemon-reload"); err != nil {
 		return err
+	}
+	if cliSelectedMinor(cliPath) == m {
+		if err := setCLILink(cliPath, ""); err != nil {
+			return fmt.Errorf("恢复原有 PHP CLI 入口失败: %w", err)
+		}
 	}
 	if err = os.Remove(Prefix(m)); err != nil && !os.IsNotExist(err) {
 		return err

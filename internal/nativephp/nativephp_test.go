@@ -164,11 +164,11 @@ func TestBuiltInOpcacheDoesNotLoadSharedExtension(t *testing.T) {
 }
 func TestConfigIsPrivate(t *testing.T) {
 	t.Setenv("KP_DATA_DIR", t.TempDir())
-	conf, err := configContents("8.4", "nobody", "nogroup")
+	conf, err := configContents("8.4", SharedWorkerUser, SharedWorkerUser, "nogroup")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"listen = " + Socket("8.4"), "listen.mode = 0660", "user = nobody"} {
+	for _, s := range []string{"listen = " + Socket("8.4"), "listen.mode = 0660", "user = " + SharedWorkerUser, "listen.owner = nobody", "listen.group = nogroup"} {
 		if !strings.Contains(conf, s) {
 			t.Fatalf("missing %q", s)
 		}

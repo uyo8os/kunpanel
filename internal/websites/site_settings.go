@@ -14,6 +14,7 @@ import (
 	"kunpanel/internal/appstore"
 	"kunpanel/internal/config"
 	"kunpanel/internal/nativenginx"
+	"kunpanel/internal/nativephp"
 	"kunpanel/internal/util"
 )
 
@@ -25,6 +26,9 @@ type SiteSettings struct {
 	DefaultIndex string `json:"default_index"`
 	HasRunDir    bool   `json:"has_run_dir"`
 	HasIndex     bool   `json:"has_index"`
+	PHPUser      string `json:"php_user,omitempty"`
+	PHPCLI       string `json:"php_cli,omitempty"`
+	PHPLogin     string `json:"php_login,omitempty"`
 }
 
 func SiteSettingsFor(s Site) SiteSettings {
@@ -39,9 +43,27 @@ func SiteSettingsFor(s Site) SiteSettings {
 		settings.DefaultIndex = "index.html index.htm index.php"
 	case s.Type == "php" && s.PHPMode == "native":
 		settings.DefaultIndex = "index.php index.html index.htm"
+		if minor, err := sitePHPMinor(s); err == nil {
+			if username, err := nativephp.WorkerUser(minor); err == nil {
+				settings.PHPUser = username
+				settings.PHPCLI = nativephp.Binary(minor)
+				settings.PHPLogin = sitePHPLogin(s.Root, username, filepath.Dir(settings.PHPCLI))
+			}
+		}
 	}
 	settings.HasIndex = settings.DefaultIndex != ""
 	return settings
+}
+
+func sitePHPLogin(root, user, binDir string) string {
+	quote := func(value string) string {
+		return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'"
+	}
+	// The runtime user has no writable home. Give Composer a private directory
+	// for this session and keep it outside the website's document root.
+	script := `cd "$1" || exit 1; composer_dir=$(mktemp -d) || exit 1; ` +
+		`trap 'rm -rf -- "$composer_dir"' EXIT; export COMPOSER_HOME="$composer_dir"; sh -i`
+	return "runuser -u " + quote(user) + ` -- env PATH=` + quote(binDir) + `:"$PATH" sh -c ` + quote(script) + " sh " + quote(root)
 }
 
 func siteDocumentRoot(s Site) string {
@@ -175,6 +197,9 @@ func setSiteDirectory(s *Site, root, runDir string) error {
 			runDir = ""
 		}
 	}
+	if s.Type == "php" && s.DeployProfile != "" && runDir == "" {
+		return fmt.Errorf("此 PHP 项目需要独立的公开运行目录，例如 public")
+	}
 	document := filepath.Join(root, runDir)
 	live, err := existingSiteDir(document)
 	if err != nil {
@@ -184,7 +209,11 @@ func setSiteDirectory(s *Site, root, runDir string) error {
 		return fmt.Errorf("运行目录不能链接到网站目录之外")
 	}
 	if s.PHPMode == "native" {
-		if err := checkExistingNativePHPSiteDirectory(document); err != nil {
+		username, err := sitePHPUser(*s)
+		if err != nil {
+			return err
+		}
+		if err := checkExistingNativePHPSiteDirectory(document, username); err != nil {
 			return err
 		}
 	}

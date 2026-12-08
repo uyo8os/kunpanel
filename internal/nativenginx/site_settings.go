@@ -10,6 +10,18 @@ type siteScope struct {
 	server, location, directive string
 }
 
+// HasRootLocation reports whether a server snippet supplies the default prefix location.
+func HasRootLocation(conf string) bool {
+	directives, err := configDirectives(conf, "")
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(directives, func(d configDirective) bool {
+		return d.parent == -1 && d.block && d.name == "location" &&
+			len(d.spans) == 1 && directiveValue(conf, d) == "/"
+	})
+}
+
 func siteServerName(names string) string {
 	parts := strings.Fields(strings.ToLower(names))
 	slices.Sort(parts)

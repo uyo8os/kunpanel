@@ -58,6 +58,12 @@ bash kp-install.sh --uninstall              # 卸载
 
 应用商店提供从 PHP 官方源码编译的 PHP-FPM 8.3、8.4、8.5 和 8.6。各版本独立运行，网站可选择对应版本。需 Linux systemd、root 权限及面板原生 Nginx。已有 PHP 容器和网站绑定继续可用。
 
+坤面板会自动创建共享网站账号 `kunpanel-www`，供新装的 PHP-FPM 使用。新建原生 PHP 网站的目录自动分配给其绑定版本的运行用户，可在「网站 → 设置 → 网站目录」查看。已有 PHP 安装按当前 PHP-FPM 配置继续运行。
+
+在「网站 → PHP CLI」可设置 `/usr/bin/php` 使用哪个已安装的原生 PHP 分支。选择「系统原有 PHP」可恢复原入口。站点的 PHP-FPM 版本在各自的网站设置中选择。
+
+在「网站 → 设置 → 伪静态」可粘贴包含 `location /` 的完整规则。面板使用该规则接管默认路由，清空规则可恢复默认配置。
+
 在「应用商店 → 已安装 → PHP → 管理 → 扩展」可以安装、更新或卸载 Redis、APCu、Imagick、igbinary、MessagePack 和 Xdebug。面板从各扩展的上游正式版本编译，兼容性由扩展上游决定。同分支 PHP 升级时会先为新版本重编已安装的扩展。
 
 在原生 PHP 的「管理 → 禁用函数」中，可为该 PHP 版本设置 `disable_functions`。用逗号或换行分隔函数名，清空后保存可解除列表里的限制。保存成功后，运行中的 PHP-FPM 会重启。

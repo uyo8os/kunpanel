@@ -91,17 +91,18 @@ func (s *Server) handleSiteSetType(w http.ResponseWriter, r *http.Request) {
 }
 
 type siteAddReq struct {
-	Domain     string                `json:"domain"`
-	Type       string                `json:"type"`
-	ProxyTo    string                `json:"proxy_to"`
-	ProxyHost  string                `json:"proxy_host"` // 发往上游的 Host 头(空 = $http_host)
-	Port       int                   `json:"port"`
-	Remark     string                `json:"remark"`
-	RootDir    string                `json:"root_dir"`
-	DbInstance string                `json:"db_instance"`
-	DbName     string                `json:"db_name"`
-	DbAccount  *dbmgr.AccountOptions `json:"db_account"`
-	PhpKey     string                `json:"php_key"` // PHP 站点:选择 PHP 实例(多版本)
+	Domain        string                `json:"domain"`
+	Type          string                `json:"type"`
+	ProxyTo       string                `json:"proxy_to"`
+	ProxyHost     string                `json:"proxy_host"` // 发往上游的 Host 头(空 = $http_host)
+	Port          int                   `json:"port"`
+	Remark        string                `json:"remark"`
+	RootDir       string                `json:"root_dir"`
+	DbInstance    string                `json:"db_instance"`
+	DbName        string                `json:"db_name"`
+	DbAccount     *dbmgr.AccountOptions `json:"db_account"`
+	PhpKey        string                `json:"php_key"` // PHP 站点:选择 PHP 实例(多版本)
+	DeployProfile string                `json:"deploy_profile"`
 }
 
 func (s *Server) handleSiteAdd(w http.ResponseWriter, r *http.Request) {
@@ -110,9 +111,19 @@ func (s *Server) handleSiteAdd(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
 	}
+	var database *websites.SiteDatabase
+	if req.DbAccount != nil && req.DbInstance != "" && req.DbName != "" {
+		spec, err := siteDatabaseSpec(req.DbInstance, req.DbName, req.DeployProfile)
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		database = &spec
+	}
 	site, err := websites.Create(websites.CreateOpts{
 		Domain: req.Domain, SiteType: req.Type, ProxyTo: req.ProxyTo,
 		ProxyHost: req.ProxyHost, RootDir: req.RootDir, Remark: req.Remark, Port: req.Port, PhpKey: req.PhpKey,
+		DeployProfile: req.DeployProfile, Database: database,
 	})
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
@@ -127,11 +138,20 @@ func (s *Server) handleSiteAdd(w http.ResponseWriter, r *http.Request) {
 	var connection *dbmgr.Connection
 	if req.DbInstance != "" && req.DbName != "" {
 		if req.DbAccount != nil {
-			c, err := dbmgr.ProvisionConnection(req.DbInstance, req.DbName, *req.DbAccount, true)
+			unlock := lockAppOp("site-db:" + site.ID)
+			current, err := websites.GetSite(site.ID)
+			if err == nil && current.Database != nil && *current.Database == *database {
+				var c dbmgr.Connection
+				c, err = provisionSiteDatabase(current, *req.DbAccount)
+				if err == nil {
+					connection = &c
+				}
+			}
+			unlock()
 			if err != nil {
 				dbErr = err.Error()
 			} else {
-				connection = &c
+				site = &current
 			}
 		} else if err := dbmgr.CreateDatabase(req.DbInstance, req.DbName); err != nil {
 			dbErr = err.Error()
@@ -153,6 +173,21 @@ func (s *Server) handleSiteToggle(w http.ResponseWriter, r *http.Request) {
 	if err := readJSON(r, &req); err != nil {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
+	}
+	if req.Enabled {
+		unlock := lockAppOp("site-db:" + id)
+		defer unlock()
+		site, err := websites.GetSite(id)
+		if err != nil {
+			Fail(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if site.DeploymentPending && site.Database != nil {
+			if _, err := siteDatabaseConnection(site); err != nil {
+				Fail(w, http.StatusConflict, "请先在站点设置中完成数据库创建: "+err.Error())
+				return
+			}
+		}
 	}
 	if err := websites.Toggle(id, req.Enabled); err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())

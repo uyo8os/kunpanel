@@ -83,7 +83,7 @@ func TestNativePHPSiteEndToEnd(t *testing.T) {
 	if err := os.MkdirAll(siteNginxLogDir(ReloadMode{Target: ManagedNginxBinary()}), 0755); err != nil {
 		t.Fatal(err)
 	}
-	worker, err := user.Lookup(nativephp.WorkerUser())
+	worker, err := user.Lookup("nobody")
 	if err != nil {
 		t.Fatal(err)
 	}

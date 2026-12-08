@@ -21,7 +21,7 @@ func TestConnectionStoreProtectsPasswords(t *testing.T) {
 		t.Fatal("missing instance record")
 	}
 	record := storedConnection{
-		Instance: instanceIdentity(inst), Database: "sample", User: "sample",
+		Instance: instanceIdentity(inst), Database: "sample", User: "sample", SiteID: "site_first",
 		Host: "127.0.0.1", Note: "website", Password: "SecretFixturePassword123!",
 	}
 	aead, err := connectionCipher(true)
@@ -48,6 +48,13 @@ func TestConnectionStoreProtectsPasswords(t *testing.T) {
 	one, err := GetConnection(inst.Key, record.Database)
 	if err != nil || one.Password != record.Password || one.Port != 3308 {
 		t.Fatalf("cannot retrieve connection: %v", err)
+	}
+	retried, err := ProvisionConnection(inst.Key, record.Database, AccountOptions{SiteID: record.SiteID}, true)
+	if err != nil || retried.Password != record.Password || retried.SiteID != record.SiteID {
+		t.Fatalf("retry did not reuse the original account: %v", err)
+	}
+	if _, err := ProvisionConnection(inst.Key, record.Database, AccountOptions{SiteID: "site_other"}, true); err == nil {
+		t.Fatal("another site was allowed to take over the connection")
 	}
 	data[len(data)-1] ^= 1
 	if err := os.WriteFile(path, data, 0o600); err != nil {

@@ -470,6 +470,7 @@ PAGES.websites = {
         <div class="card-title">网站列表<div style="display:flex;gap:8px;align-items:center">
             <button class="btn btn-sm btn-plain" id="site-btmig" style="display:none">${I("shuffle")} 宝塔迁移</button><button class="btn btn-sm btn-plain" id="site-p1mig">${I("shuffle")} 1Panel 迁移</button>
             <button class="btn btn-sm btn-plain" id="site-global">${I("gear")} 全局设置</button>
+            <button class="btn btn-sm btn-plain" id="site-php-cli">${I("terminal")} PHP CLI</button>
             <button class="btn btn-sm btn-plain" id="site-logs">${I("logs")} 站点日志</button>
             <button class="btn btn-sm btn-plain" id="site-ssl">${I("key")} SSL 证书</button><button class="btn btn-sm btn-plain" id="site-stats">${I("pulse")} 访问统计</button><button class="btn btn-sm btn-danger-plain" id="site-batch-del" style="display:none">${I("trash")} 批量删除</button><button class="btn btn-sm btn-primary" id="btn-add-site">${I("plus")} 创建网站</button></div></div>
         <div id="site-table">${tableHTML([
@@ -487,7 +488,9 @@ PAGES.websites = {
               if (!r.root) return "-";
               return '<span class="mono ellipsis root-link" data-root="' + esc(r.root) + '" title="点击打开文件管理">' + esc(r.root) + "</span>";
             } },
-          { title: "状态", width: "80px", render: (r) => '<span class="switch ' + (r.enabled ? "on" : "") + '" data-id="' + r.id + '"></span>' },
+          { title: "状态", width: "110px", render: (r) => r.deployment_pending && r.type === "php"
+            ? '<button type="button" class="btn btn-xs btn-plain" data-deploy="' + esc(r.id) + '">待部署</button>'
+            : '<span class="switch ' + (r.enabled ? "on" : "") + '" data-id="' + r.id + '"></span>' },
           { title: "HTTPS", width: "110px", render: (r) => {
               if (!r.ssl_cert_id) return '<span class="tag tag-info">未启用</span>';
               const c = certMap[r.ssl_cert_id];
@@ -516,6 +519,7 @@ PAGES.websites = {
     // 全局设置弹窗
     qs("#site-p1mig", el).onclick = () => this.p1MigrateDialog(el);
     qs("#site-global", el).onclick = () => this.globalDialog(el);
+    qs("#site-php-cli", el).onclick = () => this.phpCLIDialog();
     // 宝塔迁移入口(检测到宝塔环境才显示)
     api("/migration/bt/scan").then(function(res) {
         if (res && res.found) {
@@ -589,6 +593,7 @@ PAGES.websites = {
     }));
     qsa("[data-ssl]", el).forEach((b) => (b.onclick = () => this.sslDialog(site(b.dataset.ssl), el)));
     qsa("[data-edit]", el).forEach((b) => (b.onclick = () => this.settingsDialog(site(b.dataset.edit), el)));
+    qsa("[data-deploy]", el).forEach((b) => (b.onclick = () => this.settingsDialog(site(b.dataset.deploy), el, "deployment")));
     qsa("[data-backup]", el).forEach((b) => (b.onclick = () => this.siteBackupDialog(site(b.dataset.backup), el)));
     qsa("[data-visit]", el).forEach((b) => (b.onclick = () => {
       const s = site(b.dataset.visit);
@@ -1183,7 +1188,8 @@ PAGES.websites = {
     var self = this;
     var m = modal({
       title: "创建网站", width: 640,
-      body: '<div class="wz-sec"><span class="ws-n">1</span>选择站点类型</div>' +
+      body: '<div id="w-nginx-status" class="help" aria-live="polite"></div>' +
+        '<div class="wz-sec"><span class="ws-n">1</span>选择站点类型</div>' +
         '<div class="wz-types">' +
         '<div class="wz-type-card active" data-t="static"><span class="wt-ico" style="--ic1:#22c55e">' + I("globe") + '</span><b>静态站点</b><div>HTML/CSS/JS 纯静态页面,最快最省资源</div></div>' +
         '<div class="wz-type-card" data-t="php"><span class="wt-ico" style="--ic1:#8b5cf6">' + I("file") + '</span><b>PHP 站点</b><div>WordPress/ThinkPHP 等程序<br><span class="help" style="margin:0">需安装 PHP 运行时</span></div></div>' +
@@ -1201,83 +1207,149 @@ PAGES.websites = {
         '<span class="switch" id="w-db-sw"></span></div>' +
         '<div id="w-db-fields" style="display:none;margin-top:12px">' +
         '<div class="form-item"><label>数据库实例</label><select class="select" id="w-db-inst"></select></div>' +
+        '<div id="w-db-status" class="help" aria-live="polite"></div>' +
         '<div class="form-item"><label>数据库名</label><input class="input mono" id="w-db-name" placeholder="小写字母/数字/下划线"></div>' +
         '<div class="help">面板生成密码，网站创建后会显示连接信息。</div></div></div>' +
         '<div class="form-item" style="margin-top:14px"><label>备注</label><input class="input" id="w-remark" placeholder="站点用途说明(可选)"></div>',
       footer: '<button class="btn btn-plain" data-act="no">取 消</button><button class="btn btn-primary" data-act="yes">' + I("plus") + ' 创 建</button>',
     });
     var curType = "static";
+    var gatewayMode = "";
     var phpDetectSeq = 0;
     var dyn = qs("#w-dyn", m.el);
+    function wizardOpen() { return dyn.isConnected; }
+    function setupNginx() {
+      PAGES.apps.installNativeNginxDialog(el, { key: "nginx", name: "Nginx" }, null, function() {
+        if (wizardOpen()) { checkNginx(); if (curType === "php") refreshPHP(); }
+      });
+    }
+    async function checkNginx() {
+      const box = qs("#w-nginx-status", m.el);
+      if (!box) return;
+      gatewayMode = "";
+      box.textContent = "正在检测网站网关…";
+      try {
+        const gateway = await api("/websites/nginx");
+        if (!box.isConnected) return;
+        gatewayMode = gateway.mode;
+        box.innerHTML = gateway.mode === "none" ? '未安装网站网关。 <button type="button" class="btn btn-xs btn-plain">安装 Nginx</button>' : "";
+        const button = qs("button", box);
+        if (button) button.onclick = setupNginx;
+      } catch (e) {
+        if (!box.isConnected) return;
+        box.textContent = e.message + " ";
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "btn btn-xs btn-plain";
+        retry.textContent = "重新检测";
+        retry.onclick = checkNginx;
+        box.appendChild(retry);
+      }
+    }
+    async function refreshPHP() {
+      const seq = ++phpDetectSeq;
+      const sel = qs("#w-php-key", dyn), box = qs("#w-php-status", dyn);
+      const profile = qs("#w-profile", dyn);
+      if (!sel || !box || !profile) return;
+      const selected = sel.value;
+      sel.disabled = true;
+      box.textContent = "正在检测 PHP 运行时…";
+      try {
+        const insts = await api("/apps/instances");
+        if (seq !== phpDetectSeq || !wizardOpen()) return;
+        const phps = (insts || []).filter(x => /^php[0-9]*$/.test(x.key) && (!profile.value || x.install_mode === "native"));
+        const php = phps.filter(x => x.status === "running");
+        const stopped = phps.find(x => x.status === "exited");
+        sel.innerHTML = php.length ? php.map(function(x) {
+          return '<option value="' + esc(x.key) + '">PHP ' + esc((x.params && x.params.Version) || x.key) + (x.install_mode === "native" ? '（原生）' : '（容器）') + '</option>';
+        }).join("") : '<option value="">无可用版本</option>';
+        if (php.some(x => x.key === selected)) sel.value = selected;
+        sel.disabled = !php.length;
+        box.innerHTML = php.length ? "" : '请先安装或启动 PHP。 <button type="button" class="btn btn-xs btn-plain">' + (stopped ? "启动 PHP" : "安装 PHP") + '</button>';
+        const button = qs("button", box);
+        if (stopped && button) {
+          button.onclick = async function() {
+            button.disabled = true;
+            try {
+              await api("/apps/instances/" + encodeURIComponent(stopped.key) + "/start", { method: "POST", timeout: 0, body: {} });
+              if (wizardOpen() && curType === "php") refreshPHP();
+            } catch (e) { button.disabled = false; toast(e.message, "error"); }
+          };
+        } else if (button) {
+          button.onclick = () => PAGES.apps.installNativePHPDialog(el, null, function() {
+            if (wizardOpen() && curType === "php") refreshPHP();
+          });
+        }
+      } catch (e) { if (seq === phpDetectSeq && wizardOpen()) box.textContent = e.message; }
+    }
     // 类型卡片切换
     function renderDyn(t) {
       curType = t;
-      var seq = ++phpDetectSeq;
+      ++phpDetectSeq;
       qsa(".wz-type-card", m.el).forEach(function(x) { x.classList.toggle("active", x.getAttribute("data-t") === t); });
       if (t === "static") {
         dyn.innerHTML = '<div class="form-item"><label>根目录</label><input class="input mono" id="w-root" placeholder="留空自动生成,可自定义绝对路径"></div>';
       } else if (t === "php") {
         dyn.innerHTML = '<div class="form-item"><label>PHP 版本</label><select class="select" id="w-php-key" style="max-width:320px"></select>' +
-          '<div id="w-php-status" class="help" data-missing="1" style="margin-top:6px">正在检测 PHP 运行时…</div></div>' +
-          '<div class="form-item"><label>根目录</label><input class="input mono" id="w-root" placeholder="留空自动生成,可自定义绝对路径">' +
-          '<div class="help">可选择已运行的原生或容器版本。原生 PHP 需要读取站点目录，并能写入应用的上传和缓存目录。</div></div>';
-        api("/apps/instances").then(function(insts) {
-          if (seq !== phpDetectSeq) return;
-          var phps = (insts || []).filter(function(x) { return (x.key === "php" || /^php[0-9]+$/.test(x.key)) && x.status === "running"; });
-          var sel = qs("#w-php-key", m.el);
-          var box = qs("#w-php-status", m.el);
-          if (!sel || !box) return;
-          if (!phps.length) {
-            sel.innerHTML = '<option value="">无可用版本</option>';
-            box.innerHTML = '<span class="tag tag-warning">PHP 运行时未安装或未运行</span> <a href="#/apps">去应用商店安装</a>';
-            box.dataset.missing = "1";
-            return;
-          }
-          delete box.dataset.missing;
-          sel.innerHTML = phps.map(function(x) {
-            var v = (x.params && x.params.Version) || x.key;
-            return '<option value="' + esc(x.key) + '">PHP ' + esc(v) + (x.install_mode === "native" ? ' (原生)' : ' (容器)') + '</option>';
-          }).join("");
-          box.innerHTML = '<span class="tag tag-success"><span class="dot on"></span>运行中,可直接创建;不同项目可选不同版本</span>';
-        }).catch(function() {
-          if (seq !== phpDetectSeq) return;
-          var box = qs("#w-php-status", m.el);
-          if (box) { box.dataset.missing = "1"; box.textContent = "无法获取 PHP 运行时，请关闭并重试。"; }
-        });
+          '<div id="w-php-status" class="help" style="margin-top:6px" aria-live="polite"></div></div>' +
+          '<div class="form-item"><label for="w-profile">部署预设</label><select class="select" id="w-profile">' +
+          '<option value="">普通 PHP</option><option value="laravel">Laravel</option><option value="v2board">V2Board</option></select>' +
+          '<div class="help">Laravel 和 V2Board 使用 public 作为运行目录，并内置伪静态规则。项目准备好后再发布。</div></div>' +
+          '<div class="form-item"><label>根目录</label><input class="input mono" id="w-root" placeholder="留空自动生成,可自定义绝对路径"></div>';
+        qs("#w-profile", dyn).onchange = function() {
+          refreshPHP();
+          if (qs("#w-db-sw", m.el).classList.contains("on")) refreshDatabases();
+        };
+        refreshPHP();
       } else {
         dyn.innerHTML = '<div class="form-item required"><label>目标 URL</label><input class="input mono" id="w-proxy" placeholder="如: http://127.0.0.1:3000">' +
           '<div class="help">Go / Node / Java 等应用先在本机或容器中启动,再反代到其端口</div></div>' +
           '<div class="form-item"><label>发送域名 Host</label><input class="input mono" id="w-proxy-host" placeholder="$http_host(默认;可写域名如 api.example.com 或 $host)">' +
           '<div class="help">转发给上游的 Host 请求头;留空使用访客原始域名。上游按域名区分站点时需在此指定</div></div>';
       }
+      if (qs("#w-db-sw", m.el).classList.contains("on")) refreshDatabases();
     }
     qsa(".wz-type-card", m.el).forEach(function(c) { c.onclick = function() { renderDyn(c.getAttribute("data-t")); }; });
     renderDyn("static");
+    checkNginx();
+    async function refreshDatabases() {
+      const sel = qs("#w-db-inst", m.el), box = qs("#w-db-status", m.el);
+      if (!sel || !box) return;
+      const selected = sel.value;
+      sel.disabled = true;
+      box.textContent = "正在读取数据库实例…";
+      try {
+        const list = await api("/db/instances");
+        if (!sel.isConnected) return;
+        const profile = qs("#w-profile", dyn)?.value;
+        const running = (list || []).filter(x => x.running && (profile !== "v2board" || (x.type === "mysql" && x.native)));
+        sel.innerHTML = running.length ? running.map(x => '<option value="' + esc(x.key) + '">' + esc(x.name || x.key) + '</option>').join("") :
+          '<option value="">无可用数据库实例</option>';
+        if (running.some(x => x.key === selected)) sel.value = selected;
+        sel.disabled = !running.length;
+        box.innerHTML = running.length ? "" : '请先安装或启动数据库。 <button type="button" class="btn btn-xs btn-plain">安装 MySQL</button>';
+        const button = qs("button", box);
+        if (button) button.onclick = () => PAGES.apps.installNativeMySQLDialog(el, null, false, function() {
+          if (wizardOpen()) refreshDatabases();
+        });
+      } catch (e) { if (box.isConnected) box.textContent = e.message; }
+    }
     // 数据库可选(滑块开关)
     qs("#w-db-sw", m.el).onclick = function() {
       this.classList.toggle("on");
       var on = this.classList.contains("on");
       qs("#w-db-fields", m.el).style.display = on ? "" : "none";
-      if (on) {
-        api("/db/instances").then(function(list) {
-          var sel = qs("#w-db-inst", m.el);
-          if (!sel) return;
-          var running = (list || []).filter(function(x) { return x.running; });
-          sel.innerHTML = running.length
-            ? running.map(function(x) { return '<option value="' + esc(x.key) + '">' + esc(x.name || x.key) + (x.running ? "" : "(未运行)") + "</option>"; }).join("")
-            : '<option value="">无可用实例，请先启动数据库服务</option>';
-        }).catch(function() {});
-      }
+      if (on) refreshDatabases();
     };
     qs('[data-act="no"]', m.el).onclick = m.close;
     qs('[data-act="yes"]', m.el).onclick = async function() {
       var domain = qs("#w-domain", m.el).value.trim();
       if (!domain) { toast("域名不能为空", "error"); return; }
+      if (!gatewayMode || gatewayMode === "none") { toast("请先完成网站网关检查", "error"); return; }
       var port = Number(qs("#w-port", m.el).value) || 80;
       if (curType === "php") {
-        var box = qs("#w-php-status", m.el);
         var phpSelect = qs("#w-php-key", m.el);
-        if (!box || box.dataset.missing || !phpSelect || !phpSelect.value) { toast("请等待 PHP 运行时加载并选择可用版本", "error"); return; }
+        if (!phpSelect || phpSelect.disabled || !phpSelect.value) { toast("请等待 PHP 运行时加载并选择可用版本", "error"); return; }
       }
       var body = {
         domain: domain, type: curType, port: port,
@@ -1289,23 +1361,26 @@ PAGES.websites = {
       if (curType === "php") {
         var pk = qs("#w-php-key", m.el);
         if (pk && pk.value) body.php_key = pk.value;
+        body.deploy_profile = qs("#w-profile", m.el).value;
       }
       // 可选数据库
       if (qs("#w-db-sw", m.el).classList.contains("on")) {
         var inst = qs("#w-db-inst", m.el).value;
         var dbname = qs("#w-db-name", m.el).value.trim();
-        if (!inst) { toast("没有可用的数据库实例", "error"); return; }
+        if (!inst || qs("#w-db-inst", m.el).disabled) { toast("没有可用的数据库实例", "error"); return; }
         if (!dbname) { toast("请填写数据库名", "error"); return; }
-        body.db_instance = inst; body.db_name = dbname; body.db_account = { note: domain };
+        body.db_instance = inst; body.db_name = dbname; body.db_account = {};
       }
       this.disabled = true;
       try {
         var d = await api("/websites", { method: "POST", timeout: 0, body: body });
-        toast("网站创建成功");
+        toast(d.site.deployment_pending ? "网站已创建，等待部署" : "网站创建成功");
         if (d.db_error) toast("站点已创建,但数据库创建失败: " + d.db_error, "error", 6000);
         m.close();
         self.render(el);
-        if (d.db_connection) PAGES.databases.connectionDialog(d.db_connection);
+        if (d.site.deployment_pending) self.settingsDialog(d.site, el, "deployment");
+        else if (d.site.database) self.settingsDialog(d.site, el, "database");
+        else if (d.db_connection) PAGES.databases.connectionDialog(d.db_connection);
       } catch (e) { toast(e.message, "error", 5000); this.disabled = false; }
     };
   },
@@ -1383,14 +1458,16 @@ PAGES.websites = {
     };
     load();
   },
-  settingsDialog(s, el) {
+  settingsDialog(s, el, initialTab = "base") {
     var self = this;
     var directoryChanged = false;
     var m = modal({
       title: "网站设置 · " + s.alias, width: 880,
       body: '<div class="hub-tabs" style="margin-bottom:14px">' +
-        '<div class="hub-tab active" data-t="base">基本</div>' +
+        '<div class="hub-tab" data-t="base">基本</div>' +
+        (s.type === "php" && s.deploy_profile ? '<div class="hub-tab" data-t="deployment">部署</div>' : '') +
         '<div class="hub-tab" data-t="directory">网站目录</div>' +
+        '<div class="hub-tab" data-t="database">数据库</div>' +
         '<div class="hub-tab" data-t="index">默认文档</div>' +
         '<div class="hub-tab" data-t="conf">配置文件</div>' +
         '<div class="hub-tab" data-t="auth">密码访问</div>' +
@@ -1404,8 +1481,9 @@ PAGES.websites = {
     });
     qs('[data-act="close"]', m.el).onclick = m.close;
     var body = qs("#ws-body", m.el);
-    var cur = "base";
+    var cur = initialTab;
     qsa(".hub-tab", m.el).forEach(function(t) {
+      t.classList.toggle("active", t.dataset.t === cur);
       t.onclick = function() {
         cur = t.getAttribute("data-t");
         qsa(".hub-tab", m.el).forEach(function(x) { x.classList.remove("active"); });
@@ -1417,7 +1495,9 @@ PAGES.websites = {
       // 全部为 server 级写法(站点已有 location /,预设不能再声明同名 location)
       wordpress: "if (!-e $request_filename) {\n    rewrite ^(.*)$ /index.php?$args last;\n}",
       thinkphp: "if (!-e $request_filename) {\n    rewrite ^(.*)$ /index.php?s=$1 last;\n}",
-      laravel: "if (!-e $request_filename) {\n    rewrite ^(.*)$ /index.php?$query_string last;\n}",
+      laravel: s.type === "php" && s.php_mode === "native"
+        ? "location / {\n    try_files $uri $uri/ /index.php$is_args$query_string;\n}"
+        : "if (!-e $request_filename) {\n    rewrite ^(.*)$ /index.php?$query_string last;\n}",
       typecho: "if (!-e $request_filename) {\n    rewrite ^(.*)$ /index.php last;\n}",
       empire: "rewrite ^([^\?]*)\\.html$ $1.php last;\nif (!-e $request_filename) {\n    return 404;\n}",
       denyuploads: "location ~* ^/uploads/.*\\.php$ {\n    deny all;\n}",
@@ -1432,7 +1512,8 @@ PAGES.websites = {
         '<option value="empire">帝国 CMS</option><option value="denyuploads">禁止执行 uploads 目录 PHP</option>' +
         '<option value="redirect301">整站 301 重定向(改域名用)</option>' +
         "</select></div>" +
-        '<div class="form-item"><label>重写规则(注入 server 块,保存前自动 nginx -t 校验,失败自动回滚)</label>' +
+        '<div class="form-item"><label for="ws-rw-text">重写规则</label>' +
+        '<p class="help">可粘贴 <code>location /</code> 规则来替换默认路由。保存时校验配置，失败自动回滚。</p>' +
         '<textarea class="textarea mono" id="ws-rw-text" rows="12" spellcheck="false" style="font-size:12px;line-height:1.55">加载中…</textarea></div>' +
         '<div style="display:flex;gap:10px;align-items:center">' +
         '<button class="btn btn-primary btn-sm" id="ws-rw-save">' + I("edit") + " 保存并生效</button>" +
@@ -1461,6 +1542,8 @@ PAGES.websites = {
     }
     function render() {
       if (cur === "base") return renderBase();
+      if (cur === "deployment") return renderDeployment();
+      if (cur === "database") return renderDatabase();
       if (cur === "directory" || cur === "index") return loadSiteOptions(cur);
       if (cur === "logs") return renderSiteLogs();
       if (cur === "conf") return renderConf();
@@ -1468,6 +1551,107 @@ PAGES.websites = {
       if (cur === "rewrite") return renderRewrite();
       if (cur === "subs") return renderSubs();
       renderAuth();
+    }
+    const siteBase = "/websites/" + encodeURIComponent(s.id);
+    async function renderDeployment() {
+      body.innerHTML = '<div class="settings-section"><div class="settings-section-title">发布检查</div>' +
+        '<p class="help">运行目录 <code>' + esc(s.run_dir || "public") + '</code></p>' +
+        '<div id="ws-deploy-checks" class="help" aria-live="polite">正在检查…</div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
+        '<a class="btn btn-sm btn-plain" id="ws-deploy-files" href="#/files?path=' + esc(encodeURIComponent(s.root)) + '&amp;from=%23%2Fwebsites">打开文件管理</a>' +
+        '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-repair">修复应用目录属主</button>' +
+        '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-db">数据库</button>' +
+        '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-check">重新检查</button>' +
+        '<button type="button" class="btn btn-sm btn-primary" id="ws-deploy-enable" disabled>启用网站</button></div></div>';
+      const box = qs("#ws-deploy-checks", body);
+      const enable = qs("#ws-deploy-enable", body);
+      if (s.enabled) enable.hidden = true;
+      qs("#ws-deploy-files", body).onclick = m.close;
+      const repair = qs("#ws-deploy-repair", body);
+      repair.onclick = () => repairSitePermissions(repair);
+      qs("#ws-deploy-db", body).onclick = () => qs('[data-t="database"]', m.el).click();
+      qs("#ws-deploy-check", body).onclick = renderDeployment;
+      try {
+        const [checks, database] = await Promise.all([api(siteBase + "/deployment", { timeout: 45000 }), api(siteBase + "/database")]);
+        if (!box.isConnected) return;
+        const results = [checks.files_error || "项目入口已就绪", checks.runtime_error || "Nginx 和 PHP-FPM 已就绪"];
+        if (database.database) results.push(database.ready ? "站点数据库已创建" : (database.error || "请在数据库页完成建库"));
+        box.innerHTML = results.map(x => '<div>' + esc(x) + '</div>').join("");
+        enable.disabled = s.enabled || !!checks.files_error || !!checks.runtime_error || (database.database && !database.ready);
+      } catch (e) {
+        if (box.isConnected) box.textContent = e.message;
+      }
+      enable.onclick = async function() {
+        enable.disabled = true;
+        try {
+          await api(siteBase + "/toggle", { method: "POST", timeout: 0, body: { enabled: true } });
+          s.enabled = true;
+          s.deployment_pending = false;
+          toast("网站已启用");
+          await self.render(el);
+          if (box.isConnected) renderDeployment();
+        } catch (e) {
+          toast(e.message, "error", 8000);
+          if (box.isConnected) renderDeployment();
+        }
+      };
+    }
+    async function repairSitePermissions(button) {
+      if (!(await confirmDlg("将站点内的 storage、bootstrap/cache、config 和 public/theme 交给 PHP 运行用户。只处理已存在的目录。", { danger: false }))) return;
+      button.disabled = true;
+      try {
+        const result = await api(siteBase + "/deployment/permissions", { method: "POST", timeout: 0, body: {} });
+        const dirs = result.directories || [];
+        toast(dirs.length ? "已处理 " + dirs.join("、") : "站点内没有这些目录");
+      } catch (e) {
+        toast(e.message, "error", 8000);
+      } finally {
+        button.disabled = false;
+      }
+    }
+    async function renderDatabase() {
+      body.innerHTML = '<div class="help" id="ws-db-state" aria-live="polite">正在读取数据库…</div>';
+      const state = qs("#ws-db-state", body);
+      try {
+        const [info, instances] = await Promise.all([api(siteBase + "/database"), api("/db/instances")]);
+        if (!state.isConnected) return;
+        const database = info.database || {};
+        if (info.ready) {
+          state.innerHTML = '<div class="settings-section"><div class="settings-section-title">' + esc(database.name) + '</div>' +
+            '<button type="button" class="btn btn-sm btn-primary" id="ws-db-connection">查看连接信息</button></div>';
+          qs("#ws-db-connection", body).onclick = async function() {
+            try { PAGES.databases.connectionDialog(await api(siteBase + "/database?reveal=1"), true); }
+            catch (e) { toast(e.message, "error"); }
+          };
+          return;
+        }
+        const available = (instances || []).filter(item => item.running && (s.deploy_profile !== "v2board" || (item.type === "mysql" && item.native)));
+        state.innerHTML = '<form class="settings-section" id="ws-db-form">' +
+          '<div class="form-item"><label for="ws-db-instance">数据库实例</label><select class="select" id="ws-db-instance" required>' +
+          (available.length ? available.map(item => '<option value="' + esc(item.key) + '">' + esc(item.name || item.key) + '</option>').join("") :
+            '<option value="">没有运行中的数据库</option>') + '</select></div>' +
+          '<div class="form-item"><label for="ws-db-name">数据库名</label><input id="ws-db-name" class="input mono" maxlength="64" required value="' + esc(database.name || "") + '"></div>' +
+          '<p class="help" id="ws-db-error">' + esc(info.error || (database.name ? "该站点还未创建数据库，可以在此重试。" : "创建数据库时会同时生成应用账号和密码。")) + '</p>' +
+          '<button class="btn btn-sm btn-primary" type="submit"' + (available.length ? "" : " disabled") + '>创建数据库</button></form>';
+        const form = qs("#ws-db-form", body);
+        const instance = qs("#ws-db-instance", form);
+        if (available.some(item => item.key === database.instance)) instance.value = database.instance;
+        form.onsubmit = async function(event) {
+          event.preventDefault();
+          const button = qs('[type="submit"]', form);
+          button.disabled = true;
+          try {
+            await api(siteBase + "/database", { method: "POST", timeout: 0, body: { instance: instance.value, name: qs("#ws-db-name", form).value.trim() } });
+            toast("站点数据库已创建");
+            if (state.isConnected) renderDatabase();
+          } catch (e) {
+            if (state.isConnected) qs("#ws-db-error", form).textContent = e.message;
+            button.disabled = false;
+          }
+        };
+      } catch (e) {
+        if (state.isConnected) state.textContent = e.message;
+      }
     }
     async function loadSiteOptions(tab) {
       body.innerHTML = '<div class="boot-loading" style="height:80px"><div class="spinner"></div></div>';
@@ -1494,7 +1678,15 @@ PAGES.websites = {
               '<input class="input mono" id="ws-run-dir" value="' + esc(data.run_dir) + '" placeholder="例如 public">' +
               '<div class="help">填写相对于网站目录的子目录。留空直接使用网站目录。此设置仅作用于主站。</div></div>' +
               '<p class="help">当前运行路径 <code>' + esc(data.document_root) + '</code></p>'
-            : '<p class="help">反向代理的网站目录用于证书验证，页面内容由上游服务提供。</p>')
+            : '<p class="help">反向代理的网站目录用于证书验证，页面内容由上游服务提供。</p>') +
+          (data.php_login
+            ? '<div class="form-item"><label for="ws-php-login">站点终端命令</label>' +
+              '<div style="display:flex;gap:8px"><input class="input mono" id="ws-php-login" readonly value="' + esc(data.php_login) + '">' +
+              '<button class="btn btn-plain" type="button" id="ws-php-copy">复制命令</button></div>' +
+              '<p class="help">运行用户 <code>' + esc(data.php_user) + '</code> · PHP CLI <code style="overflow-wrap:anywhere">' + esc(data.php_cli) + '</code></p>' +
+              '<p class="help">在 root 终端执行此命令，以站点用户进入网站目录并使用当前绑定的 PHP。</p>' +
+              '<button class="btn btn-sm btn-plain" type="button" id="ws-repair-owner">修复应用目录属主</button></div>'
+            : '')
         : '<div class="form-item"><label for="ws-index">首页文件</label>' +
           '<textarea class="textarea mono" id="ws-index" rows="5" spellcheck="false">' +
           esc(data.index_files.split(/\s+/).join("\n")) + '</textarea>' +
@@ -1506,6 +1698,21 @@ PAGES.websites = {
           esc(encodeURIComponent(data.document_root)) + '&amp;from=%23%2Fwebsites">' + I("folder") + ' 打开文件管理</a>' : '') +
         '</div></form>';
       var form = qs("#ws-options", body);
+      var repairOwner = qs("#ws-repair-owner", form);
+      if (repairOwner) repairOwner.onclick = () => repairSitePermissions(repairOwner);
+      var copyPHPLogin = qs("#ws-php-copy", form);
+      if (copyPHPLogin) {
+        copyPHPLogin.onclick = async function() {
+          var input = qs("#ws-php-login", form);
+          try {
+            await copyInputValue(input);
+            toast("已复制站点终端命令");
+          } catch (e) {
+            input.select();
+            toast("请手动复制已选中的命令", "info");
+          }
+        };
+      }
       form.onsubmit = async function(event) {
         event.preventDefault();
         var button = qs('[type="submit"]', form);
@@ -1969,6 +2176,45 @@ PAGES.websites = {
     };
     load();
     qs('[data-act="refresh"]', m.el).onclick = load;
+  },
+  async phpCLIDialog() {
+    const m = modal({
+      title: "PHP CLI", width: 480,
+      body: '<form id="site-php-cli-form"><div class="form-item"><label for="site-php-cli-version">系统命令行 PHP</label>' +
+        '<select class="select" id="site-php-cli-version" disabled></select><p class="help" id="site-php-cli-status">正在读取…</p></div></form>',
+      footer: '<button class="btn btn-plain" data-act="close">关闭</button>' +
+        '<button class="btn btn-primary" type="submit" form="site-php-cli-form" disabled>保存</button>',
+    });
+    const form = qs("#site-php-cli-form", m.el);
+    const select = qs("#site-php-cli-version", m.el);
+    const status = qs("#site-php-cli-status", m.el);
+    const save = qs('[type="submit"]', m.el);
+    qs('[data-act="close"]', m.el).onclick = m.doClose;
+    try {
+      const data = await api("/websites/php-cli");
+      select.add(new Option("系统原有 PHP", ""));
+      for (const item of data.versions || []) select.add(new Option("PHP " + item.version, item.minor));
+      select.value = data.selected || "";
+      select.disabled = !data.available;
+      save.disabled = !data.available || (!data.versions.length && !data.selected);
+      status.textContent = !data.available ? "需要 Linux root 权限。" :
+        (save.disabled ? "请先在应用商店安装原生 PHP。" : "更新 /usr/bin/php，供 SSH 和计划任务中的 php 命令使用。");
+    } catch (e) {
+      status.textContent = e.message;
+    }
+    form.onsubmit = async function(event) {
+      event.preventDefault();
+      if (save.disabled) return;
+      save.disabled = true;
+      try {
+        await api("/websites/php-cli", { method: "POST", body: { minor: select.value } });
+        toast(select.value ? "PHP CLI 已切换" : "已恢复系统原有 PHP 入口");
+        m.doClose();
+      } catch (e) {
+        toast(e.message, "error", 8000);
+        save.disabled = false;
+      }
+    };
   },
   /* 网站全局设置:防恶意解析 / 全站 Gzip / Nginx 管理入口 */
   async globalDialog(el) {
@@ -4584,11 +4830,11 @@ PAGES.apps = {
     };
     load();
   },
-  installNativeMySQLDialog(el, instance, sideBySide) {
+  installNativeMySQLDialog(el, instance, sideBySide, onDone) {
     var self = this, upgrading = !!instance;
     var current = upgrading && instance.params ? instance.params.Version || "" : "";
     var branch = current.split(".").slice(0, 2).join(".");
-    var m = modal({
+    var m = (onDone ? openLayer : modal)({
       title: upgrading ? "升级原生 MySQL" : "安装原生 MySQL", width: 540,
       body: '<div class="form-item required"><label for="native-mysql-version">官方版本</label><select class="select" id="native-mysql-version" disabled></select><div class="help" id="native-mysql-help"></div></div>' +
         (upgrading ? '<div class="help">当前版本 ' + esc(current) + '。同一分支内升级会暂时停止服务，并保留旧版数据副本。</div>' :
@@ -4641,7 +4887,7 @@ PAGES.apps = {
       try {
         var task = await api("/apps/install", {method: "POST", body: {key: "mysql", params: params}});
         m.close();
-        taskModal(task.id || task.task_id, function() { self.render(el); });
+        taskModal(task.id || task.task_id, onDone || function() { self.render(el); });
       } catch (e) {
         retry.disabled = select.disabled = false;
         updateSelection();
@@ -4650,11 +4896,11 @@ PAGES.apps = {
     };
     load();
   },
-  installNativePHPDialog(el, instance) {
+  installNativePHPDialog(el, instance, onDone) {
     var self = this, upgrading = !!instance;
     var current = upgrading && instance.params ? instance.params.Version || "" : "";
     var minor = upgrading ? ((instance.params && instance.params.Minor) || current.split(".").slice(0, 2).join(".")) : "";
-    var m = modal({
+    var m = (onDone ? openLayer : modal)({
       title: upgrading ? "升级原生 PHP" : "安装原生 PHP", width: 540,
       body: '<div class="install-head">' + appIcon({key: "php", icon: "bolt"}, 52) + '<div><b>原生 PHP-FPM</b><div class="help">从 PHP 官方获取源码并在本机编译安装。</div></div></div>' +
         (upgrading ? '<div class="help" style="margin-bottom:12px">当前版本：' + esc(current || "未知") + '。仅更新当前分支；配置会保留，服务可能短暂中断。</div>' : '') +
@@ -4701,17 +4947,17 @@ PAGES.apps = {
       if (upgrading) params.UpgradeKey = instance.key;
       api("/apps/install", { method: "POST", body: { key: "php", params: params } }).then(function(d) {
         m.close();
-        if (d && (d.id || d.task_id)) taskModal(d.id || d.task_id, function() { self.render(el); });
-        else { toast(upgrading ? "升级任务已提交" : "安装任务已提交"); self.render(el); }
+        if (d && (d.id || d.task_id)) taskModal(d.id || d.task_id, onDone || function() { self.render(el); });
+        else { toast(upgrading ? "升级任务已提交" : "安装任务已提交"); if (onDone) onDone(); else self.render(el); }
       }).catch(function(e) { submit.disabled = false; toast(e.message || (upgrading ? "升级失败" : "安装失败"), "error", 6000); });
     };
     loadVersions();
   },
-  installNativeNginxDialog(el, t, instance) {
+  installNativeNginxDialog(el, t, instance, onDone) {
     var self = this;
     var upgrading = !!instance;
     var current = upgrading && instance.params ? instance.params.Version || "" : "";
-    var m = modal({
+    var m = (onDone ? openLayer : modal)({
       title: upgrading ? "升级 / 切换原生 Nginx" : "安装原生 Nginx", width: 540,
       body: '<div class="install-head">' + appIcon(t, 52) + '<div><b>原生 Nginx</b><div class="help">从 Nginx 官方获取源码并在本机编译安装。</div></div></div>' +
         (upgrading ? '<div class="help" style="margin-bottom:12px">当前版本：' + esc(current || "未知") + '。升级或切换版本时将保留现有网站配置和数据，服务可能短暂中断。</div>' : '') +
@@ -4758,7 +5004,7 @@ PAGES.apps = {
       api("/apps/install", { method: "POST", body: { key: "nginx", params: { Version: select.value, Channel: channel.value } } })
         .then(function(d) {
           m.close();
-          if (d && (d.id || d.task_id)) taskModal(d.id || d.task_id, function() { self.render(el); });
+          if (d && (d.id || d.task_id)) taskModal(d.id || d.task_id, onDone || function() { self.render(el); });
           else { toast(upgrading ? "升级任务已提交" : "安装任务已提交"); self.render(el); }
         }).catch(function(e) { install.disabled = false; toast(e.message || (upgrading ? "升级失败" : "安装失败"), "error", 6000); });
     };
@@ -5200,12 +5446,12 @@ PAGES.databases = {
       } catch (e) { toast(e.message || "数据库操作失败", "error", 6000); this.disabled = false; }
     };
   },
-  connectionDialog(connection) {
+  connectionDialog(connection, layered) {
     var fields = [
       ["数据库", connection.database], ["主机", connection.host], ["端口", connection.port],
       ["用户名", connection.user], ["密码", connection.password]
     ];
-    var m = modal({
+    var m = (layered ? openLayer : modal)({
       title: "数据库连接信息", width: 540,
       body: fields.map(function(field, i) {
         return '<div class="form-item"><label for="dbconn-' + i + '">' + field[0] + '</label><div class="db-secret-field">' +

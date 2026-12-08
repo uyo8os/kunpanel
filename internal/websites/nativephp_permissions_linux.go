@@ -14,11 +14,11 @@ import (
 	"time"
 
 	"kunpanel/internal/nativenginx"
-	"kunpanel/internal/nativephp"
 	"kunpanel/internal/util"
 )
 
 type phpWorkerIdentity struct {
+	name   string
 	uid    int
 	gid    int
 	groups map[uint32]bool
@@ -125,14 +125,14 @@ func checkNginxUserSocketPermissions(socket, username, group string, fi os.FileI
 	return nil
 }
 
-func nativePHPWorkerIdentity() (phpWorkerIdentity, error) {
-	usr, err := user.Lookup(nativephp.WorkerUser())
+func nativePHPWorkerIdentity(username string) (phpWorkerIdentity, error) {
+	usr, err := user.Lookup(username)
 	if err != nil {
-		return phpWorkerIdentity{}, fmt.Errorf("无法获取 PHP-FPM 用户 %s: %w", nativephp.WorkerUser(), err)
+		return phpWorkerIdentity{}, fmt.Errorf("无法获取 PHP-FPM 用户 %s: %w", username, err)
 	}
 	uid, e1 := strconv.Atoi(usr.Uid)
 	gid, e2 := strconv.Atoi(usr.Gid)
-	if e1 != nil || e2 != nil {
+	if e1 != nil || e2 != nil || uid == 0 || gid == 0 {
 		return phpWorkerIdentity{}, fmt.Errorf("PHP-FPM 用户身份无效")
 	}
 	groups := map[uint32]bool{uint32(gid): true}
@@ -143,18 +143,18 @@ func nativePHPWorkerIdentity() (phpWorkerIdentity, error) {
 			}
 		}
 	}
-	return phpWorkerIdentity{uid: uid, gid: gid, groups: groups}, nil
+	return phpWorkerIdentity{name: username, uid: uid, gid: gid, groups: groups}, nil
 }
 
 // checkExistingNativePHPSiteDirectory never changes an existing directory.
 // It checks basic Unix permission bits for traversal and reading.
-func checkExistingNativePHPSiteDirectory(path string) error {
+func checkExistingNativePHPSiteDirectory(path, username string) error {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return nil // The creation path will set ownership on its new leaf directory.
 	} else if err != nil {
 		return err
 	}
-	worker, err := nativePHPWorkerIdentity()
+	worker, err := nativePHPWorkerIdentity(username)
 	if err != nil {
 		return err
 	}
@@ -190,7 +190,7 @@ func checkNativePHPDirAccess(path string, worker phpWorkerIdentity) error {
 			need = 0o5 // PHP only needs write access to directories the application modifies.
 		}
 		if bits&need != need {
-			return fmt.Errorf("PHP-FPM 用户 %s 无法读取或进入站点目录 %s（受限路径 %s），请检查目录属主和权限", nativephp.WorkerUser(), path, current)
+			return fmt.Errorf("PHP-FPM 用户 %s 无法读取或进入站点目录 %s（受限路径 %s），请检查目录属主和权限", worker.name, path, current)
 		}
 		if current == "/" {
 			return nil
@@ -200,8 +200,8 @@ func checkNativePHPDirAccess(path string, worker phpWorkerIdentity) error {
 
 // Only a leaf directory created by this operation is assigned to the worker.
 // Existing paths and their contents are never recursively modified.
-func prepareNativePHPSiteDirectory(path string) error {
-	worker, err := nativePHPWorkerIdentity()
+func prepareNativePHPSiteDirectory(path, username string) error {
+	worker, err := nativePHPWorkerIdentity(username)
 	if err != nil {
 		return err
 	}

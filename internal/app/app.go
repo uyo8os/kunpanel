@@ -22,6 +22,7 @@ import (
 	"kunpanel/internal/cronx"
 	"kunpanel/internal/fwmgmt"
 	"kunpanel/internal/monhist"
+	"kunpanel/internal/nativephp"
 	"kunpanel/internal/notifyx"
 	"kunpanel/internal/panelupdate"
 	"kunpanel/internal/plugins"
@@ -66,6 +67,9 @@ func Run(o Options) error {
 	HealSystemdUnit()
 	if err := procmgr.EnsureSupervisorAccount(); err != nil {
 		log.Printf("[进程守护] %v", err)
+	}
+	if err := nativephp.EnsureWorkerAccount(); err != nil {
+		log.Printf("[PHP 网站] %v", err)
 	}
 
 	// 计划任务调度器

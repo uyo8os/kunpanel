@@ -17,12 +17,14 @@ import (
 )
 
 type AccountOptions struct {
+	SiteID   string `json:"-"`
 	User     string `json:"user"`
 	Password string `json:"password"`
 	Note     string `json:"note"`
 }
 
 type Connection struct {
+	SiteID      string `json:"-"`
 	Database    string `json:"database"`
 	User        string `json:"user"`
 	Host        string `json:"host"`
@@ -58,7 +60,7 @@ func recordKey(inst appstore.Instance, database string) string {
 }
 
 func (r storedConnection) connection(port int, reveal bool) Connection {
-	c := Connection{Database: r.Database, User: r.User, Host: "127.0.0.1", Port: port, AccountHost: r.Host, Note: r.Note}
+	c := Connection{SiteID: r.SiteID, Database: r.Database, User: r.User, Host: "127.0.0.1", Port: port, AccountHost: r.Host, Note: r.Note}
 	if reveal {
 		c.Password = r.Password
 	}
@@ -231,7 +233,10 @@ func ProvisionConnection(key, database string, options AccountOptions, createDB 
 		return Connection{}, err
 	}
 	id := recordKey(inst, database)
-	if _, exists := records[id]; exists {
+	if record, exists := records[id]; exists {
+		if options.SiteID != "" && record.SiteID == options.SiteID {
+			return record.connection(port, true), nil
+		}
 		return Connection{}, fmt.Errorf("该库已有应用账号，请在连接信息中查看或修改密码")
 	}
 	aead, err := connectionCipher(true)
@@ -284,7 +289,7 @@ func ProvisionConnection(key, database string, options AccountOptions, createDB 
 	} else if err := connectionSQL(inst, "", "GRANT ALL PRIVILEGES ON "+scope+" TO "+target, ""); err != nil {
 		return rollback(err)
 	}
-	record := storedConnection{Instance: instanceIdentity(inst), Database: database, User: username, Host: host, Note: note, Password: password}
+	record := storedConnection{SiteID: options.SiteID, Instance: instanceIdentity(inst), Database: database, User: username, Host: host, Note: note, Password: password}
 	records[id] = record
 	if err := saveConnections(aead, records); err != nil {
 		return rollback(err)

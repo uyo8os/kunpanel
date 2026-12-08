@@ -200,6 +200,23 @@ func extensionModules(binary string) (string, error) {
 	return out, nil
 }
 
+func RequireCLIModules(minor string, names ...string) error {
+	modules, err := extensionModules(Binary(minor))
+	if err != nil {
+		return err
+	}
+	var missing []string
+	for _, name := range names {
+		if !hasModule(modules, name) {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("PHP %s CLI 缺少扩展: %s", minor, strings.Join(missing, ", "))
+	}
+	return nil
+}
+
 func verifyManagedExtensions(minor string) error {
 	for _, ext := range extensionSources {
 		rel, _, err := managedExtension(minor, ext.name)

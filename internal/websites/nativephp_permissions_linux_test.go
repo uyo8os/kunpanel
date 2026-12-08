@@ -27,7 +27,7 @@ func TestNginxWorkerSocketPermissions(t *testing.T) {
 	if err := os.Chmod(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	worker, err := nativePHPWorkerIdentity()
+	worker, err := nativePHPWorkerIdentity("nobody")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,14 +47,14 @@ func TestNginxWorkerSocketPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkNginxUserSocketPermissions(socket, nativephp.WorkerUser(), "", fi); err != nil {
+	if err := checkNginxUserSocketPermissions(socket, "nobody", "", fi); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(socket, 0000); err != nil {
 		t.Fatal(err)
 	}
 	fi, _ = os.Stat(socket)
-	if err := checkNginxUserSocketPermissions(socket, nativephp.WorkerUser(), "", fi); err == nil {
+	if err := checkNginxUserSocketPermissions(socket, "nobody", "", fi); err == nil {
 		t.Fatal("inaccessible socket accepted")
 	}
 	if err := os.Chmod(socket, 0660); err != nil {
@@ -64,7 +64,7 @@ func TestNginxWorkerSocketPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	fi, _ = os.Stat(socket)
-	if err := checkNginxUserSocketPermissions(socket, nativephp.WorkerUser(), "", fi); err == nil {
+	if err := checkNginxUserSocketPermissions(socket, "nobody", "", fi); err == nil {
 		t.Fatal("inaccessible socket parent accepted")
 	}
 }
@@ -81,12 +81,12 @@ func TestNativePHPSiteDirectoryOwnershipAndExistingProtection(t *testing.T) {
 	if err := os.Chmod(parent, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	identity, err := nativePHPWorkerIdentity()
+	identity, err := nativePHPWorkerIdentity("nobody")
 	if err != nil {
 		t.Fatal(err)
 	}
 	newSite := filepath.Join(parent, "new")
-	if err := prepareNativePHPSiteDirectory(newSite); err != nil {
+	if err := prepareNativePHPSiteDirectory(newSite, "nobody"); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(newSite)
@@ -100,7 +100,7 @@ func TestNativePHPSiteDirectoryOwnershipAndExistingProtection(t *testing.T) {
 	if err := os.Mkdir(existing, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := prepareNativePHPSiteDirectory(existing); err != nil {
+	if err := prepareNativePHPSiteDirectory(existing, "nobody"); err != nil {
 		t.Fatalf("existing readable site root was rejected: %v", err)
 	}
 	info, err = os.Stat(existing)
@@ -113,7 +113,7 @@ func TestNativePHPSiteDirectoryOwnershipAndExistingProtection(t *testing.T) {
 	if err := os.Chmod(existing, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkExistingNativePHPSiteDirectory(existing); err == nil {
+	if err := checkExistingNativePHPSiteDirectory(existing, "nobody"); err == nil {
 		t.Fatal("inaccessible site root was accepted")
 	}
 }

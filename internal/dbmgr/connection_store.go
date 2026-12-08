@@ -19,6 +19,7 @@ import (
 var connectionMu sync.Mutex
 
 type storedConnection struct {
+	SiteID   string `json:"site_id,omitempty"`
 	Instance string `json:"instance"`
 	Database string `json:"database"`
 	User     string `json:"user"`

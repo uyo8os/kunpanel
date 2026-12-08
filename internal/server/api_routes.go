@@ -78,6 +78,8 @@ func (s *Server) registerAPI() {
 
 	// 网站
 	m.Handle("GET /api/v1/websites", wrap(http.HandlerFunc(s.handleSiteList)))
+	m.Handle("GET /api/v1/websites/php-cli", wrap(http.HandlerFunc(s.handlePHPCLI)))
+	m.Handle("POST /api/v1/websites/php-cli", wrap(http.HandlerFunc(s.handlePHPCLI)))
 	m.Handle("GET /api/v1/websites/nginx", wrap(http.HandlerFunc(s.handleNginxStatus)))
 	m.Handle("GET /api/v1/websites/nginx-logs", wrap(http.HandlerFunc(s.handleNginxLogs)))
 	m.Handle("POST /api/v1/websites/nginx-logs/clear", wrap(http.HandlerFunc(s.handleNginxLogsClear)))
@@ -127,6 +129,10 @@ func (s *Server) registerAPI() {
 	m.Handle("GET /api/v1/websites/{id}/conf", wrap(http.HandlerFunc(s.handleSiteConfGet)))
 	m.Handle("POST /api/v1/websites/{id}/conf", wrap(http.HandlerFunc(s.handleSiteConfSave)))
 	m.Handle("GET /api/v1/websites/{id}/settings", wrap(http.HandlerFunc(s.handleSiteSettings)))
+	m.Handle("GET /api/v1/websites/{id}/deployment", wrap(http.HandlerFunc(s.handleSiteDeployment)))
+	m.Handle("POST /api/v1/websites/{id}/deployment/permissions", wrap(http.HandlerFunc(s.handleSiteDeploymentPermissions)))
+	m.Handle("GET /api/v1/websites/{id}/database", wrap(http.HandlerFunc(s.handleSiteDatabase)))
+	m.Handle("POST /api/v1/websites/{id}/database", wrap(http.HandlerFunc(s.handleSiteDatabase)))
 	m.Handle("POST /api/v1/websites/{id}/directory", wrap(http.HandlerFunc(s.handleSiteDirectory)))
 	m.Handle("POST /api/v1/websites/{id}/index", wrap(http.HandlerFunc(s.handleSiteDefaultIndex)))
 	m.Handle("GET /api/v1/websites/{id}/logs", wrap(http.HandlerFunc(s.handleSiteLogs)))

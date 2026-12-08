@@ -16,6 +16,23 @@ import (
 
 var nativePHPVersion = regexp.MustCompile(`^(8\.[3456])\.([0-9]+)$`)
 
+func (s *Server) handlePHPCLI(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		var req struct {
+			Minor *string `json:"minor"`
+		}
+		if err := readJSON(r, &req); err != nil || req.Minor == nil {
+			Fail(w, http.StatusBadRequest, "请选择 PHP CLI 版本")
+			return
+		}
+		if err := nativephp.SetCLI(*req.Minor); err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	OK(w, nativephp.CLIStatus())
+}
+
 func (s *Server) handleNativePHPVersions(w http.ResponseWriter, r *http.Request) {
 	releases, err := nativephp.Versions()
 	if err != nil {
