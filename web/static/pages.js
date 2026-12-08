@@ -7948,22 +7948,156 @@ PAGES.files = {
       });
     }
   },
-  /* 逐个上传文件(选择/拖拽共用),完成后刷新 */
+  /* 选择文件与拖拽共用上传队列。 */
   async uploadFiles(el, files) {
-    var self = this;
-    var list = Array.prototype.slice.call(files);
-    if (!list.length) return;
-    toast("正在上传 " + list.length + " 个文件...", "info");
-    var ok = 0, fail = 0;
-    for (var i = 0; i < list.length; i++) {
-      var fd = new FormData();
-      fd.append("path", self.cwd);
-      fd.append("file", list[i]);
-      try { await api("/files/upload", { method: "POST", body: fd, timeout: 0 }); ok++; }
-      catch (e) { fail++; toast(list[i].name + ": " + e.message, "error", 5000); }
+    if (!files.length) return;
+    if (this.uploadDialogOpen) { toast("请先完成当前上传", "info"); return; }
+    const dir = this.cwd;
+    const entries = Array.from(files, file => ({file, state: "queued", fraction: 0}));
+    const totalBytes = entries.reduce((sum, entry) => sum + entry.file.size, 0);
+    const labels = {
+      queued: "等待上传", uploading: "正在上传", saving: "服务器正在保存",
+      done: "上传成功", failed: "上传失败", canceled: "已取消",
+    };
+    let active = null, request = null, finished = false, confirming = false;
+    let speed = 0, lastBytes = 0, lastSample = performance.now();
+    const m = modal({
+      title: "上传文件", width: 780,
+      body: '<div class="fm-upload-target">上传到 <span class="mono">' + esc(dir) + '</span></div>' +
+        '<div class="fm-upload-summary"><div class="fm-upload-stats">' +
+        '<div><span>总进度</span><strong data-upload-total></strong></div>' +
+        '<div><span>成功 / 总数</span><strong data-upload-count></strong></div>' +
+        '<div><span>上传速度</span><strong data-upload-speed></strong></div>' +
+        '<div><span>预计剩余</span><strong data-upload-eta></strong></div></div>' +
+        '<progress class="fm-upload-bar" aria-label="总传输进度" max="1" value="0"></progress></div>' +
+        '<div class="table-wrap"><table class="table fm-upload-table"><thead><tr>' +
+        '<th scope="col">文件名</th><th scope="col">大小</th><th scope="col">上传状态</th><th scope="col">操作</th>' +
+        '</tr></thead><tbody>' + entries.map(({file}) =>
+          '<tr><td>' + fmIcon(file) + esc(file.name) + '</td><td>' + fmtBytes(file.size) +
+          '</td><td><span class="fm-upload-state"></span><div class="help fm-upload-error"></div></td>' +
+          '<td><button type="button" class="btn btn-xs btn-plain">取消</button></td></tr>'
+        ).join("") + '</tbody></table></div>',
+      footer: '<span class="fm-upload-result" role="status"></span><button type="button" class="btn btn-plain" data-upload-finish>取消上传</button>',
+      onClose: () => { this.uploadDialogOpen = false; },
+    });
+    this.uploadDialogOpen = true;
+
+    const total = qs("[data-upload-total]", m.el), count = qs("[data-upload-count]", m.el);
+    const speedText = qs("[data-upload-speed]", m.el), eta = qs("[data-upload-eta]", m.el);
+    const progress = qs(".fm-upload-bar", m.el), result = qs(".fm-upload-result", m.el);
+    const finish = qs("[data-upload-finish]", m.el);
+    const percent = fraction => Math.floor(fraction * 1000) / 10 + "%";
+    function setState(entry, state, error = "") {
+      entry.state = state;
+      entry.row.dataset.state = state;
+      entry.status.textContent = labels[state];
+      entry.error.textContent = error;
+      entry.cancel.hidden = state !== "queued" && state !== "uploading";
     }
-    if (ok) toast("上传完成(" + ok + " 个)" + (fail ? ",失败 " + fail + " 个" : ""));
-    self.load(el);
+    function renderSummary(sampleSpeed = false) {
+      let sent = 0, remaining = 0, successful = 0, failed = 0, canceled = 0, canCancel = false;
+      for (const entry of entries) {
+        const bytes = entry.file.size * entry.fraction;
+        sent += bytes;
+        if (entry.state === "queued" || entry.state === "uploading") {
+          remaining += entry.file.size - bytes;
+          canCancel = true;
+        }
+        if (entry.state === "done") successful++;
+        else if (entry.state === "failed") failed++;
+        else if (entry.state === "canceled") canceled++;
+      }
+      if (sampleSpeed) {
+        const now = performance.now();
+        speed = (sent - lastBytes) * 1000 / (now - lastSample);
+        lastBytes = sent;
+        lastSample = now;
+      }
+      const transmitting = active && active.state === "uploading";
+      const seconds = transmitting && speed > 0 ? Math.ceil(remaining / speed) : 0;
+      const fraction = totalBytes ? sent / totalBytes : successful / entries.length;
+      progress.value = fraction;
+      total.textContent = percent(fraction);
+      count.textContent = successful + " / " + entries.length;
+      speedText.textContent = transmitting && speed > 0 ? fmtSpeed(speed) : "—";
+      eta.textContent = seconds > 0 ? (seconds >= 60 ? fmtUptime(seconds) + " " : "") + seconds % 60 + " 秒" : "—";
+      const summary = [];
+      if (successful) summary.push("成功 " + successful + " 个");
+      if (failed) summary.push("失败 " + failed + " 个");
+      if (canceled) summary.push("取消 " + canceled + " 个");
+      const text = summary.join(" · ");
+      if (result.textContent !== text) result.textContent = text;
+      finish.disabled = !finished && !canCancel;
+    }
+    function cancelRemaining() {
+      entries.forEach(entry => {
+        if (entry.state === "queued") setState(entry, "canceled");
+      });
+      if (active && active.state === "uploading") request.abort();
+      renderSummary();
+    }
+    qsa("tbody tr", m.el).forEach((row, i) => {
+      const entry = entries[i];
+      entry.row = row;
+      entry.status = qs(".fm-upload-state", row);
+      entry.error = qs(".fm-upload-error", row);
+      entry.cancel = qs("button", row);
+      entry.cancel.setAttribute("aria-label", "取消上传 " + entry.file.name);
+      entry.cancel.onclick = () => {
+        if (entry === active && entry.state === "uploading") request.abort();
+        else if (entry.state === "queued") setState(entry, "canceled");
+        renderSummary();
+      };
+      setState(entry, "queued");
+    });
+    finish.onclick = () => finished ? m.close() : cancelRemaining();
+    m.setVeto(() => {
+      if (finished) return false;
+      if (finish.disabled) toast("正在等待服务器保存文件", "info");
+      else if (!confirming) {
+        confirming = true;
+        confirmDlg("取消剩余的上传？").then(confirmed => {
+          confirming = false;
+          if (confirmed && !finished) cancelRemaining();
+        });
+      }
+      return true;
+    });
+
+    const timer = setInterval(() => renderSummary(true), 500);
+    try {
+      for (const entry of entries) {
+        if (entry.state === "canceled") continue;
+        active = entry;
+        setState(entry, "uploading");
+        renderSummary();
+        const form = new FormData();
+        form.append("path", dir);
+        form.append("file", entry.file);
+        request = uploadForm("/files/upload", form, fraction => {
+          entry.fraction = fraction;
+          if (fraction === 1) setState(entry, "saving");
+          else entry.status.textContent = labels.uploading + " " + percent(fraction);
+          renderSummary();
+        });
+        try {
+          await request.done;
+          entry.fraction = 1;
+          setState(entry, "done");
+        } catch (e) {
+          if (e.name === "AbortError") setState(entry, "canceled");
+          else setState(entry, "failed", e.message);
+        }
+        active = request = null;
+        renderSummary();
+      }
+    } finally {
+      clearInterval(timer);
+      finished = true;
+      finish.textContent = "关闭";
+      renderSummary();
+      if (this.cwd === dir && el.isConnected && qs("#fm-root", el)) this.load(el);
+    }
   },
   async batchOp(op, el) {
     var paths = Object.keys(this.sel);

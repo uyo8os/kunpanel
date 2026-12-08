@@ -30,8 +30,12 @@ async function api(path, opts = {}) {
   }
   let json = null;
   try { json = await res.json(); } catch (e) { /* ignore */ }
-  checkPanelBuild(res);
-  if (res.status === 401) {
+  checkPanelBuild(res.headers.get("X-Panel-Build"));
+  return apiResult(res.status, json, raw);
+}
+
+function apiResult(status, json, raw) {
+  if (status === 401) {
     if (typeof App !== "undefined" && App.isLogged && App.isLogged()) {
       localStorage.removeItem(TOKEN_KEY);
       location.hash = "#/login";
@@ -39,19 +43,43 @@ async function api(path, opts = {}) {
     }
     throw new Error((json && json.message) || "登录已过期");
   }
-  if (!res.ok || !json || json.code !== 0) {
-    throw new Error((json && json.message) || ("请求失败 (" + res.status + ")"));
+  if (status < 200 || status >= 300 || !json || json.code !== 0) {
+    throw new Error((json && json.message) || ("请求失败 (" + status + ")"));
   }
   return raw ? json : json.data;
+}
+
+function uploadForm(path, form, onProgress) {
+  const xhr = new XMLHttpRequest();
+  const done = new Promise((resolve, reject) => {
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress(Math.min(1, event.loaded / event.total));
+      }
+    };
+    xhr.upload.onload = () => onProgress(1);
+    xhr.onload = () => {
+      checkPanelBuild(xhr.getResponseHeader("X-Panel-Build"));
+      try { resolve(apiResult(xhr.status, xhr.response)); }
+      catch (e) { reject(e); }
+    };
+    xhr.onerror = () => reject(new Error("上传连接中断"));
+    xhr.onabort = () => reject(new DOMException("上传已取消", "AbortError"));
+    xhr.open("POST", "/api/v1" + path);
+    xhr.responseType = "json";
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (token) xhr.setRequestHeader("Authorization", "Bearer " + token);
+    xhr.send(form);
+  });
+  return { done, abort: () => xhr.abort() };
 }
 
 /* ---------- 面板升级提示 ---------- */
 /* 后端每个响应都带 X-Panel-Build(构建版本)。长驻标签页在面板升级后仍跑旧版前端,
    若不提示,用户会把"新功能看不到"当成 bug。检测到不一致只提示一次,点击即刷新。 */
 let buildWarned = "";
-function checkPanelBuild(res) {
+function checkPanelBuild(build) {
   try {
-    const build = res.headers.get("X-Panel-Build");
     if (!build) return;
     const myScript = document.querySelector('script[src*="pages.js"]');
     const m = myScript && /[?&]v=([0-9a-f]+)/.exec(myScript.src);

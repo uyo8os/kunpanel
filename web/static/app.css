@@ -797,6 +797,27 @@ html[data-theme="dark"] .info-table td { border-color: var(--border-light); }
 
 /* ================= 文件管理器 ================= */
 .fm-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.fm-upload-target { color: var(--text-2); margin-bottom: 12px; overflow-wrap: anywhere; }
+.fm-upload-summary { padding: 12px 14px; margin-bottom: 14px; background: var(--bg); border: 1px solid var(--border-light); border-radius: var(--radius-sm); }
+.fm-upload-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.fm-upload-stats span { display: block; font-size: 12px; color: var(--text-2); }
+.fm-upload-stats strong { display: block; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.fm-upload-bar { display: block; width: 100%; height: 8px; margin-top: 12px; accent-color: var(--primary); }
+.fm-upload-table { min-width: 460px; table-layout: fixed; }
+.fm-upload-table th:nth-child(2) { width: 92px; }
+.fm-upload-table th:nth-child(3) { width: 35%; }
+.fm-upload-table th:nth-child(4) { width: 78px; }
+.fm-upload-table td { overflow-wrap: anywhere; }
+.fm-upload-table button[hidden] { display: none; }
+.fm-upload-table [data-state="uploading"] .fm-upload-state,
+.fm-upload-table [data-state="saving"] .fm-upload-state { color: var(--primary); }
+.fm-upload-table [data-state="done"] .fm-upload-state { color: var(--success); }
+.fm-upload-table [data-state="failed"] .fm-upload-state { color: var(--danger); }
+.fm-upload-error:empty { display: none; }
+.fm-upload-result { margin-right: auto; align-self: center; color: var(--text-2); }
+@media (max-width: 600px) {
+  .fm-upload-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .fm-path { font-size: 13px; color: var(--text-2); display: flex; align-items: center; flex-wrap: wrap; gap: 2px; min-width: 200px; flex: 1; }
 .fm-crumb-seg { color: var(--primary); text-decoration: none; padding: 2px 4px; border-radius: 4px; display: inline-flex; align-items: center; gap: 3px; }
 .fm-crumb-seg:hover { background: var(--primary-light); }
