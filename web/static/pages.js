@@ -20,7 +20,7 @@ PAGES.tools = {
       '<div data-guard-list>' + skeletonTable(4, 5) + '</div></div>';
     const list = qs("[data-guard-list]", el);
     const add = qs("[data-add]", el);
-    let revision = 0, loading = false, pending = 0;
+    let revision = 0, loading = false, pending = 0, maxProcesses = 1;
 
     async function refresh(quiet) {
       if (!list.isConnected || (quiet && (loading || pending))) return;
@@ -34,6 +34,7 @@ PAGES.tools = {
           list.innerHTML = emptyState("server", "进程守护不可用", "此功能需要面板以 root 身份运行在使用 systemd 的 Linux 上。");
           return;
         }
+        maxProcesses = data.max_processes;
         renderRows(data.processes);
       } catch (e) {
         if (!quiet && current === revision && list.isConnected) {
@@ -53,16 +54,23 @@ PAGES.tools = {
       list.innerHTML = '<div class="table-wrap"><table class="table tool-guard-table"><thead><tr>' +
         '<th scope="col">名称 / 启动命令</th><th scope="col">运行用户</th><th scope="col">状态 / PID</th>' +
         '<th scope="col">开机自启</th><th scope="col">操作</th></tr></thead><tbody>' + processes.map((p, i) => {
-          const active = ["active", "activating", "reloading"].includes(p.state);
-          const state = p.sub_state === "auto-restart" ? "等待重启" : states[p.state] || "未知";
-          const tag = p.state === "active" ? "tag-success" : p.state === "failed" ? "tag-danger" : "tag-info";
-          const ops = active ? ["stop", "restart"] : ["start"];
+          const started = p.instances.filter(instance => ["active", "activating", "reloading"].includes(instance.state)).length;
+          const running = p.instances.filter(instance => instance.state === "active").length;
+          const stateLabel = instance => instance.sub_state === "auto-restart" ? "等待重启" : states[instance.state] || "未知";
+          const state = p.instances.every(instance => stateLabel(instance) === stateLabel(p)) ? stateLabel(p) : "状态不一致";
+          const tag = running === p.process_count ? "tag-success" :
+            p.instances.some(instance => instance.state === "failed") ? "tag-danger" : "tag-info";
+          const ops = started < p.process_count ? ["start"] : [];
+          if (started) ops.push("stop", "restart");
+          const pids = p.instances.map(instance => instance.pid).filter(Boolean);
+          const restarts = p.instances.reduce((total, instance) => total + instance.restarts, 0);
           return '<tr><td><strong>' + esc(p.name) + '</strong>' +
             (p.note ? '<span class="help tool-guard-note">' + esc(p.note) + '</span>' : '') +
             '<code title="' + esc(p.command) + '">' + esc(p.command) + '</code>' +
             '<a class="mono" href="#/files?path=' + encodeURIComponent(p.directory) + '">' + esc(p.directory) + '</a></td>' +
             '<td class="mono">' + esc(p.user) + '</td><td><span class="tag ' + tag + '">' + state + '</span>' +
-            '<div class="help">' + (p.pid ? 'PID ' + esc(p.pid) : '—') + (p.restarts ? ' · 重启 ' + esc(p.restarts) + ' 次' : '') + '</div></td>' +
+            '<div class="help">' + (p.process_count > 1 ? '运行 ' + running + ' / ' + p.process_count + ' · ' : '') +
+            (pids.length ? 'PID ' + esc(pids.join(", ")) : '—') + (restarts ? ' · 重启 ' + esc(restarts) + ' 次' : '') + '</div></td>' +
             '<td>' + (p.auto_start ? "已启用" : "已关闭") + '</td><td><div class="am-ops">' +
             ops.concat(["logs", "edit", "delete"]).map(action => '<button type="button" class="btn btn-xs ' +
               (action === "delete" ? "btn-danger-plain" : "btn-plain") + '" data-index="' + i + '" data-action="' + action + '">' +
@@ -72,7 +80,7 @@ PAGES.tools = {
         button.onclick = async () => {
           const p = processes[Number(button.dataset.index)], action = button.dataset.action;
           if (action === "edit") return editGuard(p);
-          if (action === "logs") return showLogs(p.name);
+          if (action === "logs") return showLogs(p);
           if (action === "delete" && !(await confirmDlg("删除守护进程 <b>" + esc(p.name) + "</b>？该进程会先停止。"))) return;
           await mutate(button, endpoint(p.name) + (action === "delete" ? "" : "/" + action),
             { method: action === "delete" ? "DELETE" : "POST", body: {}, timeout: 0 }, labels[action] + "操作已完成");
@@ -96,15 +104,18 @@ PAGES.tools = {
         button.disabled = false;
       }
     }
-    function editGuard(p) {
+    async function editGuard(p) {
       const m = modal({
         title: p ? "编辑守护进程 · " + p.name : "添加守护进程", width: 620,
         body: '<form id="guard-form"><div class="form-grid">' +
           '<div class="form-item required"><label for="guard-name">名称</label><input class="input mono" id="guard-name" name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]*" placeholder="例如 queue-worker"' + (p ? ' readonly' : '') + '></div>' +
-          '<div class="form-item required"><label for="guard-user">运行用户</label><input class="input mono" id="guard-user" name="user" required maxlength="64" placeholder="例如 www-data"></div></div>' +
+          '<div class="form-item required"><label for="guard-user">运行用户</label><select class="select" id="guard-user" name="user" required disabled>' +
+          '<option value="">正在读取系统用户…</option></select></div></div>' +
           '<div class="form-item required"><label for="guard-dir">运行目录</label><input class="input mono" id="guard-dir" name="directory" required maxlength="4096" placeholder="/srv/my-app"></div>' +
           '<div class="form-item required"><label for="guard-command">启动命令</label><input class="input mono" id="guard-command" name="command" required maxlength="4096" spellcheck="false" placeholder="/usr/bin/python3 worker.py">' +
           '<div class="help">填写前台运行命令，例如直接启动应用脚本。</div></div>' +
+          '<div class="form-item required"><label for="guard-count">进程数量</label><input class="input" id="guard-count" name="process_count" type="number" min="1" max="' +
+          esc(maxProcesses) + '" step="1" required><div class="help">运行同一条命令的实例数。</div></div>' +
           '<div class="form-item"><label for="guard-note">备注</label><input class="input" id="guard-note" name="note" maxlength="512"></div>' +
           '<div class="tool-guard-options"><label><input type="checkbox" name="restart_on_failure"> 异常退出后重启</label>' +
           '<label><input type="checkbox" name="auto_start"> 开机自启</label>' +
@@ -112,45 +123,68 @@ PAGES.tools = {
             '<label><input type="checkbox" name="start_now" checked> 保存后启动</label>') +
           '</div></form>',
         footer: '<button type="button" class="btn btn-plain" data-cancel>取消</button>' +
-          '<button type="submit" class="btn btn-primary" form="guard-form" data-save>保存</button>'
+          '<button type="submit" class="btn btn-primary" form="guard-form" data-save disabled>保存</button>'
       });
       const form = qs("form", m.el);
       const fields = form.elements;
-      for (const field of ["name", "user", "directory", "command", "note"]) {
+      const save = qs("[data-save]", m.el);
+      for (const field of ["name", "directory", "command", "note"]) {
         fields[field].value = p ? p[field] : "";
       }
+      fields.process_count.value = p ? p.process_count : 1;
       fields.restart_on_failure.checked = !p || p.restart_on_failure;
       fields.auto_start.checked = !!p && p.auto_start;
       qs("[data-cancel]", m.el).onclick = m.close;
       form.onsubmit = event => {
         event.preventDefault();
+        if (save.disabled || !form.reportValidity()) return;
         const body = { name: fields.name.value.trim(), user: fields.user.value.trim(), directory: fields.directory.value.trim(),
           command: fields.command.value, note: fields.note.value.trim(), restart_on_failure: fields.restart_on_failure.checked,
+          process_count: fields.process_count.valueAsNumber,
           auto_start: fields.auto_start.checked, start_now: !!fields.start_now && fields.start_now.checked };
-        mutate(qs("[data-save]", m.el), p ? endpoint(p.name) : base,
+        mutate(save, p ? endpoint(p.name) : base,
           { method: p ? "PUT" : "POST", body: body, timeout: 0 }, "守护进程已保存", m);
       };
+      try {
+        const users = await api(base + "/users");
+        if (!form.isConnected) return;
+        fields.user.replaceChildren(new Option("请选择运行用户", ""));
+        if (p && !users.includes(p.user)) users.push(p.user);
+        users.forEach(name => fields.user.add(new Option(name === "root" ? "root（管理员）" : name, name)));
+        fields.user.value = p ? p.user : "";
+        fields.user.disabled = save.disabled = false;
+      } catch (e) {
+        if (form.isConnected) fields.user.options[0].textContent = "读取系统用户失败：" + e.message;
+      }
     }
-    function showLogs(name) {
+    function showLogs(p) {
       const m = modal({
-        title: "运行日志 · " + name, width: 840,
+        title: "运行日志 · " + p.name, width: 840,
         body: '<p class="help">最近 200 行，包含程序输出和 systemd 运行记录。</p>' +
+          (p.process_count > 1 ? '<div class="form-item"><label for="guard-log-instance">进程实例</label><select id="guard-log-instance" class="select">' +
+            '<option value="">全部实例</option>' + p.instances.map(instance =>
+              '<option value="' + esc(instance.index) + '">实例 ' + esc(instance.index) + '</option>').join("") + '</select></div>' : '') +
           '<pre class="log-view tool-guard-log" tabindex="0">加载中…</pre>',
         footer: '<button type="button" class="btn btn-plain" data-close>关闭</button>' +
           '<button type="button" class="btn btn-primary" data-reload>刷新日志</button>'
       });
-      const log = qs("pre", m.el), button = qs("[data-reload]", m.el);
+      const log = qs("pre", m.el), button = qs("[data-reload]", m.el), instance = qs("#guard-log-instance", m.el);
+      let logRevision = 0;
       async function fetchLogs() {
+        const request = ++logRevision;
         button.disabled = true;
         try {
-          const data = await api(endpoint(name) + "/logs");
-          log.textContent = data.content || "暂无日志";
-          log.scrollTop = log.scrollHeight;
-        } catch (e) { log.textContent = e.message; }
-        finally { button.disabled = false; }
+          const data = await api(endpoint(p.name) + "/logs" + (instance && instance.value ? "?instance=" + encodeURIComponent(instance.value) : ""));
+          if (request === logRevision) {
+            log.textContent = data.content || "暂无日志";
+            log.scrollTop = log.scrollHeight;
+          }
+        } catch (e) { if (request === logRevision) log.textContent = e.message; }
+        finally { if (request === logRevision) button.disabled = false; }
       }
       qs("[data-close]", m.el).onclick = m.close;
       button.onclick = fetchLogs;
+      if (instance) instance.onchange = fetchLogs;
       fetchLogs();
     }
     add.onclick = () => editGuard();

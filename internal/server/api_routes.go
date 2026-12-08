@@ -343,6 +343,7 @@ func (s *Server) registerAPI() {
 	m.Handle("GET /api/v1/processes", wrap(http.HandlerFunc(s.handleProcList)))
 	m.Handle("POST /api/v1/processes/kill", wrap(http.HandlerFunc(s.handleProcKill)))
 	m.Handle("GET /api/v1/tools/supervisor", wrap(http.HandlerFunc(s.handleGuards)))
+	m.Handle("GET /api/v1/tools/supervisor/users", wrap(http.HandlerFunc(s.handleGuardUsers)))
 	m.Handle("POST /api/v1/tools/supervisor", wrap(http.HandlerFunc(s.handleGuardSave)))
 	m.Handle("PUT /api/v1/tools/supervisor/{name}", wrap(http.HandlerFunc(s.handleGuardSave)))
 	m.Handle("DELETE /api/v1/tools/supervisor/{name}", wrap(http.HandlerFunc(s.handleGuardAction)))

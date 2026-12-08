@@ -12,9 +12,9 @@ func TestGuardUnitKeepsShellArgumentsAndRunUser(t *testing.T) {
 	cfg := GuardConfig{
 		Name: "queue-worker", User: "www-data", Directory: "/srv/app new%name",
 		Command: `printf '%s\n' "$HOME"; exec /usr/bin/python3 worker.py`,
-		Note:    "队列任务", RestartOnFailure: true,
+		Note:    "队列任务", RestartOnFailure: true, ProcessCount: 1,
 	}
-	unit := guardUnitText(cfg)
+	unit := guardUnitText(cfg, false)
 	for _, want := range []string{
 		"User=www-data\n", "Restart=on-failure\n", "KillMode=control-group\n",
 		`ExecStart=:/bin/sh -c "cd \"$1\" && exec /bin/sh -c \"$2\"" sh "/srv/app new%%name" "printf '%%s\\n' \"$HOME\"; exec /usr/bin/python3 worker.py"`,
@@ -30,6 +30,29 @@ func TestGuardUnitKeepsShellArgumentsAndRunUser(t *testing.T) {
 	got, _, err := g.read(cfg.Name)
 	if err != nil || got != cfg {
 		t.Fatalf("guard configuration did not round trip: %v", err)
+	}
+}
+
+func TestGuardLegacyCountAndMultiInstanceUnits(t *testing.T) {
+	g := &Guardian{dir: t.TempDir()}
+	const name = "worker"
+	legacy := guardMarker + `{"name":"worker","user":"nobody","directory":"/","command":"sleep 60"}` + "\n"
+	if err := os.WriteFile(g.path(name), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := g.read(name)
+	if err != nil || cfg.ProcessCount != 1 {
+		t.Fatalf("legacy guard count = %d: %v", cfg.ProcessCount, err)
+	}
+	cfg.ProcessCount = 3
+	primary := guardUnitText(cfg, false)
+	worker := guardUnitText(cfg, true)
+	wants := "Wants=kunpanel-guard-worker@2.service kunpanel-guard-worker@3.service\n"
+	if !bytes.Contains(primary, []byte(wants)) || !bytes.Contains(primary, []byte("WantedBy=multi-user.target")) {
+		t.Fatal("primary unit did not include all workers at boot")
+	}
+	if bytes.Contains(worker, []byte("Wants=")) || bytes.Contains(worker, []byte("[Install]")) {
+		t.Fatal("worker template must be started through the primary or its instance name")
 	}
 }
 

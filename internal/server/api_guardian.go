@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strconv"
 
 	"kunpanel/internal/procmgr"
 )
@@ -18,7 +19,20 @@ func (s *Server) handleGuards(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	OK(w, map[string]any{"available": true, "processes": list})
+	OK(w, map[string]any{"available": true, "processes": list, "max_processes": procmgr.MaxGuardProcesses})
+}
+
+func (s *Server) handleGuardUsers(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !guardReady(w) {
+		return
+	}
+	users, err := procmgr.GuardUsers()
+	if err != nil {
+		Fail(w, http.StatusInternalServerError, "无法读取系统用户列表")
+		return
+	}
+	OK(w, users)
 }
 
 func (s *Server) handleGuardSave(w http.ResponseWriter, r *http.Request) {
@@ -26,10 +40,21 @@ func (s *Server) handleGuardSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
-	var settings procmgr.GuardSettings
-	if readJSON(r, &settings) != nil {
+	var req struct {
+		procmgr.GuardSettings
+		ProcessCount *int `json:"process_count"`
+	}
+	if readJSON(r, &req) != nil {
 		Fail(w, http.StatusBadRequest, "守护进程参数无效")
 		return
+	}
+	settings := req.GuardSettings
+	if req.ProcessCount != nil {
+		if *req.ProcessCount < 1 || *req.ProcessCount > procmgr.MaxGuardProcesses {
+			Fail(w, http.StatusBadRequest, "进程数量超出允许范围")
+			return
+		}
+		settings.ProcessCount = *req.ProcessCount
 	}
 	editing := r.Method == http.MethodPut
 	if editing {
@@ -66,7 +91,16 @@ func (s *Server) handleGuardLogs(w http.ResponseWriter, r *http.Request) {
 	if !guardReady(w) {
 		return
 	}
-	content, err := procmgr.Guards.Logs(r.PathValue("name"))
+	var instance int
+	if raw := r.URL.Query().Get("instance"); raw != "" {
+		var err error
+		instance, err = strconv.Atoi(raw)
+		if err != nil || instance < 1 {
+			Fail(w, http.StatusBadRequest, "进程编号无效")
+			return
+		}
+	}
+	content, err := procmgr.Guards.Logs(r.PathValue("name"), instance)
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
