@@ -143,7 +143,10 @@ func (s *Server) nativeFTPRuntimeAction(w http.ResponseWriter, r *http.Request) 
 			current.MaxClients, current.MaxPerIP, current.IdleMinutes = req.MaxClients, req.MaxPerIP, req.IdleMinutes
 		}
 		err = nativeftp.SaveSettings(current)
-	case "account-add", "account-edit", "account-toggle", "account-delete":
+	case "account-add", "account-edit", "account-toggle", "account-delete", "account-password":
+		if action == "account-password" {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		var req struct {
 			Name     string `json:"name"`
 			Password string `json:"password"`
@@ -153,6 +156,15 @@ func (s *Server) nativeFTPRuntimeAction(w http.ResponseWriter, r *http.Request) 
 		if readJSON(r, &req) != nil {
 			Fail(w, http.StatusBadRequest, "FTP 账号参数无效")
 			return
+		}
+		if action == "account-password" {
+			var password string
+			password, err = nativeftp.AccountPassword(req.Name)
+			if err == nil {
+				OK(w, map[string]string{"password": password})
+				return
+			}
+			break
 		}
 		home := ""
 		if req.SiteID != "" && (action == "account-add" || action == "account-edit") {

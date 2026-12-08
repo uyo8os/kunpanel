@@ -30,7 +30,8 @@ type Account struct {
 
 type accountRecord struct {
 	Account
-	Record string `json:"pure_pw_record"`
+	Record            string `json:"pure_pw_record"`
+	EncryptedPassword []byte `json:"encrypted_password,omitempty"`
 }
 
 func records() ([]accountRecord, error) {
@@ -245,7 +246,11 @@ func ChangeAccount(action, name, password, siteID, website string, enabled bool)
 		if err != nil {
 			return err
 		}
-		stored = append(stored, accountRecord{Account{Name: name, Home: home, SiteID: siteID, Enabled: true}, record})
+		index = len(stored)
+		stored = append(stored, accountRecord{
+			Account: Account{Name: name, Home: home, SiteID: siteID, Enabled: true},
+			Record:  record,
+		})
 	case "edit":
 		a := &stored[index]
 		if siteID != a.SiteID || website != "" && filepath.Clean(website) != a.Home {
@@ -272,6 +277,13 @@ func ChangeAccount(action, name, password, siteID, website string, enabled bool)
 		stored = append(stored[:index], stored[index+1:]...)
 	default:
 		return fmt.Errorf("不支持的 FTP 账号操作")
+	}
+	if password != "" && (action == "add" || action == "edit") {
+		cipher, err := passwordCipher(true)
+		if err != nil {
+			return fmt.Errorf("无法保存 FTP 密码: %w", err)
+		}
+		stored[index].EncryptedPassword = cipher.Seal(nil, nil, []byte(password), []byte(name))
 	}
 	return publishAccounts(purePW(), stored)
 }

@@ -3681,10 +3681,18 @@ PAGES.apps = {
         (account ? "\n用户名 " + account.name : "") +
         (data.fingerprint ? "\n证书 SHA-256 " + data.fingerprint.match(/.{1,2}/g).join(":") : "") +
         (data.tls_public_key_pin ? "\nFTPS 公钥指纹 " + data.tls_public_key_pin : "");
+      var hidePassword;
       var layer = openLayer({
-        title:"连接信息", width:560, body:'<pre class="am-raw">' + esc(text) + '</pre>',
-        footer:'<button class="btn btn-plain" data-act="close">关闭</button>'
+        title:"连接信息", width:560, body:'<pre class="am-raw">' + esc(text) + '</pre>' +
+          (account ? currentPasswordField() : ""),
+        footer:'<button class="btn btn-plain" data-act="close">关闭</button>',
+        onClose:function() { if (hidePassword) hidePassword(); }
       });
+      if (account) {
+        hidePassword = bindCurrentPassword(qs("[data-current-password]", layer.el), function() {
+          return api(runtimeURL + "/account-password", {method:"POST", body:{name:account.name}});
+        }, "此账号仅保存了密码哈希，请在「编辑」中设置新密码。");
+      }
       qs('[data-act="close"]', layer.el).onclick = layer.close;
     }
     async function run(button, path, data, tab, id, message) {
@@ -3725,7 +3733,8 @@ PAGES.apps = {
         body:'<form id="ftp-account-form"><div class="form-item"><label for="ftp-user">用户名</label>' +
           '<input class="input mono" id="ftp-user" name="username" maxlength="32" required' + (account ? ' readonly' : '') + '></div>' +
           '<div class="form-item"><label for="ftp-password">' + (account ? "新密码（留空保留原密码）" : "密码") +
-          '</label><input type="password" class="input" id="ftp-password" name="password" autocomplete="new-password"' + (account ? '' : ' required') + '></div>' +
+          '</label><input type="password" class="input" id="ftp-password" name="password" autocomplete="new-password"' + (account ? '' : ' required') +
+          '><div class="help">设置后可在「连接信息」中查看和复制密码。</div></div>' +
           '<div class="form-item"><label for="ftp-home">根目录</label><select class="select" id="ftp-home" name="site" disabled>' +
           '<option value="">FTP 专用目录（自动创建）</option></select><div class="help" id="ftp-home-help">网站根目录沿用服务器文件权限。</div></div></form>',
         footer:'<button class="btn btn-plain" data-act="close">取消</button>' +
