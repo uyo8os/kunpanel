@@ -31,7 +31,7 @@ func cloneSafeConfig(content string, port int) error {
 		return err
 	}
 	allowed := map[string]bool{}
-	for _, key := range strings.Fields("basedir datadir socket pid_file log_error port bind_address local_infile secure_file_priv mysqlx character_set_server collation_server sql_mode wait_timeout interactive_timeout connect_timeout innodb_flush_log_at_trx_commit skip_name_resolve slow_query_log long_query_time max_connect_errors sync_binlog binlog_expire_logs_seconds expire_logs_days query_cache_type") {
+	for _, key := range strings.Fields("basedir datadir socket pid_file log_error port bind_address local_infile secure_file_priv mysqlx character_set_server collation_server sql_mode wait_timeout interactive_timeout connect_timeout innodb_flush_log_at_trx_commit skip_name_resolve slow_query_log slow_query_log_file log_output long_query_time max_connect_errors sync_binlog binlog_expire_logs_seconds expire_logs_days query_cache_type") {
 		allowed[key] = true
 	}
 	for _, field := range tuningSettings() {

@@ -126,6 +126,10 @@ func nativeNginxTail(path string, n int) (string, error) {
 }
 
 func logFileTail(f *os.File, n int) (string, error) {
+	return logFileTailMatching(f, n, nil)
+}
+
+func logFileTailMatching(f *os.File, n int, match func(string) bool) (string, error) {
 	// Limit I/O and memory even for very large logs.
 	st, err := f.Stat()
 	if err != nil {
@@ -142,6 +146,18 @@ func logFileTail(f *os.File, n int) (string, error) {
 		return "", err
 	}
 	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if match != nil {
+		if st.Size() > limit {
+			lines = lines[1:]
+		}
+		filtered := lines[:0]
+		for _, line := range lines {
+			if match(line) {
+				filtered = append(filtered, line)
+			}
+		}
+		lines = filtered
+	}
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}

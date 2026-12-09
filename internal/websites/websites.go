@@ -93,6 +93,7 @@ type Site struct {
 	Remark            string        `json:"remark"`
 	PhpKey            string        `json:"php_key,omitempty"`  // 使用的 PHP 实例键(php/php82...;空=默认)
 	PHPMode           string        `json:"php_mode,omitempty"` // native 表示连接面板管理的原生 PHP-FPM
+	PHPOpenBasedir    bool          `json:"php_open_basedir,omitempty"`
 	FpmPass           string        `json:"fpm_pass,omitempty"` // phpfpm 站点:fastcgi 上游(unix:... 或 host:port)
 	DeployProfile     string        `json:"deploy_profile,omitempty"`
 	DeploymentPending bool          `json:"deployment_pending,omitempty"`
@@ -1207,7 +1208,7 @@ func renderSiteConf(site Site, mode ReloadMode) (string, error) {
 	}
 	switch effectiveType {
 	case "nativephp":
-		if err := writeNativePHPServer(&b, s.FpmPass, root, s.IndexFiles, extraHasRoot); err != nil {
+		if err := writeNativePHPServer(&b, s.FpmPass, root, s.IndexFiles, extraHasRoot, s.phpBasedirRoot()); err != nil {
 			return "", err
 		}
 	case "phpfpm":
@@ -1316,7 +1317,7 @@ func renderSiteConf(site Site, mode ReloadMode) (string, error) {
 			b.WriteString(fmt.Sprintf("    root %s;\n    index %s;\n\n", dir, idx))
 			switch effectiveType {
 			case "nativephp":
-				if err := writeNativePHPLocations(&b, s.FpmPass, false); err != nil {
+				if err := writeNativePHPLocations(&b, s.FpmPass, false, s.phpBasedirRoot()); err != nil {
 					return "", err
 				}
 			case "php":

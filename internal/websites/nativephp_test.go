@@ -83,7 +83,7 @@ func TestNativePHPBindingRollbackPreservesUnrelatedEdits(t *testing.T) {
 func TestNativePHPLocationsRejectInvalidSocket(t *testing.T) {
 	for _, socket := range []string{"127.0.0.1:9000", "unix:relative", "unix:/tmp/x;\n}", "unix:/tmp/$name"} {
 		var b strings.Builder
-		if err := writeNativePHPLocations(&b, socket, false); err == nil {
+		if err := writeNativePHPLocations(&b, socket, false, ""); err == nil {
 			t.Errorf("accepted unsafe socket %q", socket)
 		}
 	}

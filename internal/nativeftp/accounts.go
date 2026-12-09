@@ -56,6 +56,49 @@ func Accounts() ([]Account, error) {
 	return out, err
 }
 
+func SiteAccounts(siteID string) ([]Account, error) {
+	accounts, err := Accounts()
+	return slices.DeleteFunc(accounts, func(a Account) bool { return a.SiteID != siteID }), err
+}
+
+// RebindSiteAccounts preserves passwords and publishes all changed home directories together.
+func RebindSiteAccounts(siteID, website string) (int, error) {
+	stored, err := records()
+	if err != nil {
+		return 0, err
+	}
+	changed := 0
+	var home string
+	var uid, gid int
+	for i := range stored {
+		a := &stored[i]
+		if a.SiteID != siteID {
+			continue
+		}
+		if home == "" {
+			home, uid, gid, err = profile(a.Name, website)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if a.Home == home {
+			continue
+		}
+		record, err := editRecord(a.Record, "", "usermod", a.Name, "-u", strconv.Itoa(uid), "-g", strconv.Itoa(gid), "-d", home)
+		if err != nil {
+			return 0, fmt.Errorf("更新 FTP 账号 %s 的目录失败: %w", a.Name, err)
+		}
+		a.Home, a.Record = home, record
+		changed++
+	}
+	if changed > 0 {
+		if err := publishAccounts(purePW(), stored); err != nil {
+			return 0, err
+		}
+	}
+	return changed, nil
+}
+
 // RemoveSiteAccounts deletes only the selected accounts still linked to the site.
 func RemoveSiteAccounts(siteID string, names []string) error {
 	stored, err := records()

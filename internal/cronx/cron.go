@@ -25,17 +25,19 @@ import (
 	"kunpanel/internal/panelbackup"
 	"kunpanel/internal/remotex"
 	"kunpanel/internal/util"
+	"kunpanel/internal/websites"
 )
 
 // Job 计划任务
 type Job struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
-	Type      string `json:"type"` // shell / backup / logrotate / dbbackup / trashclean / panelbackup / containerlog / buildcache
+	Type      string `json:"type"` // shell / backup / sitebackup / logrotate / dbbackup / trashclean / panelbackup / containerlog / buildcache
 	Spec      string `json:"spec"` // 标准 5 位 cron 表达式
 	Command   string `json:"command"`
 	BackupSrc string `json:"backup_src,omitempty"`
 	BackupDir string `json:"backup_dir,omitempty"`
+	SiteID    string `json:"site_id,omitempty"`
 	DBKey     string `json:"db_key,omitempty"`  // dbbackup:数据库类型 mysql/mariadb/postgresql
 	DBName    string `json:"db_name,omitempty"` // dbbackup:库名
 	Remote    bool   `json:"remote,omitempty"`  // 备份完成后同时上传到远程
@@ -268,6 +270,13 @@ func validateJob(j *Job) error {
 		if j.Keep <= 0 {
 			j.Keep = 5
 		}
+	case "sitebackup":
+		if _, err := websites.GetSite(j.SiteID); err != nil {
+			return fmt.Errorf("请选择要备份的网站")
+		}
+		if j.Keep <= 0 {
+			j.Keep = websites.DefaultSiteBackupKeep
+		}
 	case "logrotate":
 		if j.Keep <= 0 {
 			j.Keep = 10
@@ -315,6 +324,9 @@ func Add(j Job) (Job, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	load()
+	if j.Type == "sitebackup" && hasSiteBackupJob(j.SiteID, "") {
+		return j, fmt.Errorf("该网站已有定时备份任务，请编辑现有任务")
+	}
 	j.ID = fmt.Sprintf("cron_%d", time.Now().UnixNano())
 	j.Enabled = true
 	j.CreatedAt = time.Now().Format("2006-01-02 15:04:05")
@@ -336,6 +348,9 @@ func Update(j Job) error {
 	mu.Lock()
 	defer mu.Unlock()
 	load()
+	if j.Type == "sitebackup" && hasSiteBackupJob(j.SiteID, j.ID) {
+		return fmt.Errorf("该网站已有定时备份任务，请编辑现有任务")
+	}
 	for i := range list {
 		if list[i].ID == j.ID {
 			lastRun, lastStat := list[i].LastRun, list[i].LastStat
@@ -350,6 +365,15 @@ func Update(j Job) error {
 		}
 	}
 	return fmt.Errorf("任务不存在")
+}
+
+func hasSiteBackupJob(siteID, except string) bool {
+	for _, job := range list {
+		if job.Type == "sitebackup" && job.SiteID == siteID && job.ID != except {
+			return true
+		}
+	}
+	return false
 }
 
 // Delete 删除任务
@@ -462,6 +486,19 @@ func RunJob(j Job) error {
 func execute(j Job) (string, error) {
 	if j.Type == "backup" {
 		return doBackup(j)
+	}
+	if j.Type == "sitebackup" {
+		site, err := websites.GetSite(j.SiteID)
+		if err != nil {
+			return "", fmt.Errorf("备份网站不存在: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		file, err := websites.CreateSiteBackup(ctx, site, j.Keep)
+		if err != nil {
+			return "", err
+		}
+		return "网站备份完成: " + file, nil
 	}
 	if j.Type == "logrotate" {
 		return doLogrotate(j)

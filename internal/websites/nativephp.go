@@ -155,7 +155,21 @@ func nativeNginxLiteral(s string) (string, error) {
 	return strconv.Quote(s), nil
 }
 
-func writeNativePHPServer(b *strings.Builder, socket, root, index string, extraHasRoot bool) error {
+func (s Site) phpBasedirRoot() string {
+	if s.PHPOpenBasedir {
+		return s.Root
+	}
+	return ""
+}
+
+func nativePHPBasedir(root string) (string, error) {
+	if !filepath.IsAbs(root) || strings.ContainsAny(root, ":;\"\\") {
+		return "", fmt.Errorf("网站目录包含 PHP 防跨站设置无法使用的字符")
+	}
+	return nativeNginxLiteral("open_basedir=" + root + ":/tmp")
+}
+
+func writeNativePHPServer(b *strings.Builder, socket, root, index string, extraHasRoot bool, basedirRoot string) error {
 	quotedRoot, err := nativeNginxLiteral(root)
 	if err != nil {
 		return err
@@ -164,18 +178,26 @@ func writeNativePHPServer(b *strings.Builder, socket, root, index string, extraH
 		index = "index.php index.html index.htm"
 	}
 	fmt.Fprintf(b, "    root %s;\n    index %s;\n\n", quotedRoot, index)
-	return writeNativePHPLocations(b, socket, extraHasRoot)
+	return writeNativePHPLocations(b, socket, extraHasRoot, basedirRoot)
 }
 
 // Only existing .php files under the document root reach FPM; PHP-FPM sockets
 // are local to the host and are never exposed as a network listener.
-func writeNativePHPLocations(b *strings.Builder, socket string, extraHasRoot bool) error {
+func writeNativePHPLocations(b *strings.Builder, socket string, extraHasRoot bool, basedirRoot string) error {
 	if !strings.HasPrefix(socket, "unix:") || !filepath.IsAbs(strings.TrimPrefix(socket, "unix:")) {
 		return fmt.Errorf("原生 PHP-FPM 地址无效")
 	}
 	quotedSocket, err := nativeNginxLiteral(socket)
 	if err != nil {
 		return err
+	}
+	var basedir string
+	if basedirRoot != "" {
+		value, err := nativePHPBasedir(basedirRoot)
+		if err != nil {
+			return err
+		}
+		basedir = "        fastcgi_param PHP_ADMIN_VALUE " + value + ";\n"
 	}
 	fmt.Fprintf(b, `    location ~ \.php$ {
         try_files $uri =404;
@@ -203,8 +225,8 @@ func writeNativePHPLocations(b *strings.Builder, socket string, extraHasRoot boo
         fastcgi_param REDIRECT_STATUS 200;
         # Prevent client-supplied Proxy headers becoming the CGI HTTP_PROXY variable.
         fastcgi_param HTTP_PROXY "";
-    }
-`, quotedSocket)
+%s    }
+`, quotedSocket, basedir)
 	if !extraHasRoot {
 		b.WriteString("    location / {\n        try_files $uri $uri/ =404;\n    }\n")
 	}

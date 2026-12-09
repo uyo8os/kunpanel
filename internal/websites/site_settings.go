@@ -20,16 +20,18 @@ import (
 )
 
 type SiteSettings struct {
-	Root         string `json:"root"`
-	RunDir       string `json:"run_dir"`
-	DocumentRoot string `json:"document_root"`
-	IndexFiles   string `json:"index_files"`
-	DefaultIndex string `json:"default_index"`
-	HasRunDir    bool   `json:"has_run_dir"`
-	HasIndex     bool   `json:"has_index"`
-	PHPUser      string `json:"php_user,omitempty"`
-	PHPCLI       string `json:"php_cli,omitempty"`
-	PHPLogin     string `json:"php_login,omitempty"`
+	Root          string `json:"root"`
+	RunDir        string `json:"run_dir"`
+	DocumentRoot  string `json:"document_root"`
+	IndexFiles    string `json:"index_files"`
+	DefaultIndex  string `json:"default_index"`
+	HasRunDir     bool   `json:"has_run_dir"`
+	HasIndex      bool   `json:"has_index"`
+	PHPUser       string `json:"php_user,omitempty"`
+	PHPCLI        string `json:"php_cli,omitempty"`
+	PHPLogin      string `json:"php_login,omitempty"`
+	HasPHPBasedir bool   `json:"has_php_basedir"`
+	PHPBasedir    bool   `json:"php_open_basedir"`
 }
 
 func SiteSettingsFor(s Site) SiteSettings {
@@ -44,6 +46,7 @@ func SiteSettingsFor(s Site) SiteSettings {
 		settings.DefaultIndex = "index.html index.htm index.php"
 	case s.Type == "php" && s.PHPMode == "native":
 		settings.DefaultIndex = "index.php index.html index.htm"
+		settings.HasPHPBasedir, settings.PHPBasedir = true, s.PHPOpenBasedir
 		if minor, err := sitePHPMinor(s); err == nil {
 			if username, err := nativephp.WorkerUser(minor); err == nil {
 				settings.PHPUser = username
@@ -222,11 +225,22 @@ func setSiteDirectory(s *Site, root, runDir string) error {
 	return nil
 }
 
-func UpdateSiteDirectory(id, root, runDir string) (SiteSettings, error) {
+func UpdateSiteDirectory(id, root, runDir string, phpBasedir *bool) (SiteSettings, error) {
 	return updateSiteSettings(id, func(site *Site) error {
 		old := site.Root
 		if err := setSiteDirectory(site, root, runDir); err != nil {
 			return err
+		}
+		if phpBasedir != nil {
+			if site.Type != "php" || site.PHPMode != "native" {
+				return fmt.Errorf("PHP 防跨站设置适用于原生 PHP 站点")
+			}
+			site.PHPOpenBasedir = *phpBasedir
+		}
+		if site.Type == "php" && site.PHPMode == "native" && site.PHPOpenBasedir {
+			if _, err := nativePHPBasedir(site.Root); err != nil {
+				return err
+			}
 		}
 		if site.Root == old {
 			return nil

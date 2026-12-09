@@ -32,6 +32,8 @@ func ImportArchiveProject(site Site, archive io.ReaderAt, size int64, name strin
 	return fmt.Errorf("站点项目导入需要 Linux")
 }
 
-func RestoreProjectBackup(site Site, archive *os.File, filename string) error {
+func RestoreProjectBackup(site Site, archive *os.File, filename string, unwrap *bool) error {
 	return fmt.Errorf("原生 PHP 网站恢复需要 Linux")
 }
+
+func checkRestoreMounts(string) error { return nil }

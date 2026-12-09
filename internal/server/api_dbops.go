@@ -42,16 +42,20 @@ func (s *Server) handleDbCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDbDrop(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
-	var req dbOpReq
+	var req struct {
+		dbOpReq
+		DropAccount bool `json:"drop_account"`
+	}
 	if err := readJSON(r, &req); err != nil || req.Name == "" {
 		Fail(w, http.StatusBadRequest, "请填写库名")
 		return
 	}
-	if err := dbmgr.RemoveApplicationEntity(key, strings.ToLower(strings.TrimSpace(req.Name)), "", ""); err != nil {
+	warning, err := dbmgr.RemoveDatabase(key, strings.ToLower(strings.TrimSpace(req.Name)), "", req.DropAccount)
+	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	OK(w, nil)
+	OK(w, map[string]string{"warning": warning})
 }
 
 // handleDbImport 上传 SQL 文件(.sql/.sql.gz)导入数据库(后台任务)

@@ -11,6 +11,7 @@ import (
 	"kunpanel/internal/nativemysql"
 	"kunpanel/internal/nativepma"
 	"kunpanel/internal/taskx"
+	"kunpanel/internal/util"
 )
 
 func (s *Server) nativeMySQLRuntime(w http.ResponseWriter, r *http.Request, key, action string) {
@@ -45,18 +46,51 @@ func (s *Server) nativeMySQLRuntime(w http.ResponseWriter, r *http.Request, key,
 			err = nil
 		}
 		mysqlRuntimeResponse(w, map[string]string{"content": content, "path": nativemysql.ErrorLogPath()}, err)
-	case "conf-save", "storage-move", "port-save", "performance-save":
+	case "slow-log":
+		w.Header().Set("Cache-Control", "no-store")
+		settings, err := nativemysql.SlowLog(r.Context())
+		if err != nil {
+			mysqlRuntimeResponse(w, nil, err)
+			return
+		}
+		var content, warning string
+		if settings.Uses("FILE") {
+			if !nativemysql.IsManagedSlowLog(settings.Path) {
+				warning = "日志文件须位于 MySQL 数据目录或面板 MySQL 日志目录内"
+			} else if f, openErr := util.OpenRegularFile(settings.Path); openErr == nil {
+				defer f.Close()
+				content, err = logFileTail(f, 200)
+			} else if !os.IsNotExist(openErr) {
+				err = openErr
+			}
+		} else if settings.Uses("TABLE") {
+			if settings.Running {
+				content, err = nativemysql.ReadSlowLogTable(r.Context())
+			} else {
+				warning = "请启动 MySQL 后读取日志表"
+			}
+		} else {
+			warning = "MySQL 的 log_output 未启用文件或表输出"
+		}
+		if err != nil {
+			warning = err.Error()
+		}
+		OK(w, map[string]any{"settings": settings, "content": content, "warning": warning})
+	case "conf-save", "storage-move", "port-save", "performance-save", "slow-log-save":
 		var req struct {
 			Content     string            `json:"content"`
 			Destination string            `json:"destination"`
 			Port        int               `json:"port"`
 			Settings    map[string]string `json:"settings"`
+			SlowEnabled *bool             `json:"enabled"`
+			SlowTime    string            `json:"long_query_time"`
 		}
 		if err := readJSON(r, &req); err != nil ||
 			action == "conf-save" && strings.TrimSpace(req.Content) == "" ||
 			action == "storage-move" && strings.TrimSpace(req.Destination) == "" ||
 			action == "port-save" && (req.Port < 1 || req.Port > 65535) ||
-			action == "performance-save" && len(req.Settings) == 0 {
+			action == "performance-save" && len(req.Settings) == 0 ||
+			action == "slow-log-save" && req.SlowEnabled == nil {
 			Fail(w, http.StatusBadRequest, "参数不完整或格式错误")
 			return
 		}
@@ -75,6 +109,9 @@ func (s *Server) nativeMySQLRuntime(w http.ResponseWriter, r *http.Request, key,
 			case "performance-save":
 				fmt.Fprintln(log, "检查并应用性能参数")
 				return nativemysql.Tune(req.Settings)
+			case "slow-log-save":
+				fmt.Fprintln(log, "检查并保存慢查询日志设置")
+				return nativemysql.SaveSlowLog(*req.SlowEnabled, req.SlowTime)
 			default:
 				fmt.Fprintln(log, "检查本机端口", req.Port)
 				if err := nativemysql.ChangePort(req.Port); err != nil {

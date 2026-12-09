@@ -14,6 +14,7 @@ type cronReq struct {
 	Command   string `json:"command"`
 	BackupSrc string `json:"backup_src"`
 	BackupDir string `json:"backup_dir"`
+	SiteID    string `json:"site_id"`
 	DBKey     string `json:"db_key"`
 	DBName    string `json:"db_name"`
 	Remote    bool   `json:"remote"`
@@ -33,7 +34,7 @@ func (s *Server) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 	}
 	j, err := cronx.Add(cronx.Job{
 		Name: req.Name, Type: req.Type, Spec: req.Spec,
-		Command: req.Command, BackupSrc: req.BackupSrc, BackupDir: req.BackupDir,
+		Command: req.Command, BackupSrc: req.BackupSrc, BackupDir: req.BackupDir, SiteID: req.SiteID,
 		DBKey: req.DBKey, DBName: req.DBName, Remote: req.Remote, Keep: req.Keep,
 	})
 	if err != nil {
@@ -51,7 +52,7 @@ func (s *Server) handleCronUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := cronx.Update(cronx.Job{
 		ID: req.ID, Name: req.Name, Type: req.Type, Spec: req.Spec, Enabled: req.Enabled,
-		Command: req.Command, BackupSrc: req.BackupSrc, BackupDir: req.BackupDir,
+		Command: req.Command, BackupSrc: req.BackupSrc, BackupDir: req.BackupDir, SiteID: req.SiteID,
 		DBKey: req.DBKey, DBName: req.DBName, Remote: req.Remote, Keep: req.Keep,
 	}); err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())

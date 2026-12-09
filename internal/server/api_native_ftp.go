@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"kunpanel/internal/appstore"
@@ -182,7 +183,16 @@ func (s *Server) nativeFTPRuntimeAction(w http.ResponseWriter, r *http.Request) 
 		if action == "service-log" {
 			log, err = util.RunWithTimeout(10*time.Second, "journalctl", "-u", nativeftp.Service, "-n", "200", "--no-pager", "-o", "short-iso")
 		} else {
-			log, err = ftpTransferLog()
+			var req struct {
+				Name string `json:"name"`
+			}
+			if r.ContentLength != 0 {
+				if err := readJSON(r, &req); err != nil {
+					Fail(w, http.StatusBadRequest, "FTP 日志查询参数无效")
+					return
+				}
+			}
+			log, err = ftpTransferLog(req.Name)
 		}
 		if err == nil {
 			OK(w, map[string]string{"content": log})
@@ -198,7 +208,7 @@ func (s *Server) nativeFTPRuntimeAction(w http.ResponseWriter, r *http.Request) 
 	OK(w, nil)
 }
 
-func ftpTransferLog() (string, error) {
+func ftpTransferLog(username string) (string, error) {
 	file, err := util.OpenRegularFile(nativeftp.TransfersPath())
 	if os.IsNotExist(err) {
 		return "", nil
@@ -207,5 +217,13 @@ func ftpTransferLog() (string, error) {
 		return "", err
 	}
 	defer file.Close()
-	return logFileTail(file, 200)
+	if username == "" {
+		return logFileTail(file, 200)
+	}
+	return logFileTailMatching(file, 200, func(line string) bool {
+		// Pure-FTPd AltLog stats: timestamp, session, user, IP, direction,
+		// byte count, duration, then an unquoted filename.
+		fields := strings.Fields(line)
+		return len(fields) >= 8 && fields[2] == username && (fields[4] == "U" || fields[4] == "D")
+	})
 }

@@ -141,7 +141,7 @@ func TestProjectEditorAndBackupKeepPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer archive.Close()
-	if err := RestoreProjectBackup(site, archive, backup); err != nil {
+	if err := RestoreProjectBackup(site, archive, backup, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertProjectOwner(t, site.Root, worker)

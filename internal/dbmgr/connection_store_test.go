@@ -10,6 +10,19 @@ import (
 	"kunpanel/internal/appstore"
 )
 
+func TestDedicatedMySQLGrants(t *testing.T) {
+	const own = "GRANT USAGE ON *.* TO `app`@`127.0.0.1`\nGRANT ALL PRIVILEGES ON `test\\_site`.* TO `app`@`127.0.0.1`"
+	const scope = "`test\\_site`.*"
+	if !dedicatedMySQLGrants(own, scope) {
+		t.Fatal("account restricted to the selected database was rejected")
+	}
+	for _, extra := range []string{"GRANT SELECT ON `shared`.* TO `app`@`127.0.0.1`", "GRANT SELECT ON *.* TO `app`@`127.0.0.1`", "GRANT `shared_role`@`%` TO `app`@`127.0.0.1`"} {
+		if dedicatedMySQLGrants(own+"\n"+extra, scope) {
+			t.Fatalf("account with extra grant was accepted: %s", extra)
+		}
+	}
+}
+
 func TestConnectionStoreProtectsPasswords(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("KP_DATA_DIR", dir)

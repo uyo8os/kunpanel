@@ -204,21 +204,20 @@ func (s *Server) handleSiteResources(w http.ResponseWriter, r *http.Request) {
 	defer unlockFTP()
 	ftpInstalled := appstore.HasNativeFTP()
 	result := map[string]any{"ftp_installed": ftpInstalled}
-	if _, err := siteDatabaseConnection(site); err == nil {
+	if connection, err := siteDatabaseConnection(site); err == nil {
 		result["database"] = site.Database
+		if appstore.IsMySQLKey(site.Database.Instance) || site.Database.Instance == "mariadb" {
+			result["database_account"] = connection.User
+		}
 	} else if site.Database != nil && !errors.Is(err, dbmgr.ErrNoConnection) {
 		result["database_warning"] = err.Error()
 	}
 	var accounts []nativeftp.Account
 	if ftpInstalled {
-		all, err := nativeftp.Accounts()
+		var err error
+		accounts, err = nativeftp.SiteAccounts(site.ID)
 		if err != nil {
 			result["ftp_warning"] = err.Error()
-		}
-		for _, account := range all {
-			if account.SiteID == site.ID {
-				accounts = append(accounts, account)
-			}
 		}
 	}
 	result["ftp_accounts"] = accounts
@@ -268,9 +267,10 @@ func (s *Server) handleSiteDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		RemoveFiles bool                   `json:"remove_files"`
-		Database    *websites.SiteDatabase `json:"remove_database"`
-		FTPAccounts []string               `json:"remove_ftp_accounts"`
+		RemoveFiles     bool                   `json:"remove_files"`
+		Database        *websites.SiteDatabase `json:"remove_database"`
+		DatabaseAccount bool                   `json:"remove_database_account"`
+		FTPAccounts     []string               `json:"remove_ftp_accounts"`
 	}
 	if r.ContentLength != 0 && r.Body != nil {
 		if err := readJSON(r, &req); err != nil {
@@ -302,8 +302,18 @@ func (s *Server) handleSiteDelete(w http.ResponseWriter, r *http.Request) {
 		warnings = append(warnings, err.Error())
 	}
 	if site.Database != nil {
-		if err := dbmgr.ReleaseSiteDatabase(site.Database.Instance, site.Database.Name, id, req.Database != nil); err != nil {
+		var warning string
+		var err error
+		if req.Database != nil {
+			warning, err = dbmgr.RemoveDatabase(site.Database.Instance, site.Database.Name, id, req.DatabaseAccount)
+		} else {
+			err = dbmgr.ReleaseSiteDatabase(site.Database.Instance, site.Database.Name, id, false)
+		}
+		if err != nil {
 			warnings = append(warnings, "数据库处理失败："+err.Error())
+		}
+		if warning != "" {
+			warnings = append(warnings, warning)
 		}
 	}
 	if len(req.FTPAccounts) > 0 {

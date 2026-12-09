@@ -504,6 +504,8 @@ PAGES.websites = {
             <button class="btn btn-sm btn-plain" id="site-php-cli">${I("terminal")} PHP CLI</button>
             <button class="btn btn-sm btn-plain" id="site-logs">${I("logs")} 站点日志</button>
             <button class="btn btn-sm btn-plain" id="site-ssl">${I("key")} SSL 证书</button><button class="btn btn-sm btn-plain" id="site-stats">${I("pulse")} 访问统计</button><button class="btn btn-sm btn-danger-plain" id="site-batch-del" style="display:none">${I("trash")} 批量删除</button><button class="btn btn-sm btn-primary" id="btn-add-site">${I("plus")} 创建网站</button></div></div>
+        <div class="store-toolbar" style="margin-bottom:12px"><input class="input" type="search" id="site-search" aria-label="搜索域名或备注" placeholder="搜索域名或备注"></div>
+        <div id="site-search-empty" class="help" hidden>没有匹配的网站</div>
         <div id="site-table">${tableHTML([
           { title: '<input type="checkbox" id="site-sel-all" title="全选">', width: "36px", render: (r) => '<input type="checkbox" class="site-sel" data-id="' + r.id + '">' },
           { title: "域名", width: "190px", render: (r) => '<span class="ellipsis" title="' + esc(r.domain) + '">' + esc(r.domain) + "</span>" },
@@ -567,10 +569,28 @@ PAGES.websites = {
       qs("#site-batch-del", el).innerHTML = I("trash") + " 批量删除(" + n + ")";
     };
     const selAll = qs("#site-sel-all", el);
+    const siteRows = qsa(".site-sel", el);
     if (selAll) {
-      selAll.onclick = () => qsa(".site-sel", el).forEach((c) => (c.checked = selAll.checked));
-      qsa(".site-sel", el).forEach((c) => (c.onclick = syncBatchBtn));
+      selAll.onclick = () => {
+        siteRows.forEach(c => { c.checked = selAll.checked && !c.closest("tr").hidden; });
+        syncBatchBtn();
+      };
+      siteRows.forEach(c => (c.onclick = syncBatchBtn));
     }
+    qs("#site-search", el).oninput = function() {
+      const query = this.value.trim().toLowerCase();
+      let matches = 0;
+      for (const checkbox of siteRows) {
+        const record = site(checkbox.dataset.id);
+        const visible = [record.domain, record.remark].some(value => (value || "").toLowerCase().includes(query));
+        checkbox.closest("tr").hidden = !visible;
+        if (!visible) checkbox.checked = false;
+        else matches++;
+      }
+      qs("#site-search-empty", el).hidden = !siteRows.length || matches > 0;
+      if (selAll) selAll.checked = matches > 0 && siteRows.filter(c => c.checked).length === matches;
+      syncBatchBtn();
+    };
     qs("#site-batch-del", el).onclick = async () => {
       const ids = qsa(".site-sel", el).filter((c) => c.checked).map((c) => c.getAttribute("data-id"));
       if (!ids.length) return;
@@ -610,7 +630,10 @@ PAGES.websites = {
       confirm.onclick = async () => {
         confirm.disabled = true;
         const body = { remove_files: qs("#ws-del-files", m.el).checked };
-        if (qs("#ws-del-db", resources)?.checked) body.remove_database = info.database;
+        if (qs("#ws-del-db", resources)?.checked) {
+          body.remove_database = info.database;
+          body.remove_database_account = !!qs("#ws-del-db-account", resources)?.checked;
+        }
         body.remove_ftp_accounts = qsa("[data-delete-ftp]:checked", resources).map(input => input.dataset.deleteFtp);
         try {
           const result = await api(path, { method: "DELETE", body, timeout: 0 });
@@ -625,9 +648,15 @@ PAGES.websites = {
         info = await api(path + "/resources");
         if (!resources.isConnected) return;
         resources.innerHTML = (info.database ? '<label class="radio-line" style="color:var(--danger);margin-top:8px"><input type="checkbox" id="ws-del-db"> 同时删除数据库 ' + esc(info.database.name) + '</label>' : "") +
+          (info.database_account ? '<label class="radio-line" style="margin-left:18px"><input type="checkbox" id="ws-del-db-account" disabled> 同时删除应用账号 ' + esc(info.database_account) + '</label>' : "") +
           (info.ftp_accounts || []).map(account => '<label class="radio-line" style="color:var(--danger);margin-top:8px"><input type="checkbox" data-delete-ftp="' + esc(account.name) + '"> 同时删除 FTP 账号 ' + esc(account.name) + '</label>').join("") +
           '<p>勾选的资源会随网站删除。备份会保留。</p>' +
           [info.database_warning, info.ftp_warning].filter(Boolean).map(message => '<p>' + esc(message) + '</p>').join("");
+        const dbAccount = qs("#ws-del-db-account", resources);
+        if (dbAccount) qs("#ws-del-db", resources).onchange = function() {
+          dbAccount.disabled = !this.checked;
+          if (dbAccount.disabled) dbAccount.checked = false;
+        };
       } catch (e) { resources.textContent = "读取关联资源失败，将保留数据库和 FTP 账号。" + e.message; }
       if (confirm.isConnected) confirm.disabled = false;
     }));
@@ -1500,8 +1529,11 @@ PAGES.websites = {
         '<button class="btn btn-plain btn-sm" id="sb-dl-now">' + I("download") + ' 打包并下载到本地</button>' +
         '<button class="btn btn-plain btn-sm" id="sb-upload">' + I("upload") + ' 上传备份包</button>' +
         '<input type="file" id="sb-file" accept=".tar.gz,.tgz" style="display:none"></div>' +
-        '<div class="help" style="margin-top:8px">备份保存在面板数据目录(backups/sites),最多保留 10 份;恢复会<b style="color:var(--danger)">清空站点目录</b>后解压覆盖,请谨慎操作</div></div>' +
-        '<div class="settings-section"><div class="settings-section-title">备份列表</div><div id="sb-list">' + skeletonTable(4, 4) + "</div></div>",
+        '<div class="help" style="margin-top:8px">恢复会替换网站目录。数据库备份可通过上方入口单独恢复。</div></div>' +
+        '<div class="settings-section"><div class="settings-section-title">定时备份</div><div id="sb-schedule" aria-live="polite"></div></div>' +
+        '<div class="settings-section"><div class="settings-section-title">备份列表</div><div class="ops" style="margin-bottom:10px">' +
+        '<select class="select" style="width:auto" id="sb-source" aria-label="备份来源"><option value="site">本站备份</option><option value="all">所有网站备份</option></select>' +
+        '<button class="btn btn-sm btn-plain" id="sb-refresh">刷新</button></div><div id="sb-list">' + skeletonTable(4, 4) + "</div></div>",
       footer: '<button class="btn btn-plain" data-act="close">关 闭</button>',
     });
     qs('[data-act="close"]', m.el).onclick = m.close;
@@ -1514,39 +1546,85 @@ PAGES.websites = {
       qs("button", databaseBox).onclick = () => PAGES.databases.backupDialog(info.database.instance, info.database.name);
     }).catch(e => { if (databaseBox.isConnected) databaseBox.textContent = e.message; });
 
+    const siteBase = "/websites/" + encodeURIComponent(s.id) + "/backups";
+    const scheduleBox = qs("#sb-schedule", m.el), source = qs("#sb-source", m.el);
+    let loadSequence = 0;
+    async function loadSchedule() {
+      try {
+        const jobs = await api("/crons");
+        if (!scheduleBox.isConnected) return;
+        const job = (jobs || []).find(item => item.type === "sitebackup" && item.site_id === s.id);
+        scheduleBox.innerHTML = (job ? '<p class="help">' + (job.enabled ? "已启用" : "已停用") + ' · 保留 ' + esc(job.keep) + ' 份' +
+          (job.enabled && job.next_run ? ' · 下次 ' + esc(job.next_run) : '') +
+          (job.last_run ? ' · 上次 ' + esc(job.last_run) + (job.last_status === "success" ? ' 成功' : ' 失败') : '') + '</p>' : '') +
+          '<button class="btn btn-sm btn-plain" data-schedule-edit>' + (job ? "编辑定时备份" : "设置定时备份") + '</button>' +
+          (job ? ' <button class="btn btn-sm btn-plain" data-schedule-toggle>' + (job.enabled ? "停用" : "启用") + '</button>' : '');
+        qs("[data-schedule-edit]", scheduleBox).onclick = () => PAGES.cron.jobDialog(job, null, { site: s, onSave: loadSchedule });
+        const toggle = qs("[data-schedule-toggle]", scheduleBox);
+        if (toggle) toggle.onclick = async () => {
+          toggle.disabled = true;
+          try {
+            await api("/crons/" + encodeURIComponent(job.id) + "/toggle", { method:"POST", body:{ enabled: !job.enabled } });
+            loadSchedule();
+          } catch (e) { toast(e.message, "error"); toggle.disabled = false; }
+        };
+      } catch (e) { if (scheduleBox.isConnected) scheduleBox.textContent = e.message; }
+    }
+
+    function restore(item) {
+      const layer = openLayer({
+        title: "恢复网站文件 · " + s.alias,
+        body: '<p>恢复后会替换当前网站目录的文件。</p><p class="mono">' + esc(item.file) + '</p>' +
+          '<div class="form-item"><label for="sb-layout">备份目录层级</label><select class="select" id="sb-layout">' +
+          '<option value="auto">自动识别</option><option value="unwrap">跳过最外层目录（旧备份或迁入其他目录）</option>' +
+          '<option value="keep">保留压缩包的目录层级</option></select></div>',
+        footer: '<button class="btn btn-plain" data-act="cancel">取消</button><button class="btn btn-danger" data-act="restore">确认恢复</button>',
+      });
+      qs('[data-act="cancel"]', layer.el).onclick = layer.close;
+      qs('[data-act="restore"]', layer.el).onclick = async function() {
+        this.disabled = true;
+        const layout = qs("#sb-layout", layer.el).value;
+        try {
+          const body = { file: item.file, source_site: item.site_id || s.id };
+          if (layout !== "auto") body.unwrap = layout === "unwrap";
+          const result = await api(siteBase + "/restore", { method: "POST", body });
+          layer.close();
+          taskModal(result.task_id, state => { if (state === "success") toast("站点文件已恢复"); });
+        } catch (e) { toast(e.message, "error", 6000); this.disabled = false; }
+      };
+    }
+
     async function load() {
       const box = qs("#sb-list", m.el);
       if (!box) return;
+      const sequence = ++loadSequence;
       try {
-        const list = (await api("/websites/" + s.id + "/backups")) || [];
+        const list = (await api(siteBase + (source.value === "all" ? "?all=1" : ""))) || [];
+        if (sequence !== loadSequence || !box.isConnected) return;
         if (!list.length) { box.innerHTML = emptyState("archive", "暂无备份", "点击上方「备份到服务端」立即创建"); return; }
         box.innerHTML = '<div class="table-wrap"><table class="table"><thead><tr><th>文件</th><th style="width:100px">大小</th><th style="width:150px">时间</th><th style="width:210px">操作</th></tr></thead><tbody>' +
-          list.map((r) => '<tr><td class="mono fm-ellipsis" style="max-width:220px" title="' + esc(r.file) + '">' + esc(r.file) + "</td>" +
+          list.map((r, index) => '<tr><td class="mono fm-ellipsis" style="max-width:220px" title="' + esc(r.file) + '">' + esc(r.file) + "</td>" +
             "<td>" + fmtBytes(r.size) + '</td><td class="waf-nowrap">' + esc(r.time) + "</td>" +
-            '<td><div class="ops"><button class="btn btn-xs btn-plain" data-sb-dl="' + esc(r.file) + '">下载</button>' +
-            '<button class="btn btn-xs btn-plain" data-sb-restore="' + esc(r.file) + '">恢复</button>' +
-            '<button class="btn btn-xs btn-danger-plain" data-sb-del="' + esc(r.file) + '">删除</button></div></td></tr>').join("") +
+            '<td><div class="ops"><button class="btn btn-xs btn-plain" data-sb-dl="' + index + '">下载</button>' +
+            '<button class="btn btn-xs btn-plain" data-sb-restore="' + index + '">恢复</button>' +
+            ((!r.site_id || r.site_id === s.id) ? '<button class="btn btn-xs btn-danger-plain" data-sb-del="' + esc(r.file) + '">删除</button>' : '') + '</div></td></tr>').join("") +
           "</tbody></table></div>";
-        box.querySelectorAll("[data-sb-dl]").forEach((b) => (b.onclick = () => window.open("/api/v1/websites/" + s.id + "/backups/" + b.dataset.sbDl + "/download?token=" + token, "_blank")));
+        qsa("[data-sb-dl]", box).forEach(button => (button.onclick = () => {
+          const item = list[Number(button.dataset.sbDl)];
+          window.open("/api/v1/websites/" + encodeURIComponent(item.site_id || s.id) + "/backups/" + encodeURIComponent(item.file) + "/download?token=" + token, "_blank");
+        }));
         box.querySelectorAll("[data-sb-del]").forEach((b) => (b.onclick = async () => {
           if (!(await confirmDlg("确定删除该备份吗?", { danger: true }))) return;
-          try { await api("/websites/" + s.id + "/backups/" + b.dataset.sbDel, { method: "DELETE" }); toast("已删除"); load(); }
+          try { await api(siteBase + "/" + encodeURIComponent(b.dataset.sbDel), { method: "DELETE" }); toast("已删除"); load(); }
           catch (e) { toast(e.message, "error"); }
         }));
-        box.querySelectorAll("[data-sb-restore]").forEach((b) => (b.onclick = async () => {
-          if (!(await confirmDlg("用备份恢复站点 <b>" + esc(s.alias) + "</b>?<br><span style='font-size:12px;color:var(--danger)'>站点目录将被清空并覆盖为备份内容!</span>", { danger: true }))) return;
-          try {
-            const d = await api("/websites/" + s.id + "/backups/restore", { method: "POST", body: { file: b.dataset.sbRestore } });
-            m.close();
-            taskModal(d.task_id, (st) => { if (st === "success") toast("站点已恢复"); });
-          } catch (e) { toast(e.message, "error", 6000); }
-        }));
-      } catch (e) { box.innerHTML = emptyState("warn", "加载失败", e.message); }
+        qsa("[data-sb-restore]", box).forEach(button => (button.onclick = () => restore(list[Number(button.dataset.sbRestore)])));
+      } catch (e) { if (sequence === loadSequence && box.isConnected) box.innerHTML = emptyState("warn", "加载失败", e.message); }
     }
 
     qs("#sb-create", m.el).onclick = async function() {
       this.disabled = true; this.textContent = "备份中...";
-      try { await api("/websites/" + s.id + "/backups", { method: "POST", body: {}, timeout: 0 }); toast("备份完成"); load(); }
+      try { await api(siteBase, { method: "POST", body: {}, timeout: 0 }); toast("备份完成"); load(); }
       catch (e) { toast(e.message, "error", 6000); }
       finally { this.disabled = false; this.textContent = "备份到服务端"; }
     };
@@ -1561,14 +1639,15 @@ PAGES.websites = {
       fd.append("file", f);
       toast("上传中...", "info");
       try {
-        const r = await fetch("/api/v1/websites/" + s.id + "/backups/upload", { method: "POST", headers: { "Authorization": "Bearer " + token }, body: fd });
-        const d = await r.json();
-        if (d.code !== 0) { toast(d.message || "上传失败", "error", 6000); return; }
+        await api(siteBase + "/upload", { method: "POST", body: fd, timeout: 0 });
         toast("已上传"); load();
       } catch (e) { toast(e.message, "error"); }
       this.value = "";
     };
+    source.onchange = load;
+    qs("#sb-refresh", m.el).onclick = () => { load(); loadSchedule(); };
     load();
+    loadSchedule();
   },
   settingsDialog(s, el, initialTab = "base") {
     var self = this;
@@ -1910,6 +1989,12 @@ PAGES.websites = {
               '<div class="help">填写相对于网站目录的子目录。留空直接使用网站目录。此设置仅作用于主站。</div></div>' +
               '<p class="help">当前运行路径 <code>' + esc(data.document_root) + '</code></p>'
             : '<p class="help">反向代理的网站目录用于证书验证，页面内容由上游服务提供。</p>') +
+          (data.has_php_basedir ? '<div class="form-item"><label class="radio-line"><input type="checkbox" id="ws-php-basedir" ' +
+            (data.php_open_basedir ? 'checked' : '') + '> PHP 防跨站（open_basedir）</label>' +
+            '<div class="help">限制站点 PHP 的文件访问范围为网站目录和 /tmp，适用于当前站点和其绑定的子域名。</div></div>' : '') +
+          (data.ftp_accounts?.length ? '<div class="form-item"><label class="radio-line"><input type="checkbox" id="ws-sync-ftp"> 同步关联 FTP 账号的根目录</label>' +
+            '<div class="help">' + data.ftp_accounts.map(a => esc(a.name) + ' · ' + esc(a.home)).join('<br>') + '</div></div>' : '') +
+          (data.ftp_warning ? '<p class="help">读取 FTP 账号失败。' + esc(data.ftp_warning) + '</p>' : '') +
           (data.php_login
             ? '<div class="form-item"><label for="ws-php-login">站点终端命令</label>' +
               '<div style="display:flex;gap:8px"><input class="input mono" id="ws-php-login" readonly value="' + esc(data.php_login) + '">' +
@@ -1950,8 +2035,10 @@ PAGES.websites = {
         var button = qs('[type="submit"]', form);
         var runDir = qs("#ws-run-dir", form);
         var payload = isDirectory
-          ? { root: qs("#ws-root", form).value, run_dir: runDir ? runDir.value : "" }
+          ? { root: qs("#ws-root", form).value, run_dir: runDir ? runDir.value : "",
+              sync_ftp: !!qs("#ws-sync-ftp", form)?.checked }
           : { index_files: qs("#ws-index", form).value };
+        if (isDirectory && data.has_php_basedir) payload.php_open_basedir = qs("#ws-php-basedir", form).checked;
         button.disabled = true;
         try {
           var updated = await api("/websites/" + s.id + "/" + tab, { method: "POST", body: payload });
@@ -1960,6 +2047,7 @@ PAGES.websites = {
           s.run_dir = updated.run_dir;
           s.index_files = updated.index_files;
           toast(isDirectory ? "网站目录已保存" : "默认文档已保存");
+          if (updated.ftp_synced) toast("已同步 " + updated.ftp_synced + " 个 FTP 账号的根目录");
           if (form.isConnected) renderSiteOptions(tab, updated);
         } catch (e) {
           toast(e.message, "error", 8000);
@@ -2508,6 +2596,7 @@ PAGES.websites = {
           <div class="ssl-head-txt"><b>${site.ssl_cert_id ? "HTTPS 已启用" : "HTTPS 未启用"}</b>
           <span>${esc(mainDomain)} · ${site.ssl_cert_id ? "更换证书或调整下方选项后保存" : "选择下方任一方式开启 HTTPS"}</span></div>
         </div>
+        <div id="ssl-renew-status" aria-live="polite"></div>
         <div class="wz-types" style="margin:14px 0 4px">
           <div class="wz-type-card ssl-tab active" data-ssl-tab="acme"><span class="wt-ico" style="--ic1:#22c55e">${I("bolt")}</span><b>免费证书</b><div>Let's Encrypt 自动续期<span class="help" style="margin:0">推荐</span></div></div>
           <div class="wz-type-card ssl-tab" data-ssl-tab="upload"><span class="wt-ico" style="--ic1:#8b5cf6">${I("upload")}</span><b>自有证书</b><div>商业证书上传<span class="help" style="margin:0">PEM 格式</span></div></div>
@@ -2583,6 +2672,33 @@ PAGES.websites = {
           <div class="help" id="ssl-cert-count">已有 ${certs.length} 张证书;LE 证书剩余不足 30 天自动续期(IP 短期证书不足 3 天自动续期)</div></div>`,
       footer: '<button class="btn btn-plain" data-act="no">取 消</button><button class="btn btn-primary" data-act="yes">保 存</button>',
     });
+    const renewal = qs("#ssl-renew-status", m.el);
+    const renderRenewal = bound => {
+      if (!bound) { renewal.innerHTML = ""; return; }
+      const providers = {letsencrypt:"Let's Encrypt", letsencrypt_test:"Let's Encrypt 测试", zerossl:"ZeroSSL", google:"Google Trust Services", buypass:"BuyPass Go SSL"};
+      const method = {http:"HTTP 文件", dns:"DNS 手动", dnsapi:"DNS API"}[bound.v_method || "http"];
+      renewal.innerHTML = '<div class="settings-section" style="margin-top:12px"><div class="settings-section-title">当前证书</div>' +
+        '<p>' + esc(providers[bound.provider] || bound.name) + (bound.acme ? ' · ' + esc(method || bound.v_method) : '') +
+        (bound.expire ? ' · 有效期至 ' + esc(bound.expire) : '') + '</p>' +
+        (bound.last_renewal_at ? '<p class="help">上次续期 ' + esc(bound.last_renewal_at) + ' · ' + (bound.last_renewal_status === "success" ? '成功' : '失败') + '</p>' : '') +
+        (bound.last_renewal_error ? '<p class="help" style="color:var(--danger)">' + esc(bound.last_renewal_error) + '</p>' : '') +
+        (bound.acme ? '<button type="button" class="btn btn-sm btn-plain" id="ssl-renew-now">立即续期</button>' : '') + '</div>';
+      const button = qs("#ssl-renew-now", renewal);
+      if (button) button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const job = await api("/ssl/acme/renew", {method:"POST", body:{cert_id:bound.id}});
+          taskModal(job.task_id, async () => {
+            try {
+              const updated = (await api("/ssl/certs") || []).find(cert => cert.id === bound.id);
+              if (renewal.isConnected) renderRenewal(updated);
+            } catch (e) { if (renewal.isConnected) toast(e.message, "error"); }
+            finally { button.disabled = false; }
+          });
+        } catch (e) { toast(e.message, "error"); button.disabled = false; }
+      };
+    };
+    renderRenewal(certs.find(cert => cert.id === site.ssl_cert_id));
     // 三种证书方式 tab 切换(免费/自有/自签)
     qsa(".ssl-tab", m.el).forEach(function(c) {
       c.onclick = function() {
@@ -3345,7 +3461,7 @@ PAGES.apps = {
     var self = this;
     var m = modal({
       title: "应用管理 · 原生 PHP", width: 780,
-      body: '<div class="hub-tabs" style="margin-bottom:14px"><div class="hub-tab active" data-native-php-tab="info">运行信息</div><div class="hub-tab" data-native-php-tab="extensions">扩展</div><div class="hub-tab" data-native-php-tab="functions">禁用函数</div><div class="hub-tab" data-native-php-tab="ini">配置文件</div></div><div id="native-php-view"></div>',
+      body: '<div class="hub-tabs" style="margin-bottom:14px"><div class="hub-tab active" data-native-php-tab="info">运行信息</div><div class="hub-tab" data-native-php-tab="extensions">扩展</div><div class="hub-tab" data-native-php-tab="functions">禁用函数</div><div class="hub-tab" data-native-php-tab="ini">配置文件</div><div class="hub-tab" data-native-php-tab="tuning">性能与限制</div><div class="hub-tab" data-native-php-tab="logs">错误日志</div></div><div id="native-php-view"></div>',
       footer: '<button class="btn btn-plain" data-act="close">关 闭</button><button class="btn btn-primary" data-act="upgrade">检查更新 / 升级</button>'
     });
     var view = qs("#native-php-view", m.el), currentTab = "info", original = null, sequence = 0;
@@ -3413,6 +3529,52 @@ PAGES.apps = {
       };
       qs("#native-php-reset", view).onclick = function() { editor.value = original; };
     }
+    function renderTuning(data, base) {
+      const field = (key, label, value, numeric = false) => '<div class="form-item"><label for="native-php-' + key + '">' + label + '</label>' +
+        '<input required class="input mono" id="native-php-' + key + '" name="' + key + '" value="' + esc(value ?? "") + '"' +
+        (numeric ? ' type="number" min="1" max="65535"' : '') + '></div>';
+      view.innerHTML = '<form class="settings-section" id="native-php-limits"><div class="settings-section-title">PHP 限制</div>' +
+        '<div class="form-row2">' + field("upload_max_filesize", "单个文件上传上限", data.limits.upload_max_filesize) +
+        field("post_max_size", "POST 请求上限", data.limits.post_max_size) +
+        field("memory_limit", "内存上限", data.limits.memory_limit) +
+        field("max_execution_time", "执行超时（秒）", data.limits.max_execution_time) + '</div>' +
+        '<p class="help">Nginx 全局请求体上限 <code>' + esc(data.nginx_limit || "未读取到") + '</code>，站点自定义上限可能覆盖此值。</p>' +
+        '<button class="btn btn-sm btn-primary" type="submit">保存 PHP 限制</button></form>' +
+        '<form class="settings-section" id="native-php-pool"><div class="settings-section-title">FPM 进程池</div>' +
+        '<div class="form-row2"><div class="form-item"><label for="native-php-pool-mode">进程模式</label><select class="select" id="native-php-pool-mode" name="mode">' +
+        '<option value="dynamic">动态</option><option value="static">固定</option><option value="ondemand">按需</option></select></div>' +
+        field("max_children", "最大进程数", data.pool.max_children, true) + '</div>' +
+        '<div class="form-row2" id="native-php-spare">' + field("start_servers", "启动进程数", data.pool.start_servers || 1, true) +
+        field("min_spare_servers", "最小空闲进程数", data.pool.min_spare_servers || 1, true) +
+        field("max_spare_servers", "最大空闲进程数", data.pool.max_spare_servers || 1, true) + '</div>' +
+        '<button class="btn btn-sm btn-primary" type="submit">保存 FPM 设置</button></form>';
+      const pool = qs("#native-php-pool", view), mode = pool.elements.mode;
+      const dynamic = qs("#native-php-spare", pool);
+      mode.onchange = () => {
+        const active = mode.value === "dynamic";
+        dynamic.style.display = active ? "" : "none";
+        qsa("input", dynamic).forEach(input => { input.disabled = !active; });
+      };
+      mode.value = data.pool.mode;
+      mode.onchange();
+      function submit(form, endpoint, numeric) {
+        form.onsubmit = async event => {
+          event.preventDefault();
+          const button = qs('[type="submit"]', form);
+          button.disabled = true;
+          const payload = Object.fromEntries(new FormData(form));
+          if (numeric) for (const key of Object.keys(payload)) if (key !== "mode") payload[key] = Number(payload[key]);
+          try {
+            const result = await api(base + "/" + endpoint, { method:"POST", body:payload, timeout:0 });
+            toast(result.restarted ? "配置已保存并重启 PHP-FPM" : "配置已保存");
+            if (form.isConnected && currentTab === "tuning") show("tuning");
+          } catch (e) { toast(e.message, "error", 8000); }
+          finally { button.disabled = false; }
+        };
+      }
+      submit(qs("#native-php-limits", view), "php-limits-save", false);
+      submit(pool, "php-pool-save", true);
+    }
     async function show(tab) {
       if (dirty() && (tab === currentTab || !(await confirmDlg("配置有未保存的修改，确定放弃吗？", { danger: true })))) return;
       currentTab = tab; original = null;
@@ -3421,7 +3583,7 @@ PAGES.apps = {
       view.innerHTML = '<div class="boot-loading" style="height:60px"><div class="spinner"></div></div>';
       try {
         var base = "/apps/instances/" + encodeURIComponent(key) + "/runtime";
-        var actions = { extensions: "php-ext-catalog", functions: "php-disabled-functions-get", ini: "php-ini-get" };
+        var actions = { extensions: "php-ext-catalog", functions: "php-disabled-functions-get", ini: "php-ini-get", tuning: "php-tuning", logs: "php-error-log" };
         var d = tab === "info" ? await api(base) : await api(base + "/" + actions[tab], { method: "POST", body: {} });
         if (seq !== sequence) return;
         if (tab === "info") {
@@ -3432,6 +3594,15 @@ PAGES.apps = {
             '<div class="settings-section"><div class="settings-section-title">已加载扩展</div><div style="display:flex;flex-wrap:wrap;gap:6px">' + extensions.map(function(x) { return '<span class="tag tag-info">' + esc(x) + '</span>'; }).join("") + '</div></div>';
         } else if (tab === "extensions") {
           renderExtensions(d || [], base);
+        } else if (tab === "tuning") {
+          renderTuning(d, base);
+        } else if (tab === "logs") {
+          view.innerHTML = '<div class="ops"><button class="btn btn-sm btn-plain" data-php-refresh>刷新</button></div>' +
+            '<p class="help mono">' + esc(d.path) + '</p><pre class="am-raw" tabindex="0" style="max-height:45vh"></pre>';
+          const log = qs("pre", view);
+          log.textContent = d.content || "暂无 PHP-FPM 错误日志";
+          log.scrollTop = log.scrollHeight;
+          qs("[data-php-refresh]", view).onclick = () => show("logs");
         } else {
           renderConfig(tab, d, base, seq);
         }
@@ -4465,7 +4636,7 @@ PAGES.apps = {
           visible.map(function(a, i) {
             return '<tr><td class="mono">' + esc(a.name) + '</td><td>' + stateTag(a.enabled,"已启用","已停用") + '</td>' +
               '<td><a class="mono" data-ftp-home href="#/files?path=' + esc(encodeURIComponent(a.home)) + '">' + esc(a.home) + '</a></td>' +
-              '<td><div class="am-ops">' + Object.entries({connect:"连接信息", edit:"编辑", toggle:a.enabled ? "停用" : "启用", delete:"删除"}).map(function(pair) {
+              '<td><div class="am-ops">' + Object.entries({connect:"连接信息", edit:"编辑", log:"传输日志", toggle:a.enabled ? "停用" : "启用", delete:"删除"}).map(function(pair) {
                 return '<button class="btn btn-xs ' + (pair[0] === "delete" ? "btn-danger-plain" : "btn-plain") +
                   '" data-ftp-row="' + i + '" data-op="' + pair[0] + '">' + pair[1] + '</button>';
               }).join("") + '</div></td></tr>';
@@ -4476,6 +4647,7 @@ PAGES.apps = {
             var a = visible[Number(button.dataset.ftpRow)], action = button.dataset.op;
             if (action === "connect") return self.ftpConnectionDialog(data, a);
             if (action === "edit") return accountDialog(a, id);
+            if (action === "log") return accountLog(a);
             if (action === "delete" && !(await confirmDlg("删除 FTP 账号 <b>" + esc(a.name) + "</b>？目录和文件会保留。", {danger:true}))) return;
             run(button, runtimeURL + "/account-" + action, {name:a.name, enabled:!a.enabled}, "accounts", id,
               action === "toggle" && a.enabled ? "已停用，新登录将被拒绝" : "FTP 账号已更新");
@@ -4530,6 +4702,26 @@ PAGES.apps = {
       }
       kind.onchange = qs("#ftp-log-refresh", view).onclick = refresh;
       refresh();
+    }
+    function accountLog(account) {
+      const layer = openLayer({
+        title: "FTP 传输日志 · " + account.name, width: 760,
+        body: '<pre class="am-raw" tabindex="0" style="max-height:45vh"></pre>',
+        footer: '<button class="btn btn-plain" data-act="refresh">刷新</button><button class="btn btn-plain" data-act="close">关闭</button>',
+      });
+      const content = qs("pre", layer.el), refresh = qs('[data-act="refresh"]', layer.el);
+      refresh.onclick = async () => {
+        refresh.disabled = true;
+        content.textContent = "加载中…";
+        try {
+          const result = await post(runtimeURL + "/transfer-log", {name: account.name});
+          content.textContent = result.content || "暂无该账号的传输记录";
+          content.scrollTop = content.scrollHeight;
+        } catch (e) { content.textContent = e.message; }
+        finally { refresh.disabled = false; }
+      };
+      qs('[data-act="close"]', layer.el).onclick = layer.close;
+      refresh.click();
     }
     async function show(tab) {
       var id = ++seq;
@@ -4774,7 +4966,7 @@ PAGES.apps = {
   nativeMySQLManagerDialog(instance, pageEl) {
     var self = this;
     var base = "/apps/instances/" + encodeURIComponent(instance.key) + "/runtime";
-    var tabs = {service:"服务", config:"配置文件", storage:"存储位置", port:"端口配置", status:"当前状态", tuning:"性能调整", log:"错误日志"};
+    var tabs = {service:"服务", config:"配置文件", storage:"存储位置", port:"端口配置", status:"当前状态", tuning:"性能调整", log:"错误日志", slow:"慢查询日志"};
     var tab, seq = 0, timer, dirty, pending = false;
     var m = modal({
       title: "应用管理 · MySQL", width: 880,
@@ -4912,7 +5104,7 @@ PAGES.apps = {
           }
           return;
         }
-        var action = {config:"conf-get", storage:"storage", tuning:"performance-get", log:"errorlog"}[tab];
+        var action = {config:"conf-get", storage:"storage", tuning:"performance-get", log:"errorlog", slow:"slow-log"}[tab];
         var data = await runtime(action);
         if (id !== seq) return;
         if (tab === "config") {
@@ -4958,6 +5150,31 @@ PAGES.apps = {
             if (!dirty()) { toast("参数未修改"); return; }
             save("performance-save", {settings:changes()}, e.submitter, "保存参数会重启运行中的 MySQL。确定继续吗？", id);
           };
+        } else if (tab === "slow") {
+          const settings = data.settings;
+          const slowForm = form("记录超过阈值的 SQL，保存时会重启运行中的 MySQL。",
+            '<div class="form-item"><label class="radio-line"><input type="checkbox" name="enabled" ' + (settings.enabled ? 'checked' : '') + '> 启用慢查询日志</label></div>' +
+            '<div class="form-item"><label for="mysql-slow-time">查询耗时阈值（秒）</label><input required class="input mono" id="mysql-slow-time" name="threshold" type="number" min="0" max="31536000" step="0.000001" value="' + esc(settings.long_query_time) + '"></div>', "保存日志设置");
+          const log = document.createElement("div");
+          log.className = "settings-section";
+          log.innerHTML = '<div class="settings-section-title">最近的慢查询</div><p class="help mono">' +
+            esc(settings.output.includes("FILE") ? settings.path : settings.output.includes("TABLE") ? "mysql.slow_log" : settings.output) + '</p>' +
+            (data.warning ? '<p class="help">' + esc(data.warning) + '</p>' : '') +
+            '<pre class="am-raw" tabindex="0">' + esc(data.content || "暂无慢查询记录") + '</pre>';
+          view.appendChild(log);
+          dirty = () => slowForm.elements.enabled.checked !== settings.enabled || Number(slowForm.elements.threshold.value) !== Number(settings.long_query_time);
+          slowForm.onsubmit = function(e) {
+            e.preventDefault();
+            if (!dirty()) { toast("日志设置未修改"); return; }
+            save("slow-log-save", {enabled: slowForm.elements.enabled.checked, long_query_time: slowForm.elements.threshold.value},
+              e.submitter, "应用慢查询日志设置会重启运行中的 MySQL。确定继续吗？", id);
+          };
+          const refresh = document.createElement("button");
+          refresh.type = "button";
+          refresh.className = "btn btn-sm btn-plain";
+          refresh.textContent = "刷新日志";
+          refresh.onclick = async () => { if (await confirmDiscard()) openTab("slow"); };
+          log.appendChild(refresh);
         } else {
           view.innerHTML = '<div class="settings-section-title">最近 150 行</div><p class="help mono">' + esc(data.path) +
             '</p><pre class="am-raw">' + esc(data.content || "（空）") + '</pre><button type="button" class="btn btn-plain btn-sm" id="mysql-log-refresh">刷新</button>';
@@ -6015,10 +6232,13 @@ PAGES.databases = {
           finally { b.disabled = false; }
           return;
         }
-        if (action === "delete" && await confirmDlg("删除数据库 <b>" + esc(database) + "</b>？库内数据将丢失，数据库账号会保留。", {danger: true})) {
+        if (action === "delete") {
+          const account = !key.startsWith("postgresql") && conn?.user;
+          const dropAccount = await self.confirmDatabaseDrop(database, account);
+          if (dropAccount === null) return;
           try {
-            await api(base + "/drop-db", {method: "POST", body: {name: database}});
-            toast("数据库已删除");
+            const result = await api(base + "/drop-db", {method: "POST", body: {name: database, drop_account: dropAccount}});
+            toast(result?.warning || "数据库已删除", result?.warning ? "info" : "success", 8000);
             if (self.tab.database === database) {
               self.tab.database = self.tab.view = "";
               qs("#db-mgr", el).innerHTML = "";
@@ -6029,6 +6249,23 @@ PAGES.databases = {
       };
     });
     if (this.tab.view && shown.includes(this.tab.database)) await this.manager(qs("#db-mgr", el), this.tab.view);
+  },
+  confirmDatabaseDrop(database, account) {
+    return new Promise(resolve => {
+      const dialog = openLayer({
+        title: "删除数据库 · " + database,
+        body: '<p>删除后库内数据将丢失。</p>' + (account ?
+          '<label class="radio-line"><input type="checkbox" id="db-drop-account"> 同时删除应用账号 ' + esc(account) + '</label>' :
+          '<p class="help">数据库账号会保留。</p>'),
+        footer: '<button class="btn btn-plain" data-act="cancel">取消</button><button class="btn btn-danger" data-act="delete">确认删除</button>',
+        onClose: () => resolve(null),
+      });
+      qs('[data-act="cancel"]', dialog.el).onclick = dialog.close;
+      qs('[data-act="delete"]', dialog.el).onclick = () => {
+        resolve(!!qs("#db-drop-account", dialog.el)?.checked);
+        dialog.close();
+      };
+    });
   },
   async permissionsDialog(key, database, conn) {
     if (conn && conn.account_host) return this.userGrant(key, conn.user, conn.account_host, database);
@@ -6248,10 +6485,10 @@ PAGES.cron = {
     try { list = (await api("/crons")) || []; }
     catch (e) { qs("#cron-table", el).innerHTML = emptyState("warn", "加载失败", e.message); return; }
     window.__cronList = list;
-    var typeTag = { shell: '<span class="tag tag-primary">脚本</span>', backup: '<span class="tag tag-warning">备份</span>', logrotate: '<span class="tag tag-info">日志切割</span>', dbbackup: '<span class="tag tag-success">数据库备份</span>', trashclean: '<span class="tag tag-purple">回收站清理</span>', panelbackup: '<span class="tag tag-warning">面板备份</span>', containerlog: '<span class="tag tag-info">容器日志</span>', buildcache: '<span class="tag tag-info">构建缓存</span>' };
+    var typeTag = { shell: '<span class="tag tag-primary">脚本</span>', backup: '<span class="tag tag-warning">目录备份</span>', sitebackup: '<span class="tag tag-warning">网站备份</span>', logrotate: '<span class="tag tag-info">日志切割</span>', dbbackup: '<span class="tag tag-success">数据库备份</span>', trashclean: '<span class="tag tag-purple">回收站清理</span>', panelbackup: '<span class="tag tag-warning">面板备份</span>', containerlog: '<span class="tag tag-info">容器日志</span>', buildcache: '<span class="tag tag-info">构建缓存</span>' };
     var html;
     if (!list.length) {
-      html = emptyState("clock", "暂无计划任务", "支持 Shell 脚本、目录备份、网站日志切割三种类型");
+      html = emptyState("clock", "暂无计划任务", "可添加网站备份、数据库备份、日志切割或脚本等任务");
     } else {
       html = '<div class="table-wrap"><table class="table"><thead><tr><th>任务名称</th><th style="width:90px">类型</th><th style="width:130px">执行周期</th><th style="width:170px">上次执行</th><th style="width:80px">结果</th><th style="width:130px">下次执行</th><th style="width:60px">启用</th><th style="width:280px">操作</th></tr></thead><tbody>' +
         list.map(function(r) {
@@ -6300,16 +6537,17 @@ PAGES.cron = {
     });
   },
   /* 创建/编辑计划任务(job 为空 = 创建) */
-  jobDialog(job, el) {
+  jobDialog(job, el, options = {}) {
     var self = this;
-    var isEdit = !!job;
-    job = job || {};
-    var m = modal({
+    var isEdit = !!job?.id;
+    var website = options.site;
+    job = job || (website ? { type: "sitebackup", site_id: website.id, name: "网站备份 · " + website.alias, spec: "0 3 * * *" } : {});
+    var m = (website ? openLayer : modal)({
       title: (isEdit ? "编辑计划任务 · " : "创建计划任务") + (isEdit ? job.name : ""), width: 600,
       body:
         '<div class="form-item required"><label>任务名称</label><input class="input" id="cr-name" value="' + esc(job.name || "") + '" placeholder="如 每日凌晨备份网站"></div>' +
-        '<div class="form-item required"><label>任务类型</label><select class="select" id="cr-type"' + (isEdit ? " disabled" : "") + '>' +
-        '<option value="shell">Shell 脚本</option><option value="backup">目录备份</option><option value="dbbackup">数据库备份</option><option value="logrotate">网站日志切割</option><option value="trashclean">回收站清理</option><option value="panelbackup">面板备份</option><option value="containerlog">容器日志清理</option><option value="buildcache">构建缓存清理</option></select></div>' +
+        '<div class="form-item required"><label>任务类型</label><select class="select" id="cr-type"' + (isEdit || website ? " disabled" : "") + '>' +
+        '<option value="shell">Shell 脚本</option><option value="sitebackup">网站备份</option><option value="backup">目录备份</option><option value="dbbackup">数据库备份</option><option value="logrotate">网站日志切割</option><option value="trashclean">回收站清理</option><option value="panelbackup">面板备份</option><option value="containerlog">容器日志清理</option><option value="buildcache">构建缓存清理</option></select></div>' +
         (isEdit ? '<div class="help" style="margin:6px 0 12px">类型创建后不可修改,如需更换类型请新建任务</div>' : "") +
         '<div class="form-item required"><label>执行周期</label><select class="select" id="cr-cyc" style="max-width:240px">' +
         '<option value="day">每天</option><option value="week">每周</option><option value="month">每月</option>' +
@@ -6322,6 +6560,10 @@ PAGES.cron = {
         '<div class="form-item required"><label>备份保存目录</label><input class="input mono" id="cr-dir" value="' + esc(job.backup_dir || "") + '"></div>' +
         '<div class="form-item"><label>保留份数</label><input class="input" id="cr-keep" type="number" value="' + (job.keep || 5) + '" style="max-width:140px"></div>' +
         '<div class="form-item"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cr-remote" ' + (job.remote ? "checked" : "") + '> 同时上传到远程备份目标（在「备份与清理」中配置）</label></div></div>' +
+        '<div id="cr-sitebackup" style="display:none">' +
+        '<div class="form-item required"><label for="cr-website">备份网站</label><select class="select" id="cr-website" disabled><option value="">请选择网站</option></select></div>' +
+        '<div class="form-item"><label for="cr-site-keep">保留份数</label><input class="input" id="cr-site-keep" type="number" min="1" value="' + (job.keep || 10) + '" style="max-width:140px"></div>' +
+        '<div class="help">手动备份和定时备份会出现在该网站的备份列表中。</div></div>' +
         '<div id="cr-dbbackup" style="display:none">' +
         '<div class="form-item required"><label>数据库类型</label><select class="select" id="cr-dbkey"><option value="mysql">MySQL</option><option value="mariadb">MariaDB</option><option value="postgresql">PostgreSQL</option></select></div>' +
         '<div class="form-item required"><label>库名</label><input class="input mono" id="cr-dbname" value="' + esc(job.db_name || "") + '"></div>' +
@@ -6343,6 +6585,16 @@ PAGES.cron = {
       footer: '<button class="btn btn-plain" data-act="no">取 消</button><button class="btn btn-primary" data-act="yes">' + (isEdit ? "保存修改" : "创 建") + "</button>",
     });
     qs("#cr-type", m.el).value = job.type || "shell";
+    const siteSelect = qs("#cr-website", m.el);
+    if (website) siteSelect.replaceChildren(new Option(website.alias, website.id));
+    else api("/websites").then(sites => {
+      for (const site of sites || []) siteSelect.add(new Option(site.alias, site.id));
+      if (job.site_id && !(sites || []).some(site => site.id === job.site_id)) {
+        siteSelect.add(new Option("原网站已删除", ""));
+      }
+      siteSelect.value = job.site_id || "";
+      siteSelect.disabled = false;
+    }).catch(e => { siteSelect.options[0].text = e.message; });
     var dbKey = qs("#cr-dbkey", m.el);
     if (job.db_key === "mysql-native") dbKey.add(new Option("原生 MySQL", "mysql-native"));
     if (job.db_key === "postgresql-native") dbKey.add(new Option("原生 PostgreSQL", "postgresql-native"));
@@ -6413,6 +6665,7 @@ PAGES.cron = {
       var t = qs("#cr-type", m.el).value;
       qs("#cr-shell", m.el).style.display = t === "shell" ? "" : "none";
       qs("#cr-backup", m.el).style.display = t === "backup" ? "" : "none";
+      qs("#cr-sitebackup", m.el).style.display = t === "sitebackup" ? "" : "none";
       qs("#cr-logrotate", m.el).style.display = t === "logrotate" ? "" : "none";
       qs("#cr-dbbackup", m.el).style.display = t === "dbbackup" ? "" : "none";
       qs("#cr-trashclean", m.el).style.display = t === "trashclean" ? "" : "none";
@@ -6432,9 +6685,11 @@ PAGES.cron = {
         command: qs("#cr-cmd", m.el) ? qs("#cr-cmd", m.el).value : "",
         backup_src: qs("#cr-src", m.el) ? qs("#cr-src", m.el).value.trim() : "",
         backup_dir: qs("#cr-dir", m.el) ? qs("#cr-dir", m.el).value.trim() : "",
+        site_id: t === "sitebackup" ? siteSelect.value : "",
         db_key: qs("#cr-dbkey", m.el) ? qs("#cr-dbkey", m.el).value : "",
         db_name: qs("#cr-dbname", m.el) ? qs("#cr-dbname", m.el).value.trim() : "",
-        keep: (t === "logrotate" ? parseInt(qs("#cr-lr-keep", m.el).value) || 10 :
+        keep: (t === "sitebackup" ? parseInt(qs("#cr-site-keep", m.el).value) || 10 :
+               t === "logrotate" ? parseInt(qs("#cr-lr-keep", m.el).value) || 10 :
                t === "dbbackup" ? parseInt(qs("#cr-db-keep", m.el).value) || 7 :
                t === "trashclean" ? parseInt(qs("#cr-tc-keep", m.el).value) || 30 :
                t === "panelbackup" ? parseInt(qs("#cr-pb-keep", m.el).value) || 10 :
@@ -6445,13 +6700,15 @@ PAGES.cron = {
       if (!body.name) { toast("任务名称不能为空", "error"); return; }
       if (t === "shell" && !body.command.trim()) { toast("脚本命令不能为空", "error"); return; }
       if (t === "backup" && (!body.backup_src || !body.backup_dir)) { toast("请填写备份源与保存目录", "error"); return; }
+      if (t === "sitebackup" && !body.site_id) { toast("请选择备份网站", "error"); return; }
       if (t === "dbbackup" && !body.db_name.trim()) { toast("请填写库名", "error"); return; }
       try {
         if (isEdit) await api("/crons", { method: "PUT", body: body });
         else await api("/crons", { method: "POST", body: body });
         toast(isEdit ? "任务已更新" : "任务已创建");
         m.close();
-        self.render(qs('[data-route="cron"]') || document.createElement("div"));
+        if (options.onSave) options.onSave();
+        else self.render(el);
       } catch (e) { toast(e.message, "error", 6000); }
     };
   },

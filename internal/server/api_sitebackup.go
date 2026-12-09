@@ -1,59 +1,39 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
-	"kunpanel/internal/config"
+	"kunpanel/internal/cronx"
 	"kunpanel/internal/filemgr"
 	"kunpanel/internal/taskx"
 	"kunpanel/internal/util"
 	"kunpanel/internal/websites"
 )
 
-// handleSiteBackup 网站一键备份:打包站点根目录为 tar.gz 下载
+// handleSiteBackup packs the website for download without using the system temporary filesystem.
 func (s *Server) handleSiteBackup(w http.ResponseWriter, r *http.Request) {
-	id, ok := safeID(r.PathValue("id"))
-	if !ok {
-		Fail(w, http.StatusBadRequest, "非法站点 ID")
-		return
-	}
-	site, err := websites.GetSite(id)
+	site, err := websites.GetSite(r.PathValue("id"))
 	if err != nil {
-		Fail(w, http.StatusBadRequest, err.Error())
+		Fail(w, http.StatusNotFound, err.Error())
 		return
 	}
-	root := site.Root
-	if _, err := os.Stat(root); err != nil {
-		Fail(w, http.StatusBadRequest, "站点目录不存在: "+root)
-		return
-	}
-	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("site_backup_%s_%d.tar.gz", site.Alias, time.Now().Unix()))
-	if err := compressToGz(root, tmp); err != nil {
-		Fail(w, http.StatusInternalServerError, "打包失败: "+err.Error())
-		return
-	}
-	defer os.Remove(tmp)
-
-	f, err := os.Open(tmp)
+	file, err := websites.NewSiteArchive(r.Context(), site)
 	if err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer f.Close()
-	fi, _ := f.Stat()
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s_backup.tar.gz", site.Alias))
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", fi.Size()))
-	io.Copy(w, f)
+	defer os.Remove(file.Name())
+	defer file.Close()
+	serveSiteArchive(w, file, site.Alias+"_backup.tar.gz")
 }
 
 // handleFileSearch 递归搜索文件名
@@ -87,276 +67,259 @@ func (s *Server) handleFileSearch(w http.ResponseWriter, r *http.Request) {
 	OK(w, results)
 }
 
-func compressToGz(src, dst string) error {
-	cmd := exec.Command("tar", "-czf", dst, "-C", filepath.Dir(src), filepath.Base(src))
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+func siteBackupID(id string) bool {
+	_, ok := safeID(id)
+	return ok && id != "." && id != ".."
 }
 
-// ---------- 站点备份管理:服务端留存/列表/恢复 ----------
-
-func siteBackupDir(id string) string {
-	return filepath.Join(config.DataDir(), "backups", "sites", id)
+func siteBackupName(name string) bool {
+	return len(name) <= 255 && filepath.IsLocal(name) && !strings.ContainsAny(name, "/\\:\r\n\x00") &&
+		strings.HasSuffix(name, ".tar.gz")
 }
 
-// SiteBackupInfo 站点备份条目
-type SiteBackupInfo struct {
-	File string `json:"file"`
-	Size int64  `json:"size"`
-	Time string `json:"time"`
-}
-
-// handleSiteBackupList 站点备份列表
 func (s *Server) handleSiteBackupList(w http.ResponseWriter, r *http.Request) {
-	id, ok := safeID(r.PathValue("id"))
-	if !ok {
+	id := r.PathValue("id")
+	if !siteBackupID(id) {
 		Fail(w, http.StatusBadRequest, "非法站点 ID")
 		return
 	}
-	dir := siteBackupDir(id)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		OK(w, []SiteBackupInfo{})
-		return
-	}
-	out := []SiteBackupInfo{}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".tar.gz") {
-			continue
+	items, err := websites.ListSiteBackups(id)
+	if err == nil && r.URL.Query().Get("all") == "1" {
+		var groups []os.DirEntry
+		groups, err = os.ReadDir(websites.SiteBackupRoot())
+		if os.IsNotExist(err) {
+			err = nil
 		}
-		fi, err := e.Info()
-		if err != nil {
-			continue
-		}
-		out = append(out, SiteBackupInfo{File: e.Name(), Size: fi.Size(), Time: fi.ModTime().Format("2006-01-02 15:04")})
-	}
-	// 新的在前
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
-	OK(w, out)
-}
-
-// handleSiteBackupCreate 立即备份到服务端(保留最近 10 份)
-func (s *Server) handleSiteBackupCreate(w http.ResponseWriter, r *http.Request) {
-	id, ok := safeID(r.PathValue("id"))
-	if !ok {
-		Fail(w, http.StatusBadRequest, "非法站点 ID")
-		return
-	}
-	site, err := websites.GetSite(id)
-	if err != nil {
-		Fail(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if _, err := os.Stat(site.Root); err != nil {
-		Fail(w, http.StatusBadRequest, "站点目录不存在: "+site.Root)
-		return
-	}
-	dir := siteBackupDir(id)
-	_ = os.MkdirAll(dir, 0o755)
-	name := fmt.Sprintf("%s_%s.tar.gz", site.Alias, time.Now().Format("20060102_150405"))
-	dst := filepath.Join(dir, name)
-	if err := compressToGz(site.Root, dst); err != nil {
-		os.Remove(dst)
-		Fail(w, http.StatusInternalServerError, "备份失败: "+err.Error())
-		return
-	}
-	// 只保留同前缀最近 10 份
-	if entries, e := os.ReadDir(dir); e == nil {
-		var mine []string
-		for _, e := range entries {
-			n := e.Name()
-			if !e.IsDir() && strings.HasPrefix(n, site.Alias+"_") && strings.HasSuffix(n, ".tar.gz") {
-				mine = append(mine, n)
+		for _, group := range groups {
+			if err != nil {
+				break
 			}
+			if !group.IsDir() || group.Name() == id || !siteBackupID(group.Name()) {
+				continue
+			}
+			var list []websites.SiteBackupInfo
+			list, err = websites.ListSiteBackups(group.Name())
+			items = append(items, list...)
 		}
-		sort.Strings(mine)
-		for len(mine) > 10 {
-			os.Remove(filepath.Join(dir, mine[0]))
-			mine = mine[1:]
-		}
+		sort.SliceStable(items, func(i, j int) bool { return items[i].Time > items[j].Time })
 	}
-	OK(w, map[string]string{"file": name})
+	if err != nil {
+		Fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	OK(w, items)
 }
 
-// handleSiteBackupDelete 删除指定备份
-func (s *Server) handleSiteBackupDelete(w http.ResponseWriter, r *http.Request) {
-	id, ok := safeID(r.PathValue("id"))
-	if !ok {
-		Fail(w, http.StatusBadRequest, "非法站点 ID")
+func (s *Server) handleSiteBackupCreate(w http.ResponseWriter, r *http.Request) {
+	site, err := websites.GetSite(r.PathValue("id"))
+	if err != nil {
+		Fail(w, http.StatusNotFound, err.Error())
 		return
 	}
-	file, ok := safeID(r.PathValue("file"))
-	if !ok {
-		Fail(w, http.StatusBadRequest, "非法文件名")
-		return
+	keep := websites.DefaultSiteBackupKeep
+	for _, job := range cronx.List() {
+		if job.Type == "sitebackup" && job.SiteID == site.ID {
+			keep = job.Keep
+			break
+		}
 	}
-	if !strings.HasSuffix(file, ".tar.gz") {
-		Fail(w, http.StatusBadRequest, "非法备份文件")
-		return
-	}
-	if err := os.Remove(filepath.Join(siteBackupDir(id), file)); err != nil {
+	file, err := websites.CreateSiteBackup(r.Context(), site, keep)
+	if err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	OK(w, map[string]string{"file": filepath.Base(file)})
+}
+
+func (s *Server) handleSiteBackupDelete(w http.ResponseWriter, r *http.Request) {
+	id, file := r.PathValue("id"), r.PathValue("file")
+	if !siteBackupID(id) || !siteBackupName(file) {
+		Fail(w, http.StatusBadRequest, "非法站点 ID 或备份文件名")
+		return
+	}
+	if err := os.Remove(filepath.Join(websites.SiteBackupDir(id), file)); err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	OK(w, nil)
 }
 
-// handleSiteBackupRestore 从服务端备份包恢复站点(覆盖式解压)
 func (s *Server) handleSiteBackupRestore(w http.ResponseWriter, r *http.Request) {
-	id, ok := safeID(r.PathValue("id"))
-	if !ok {
-		Fail(w, http.StatusBadRequest, "非法站点 ID")
-		return
-	}
+	id := r.PathValue("id")
 	var req struct {
-		File string `json:"file"`
+		File       string `json:"file"`
+		SourceSite string `json:"source_site"`
+		Unwrap     *bool  `json:"unwrap"`
 	}
-	if err := readJSON(r, &req); err != nil || req.File == "" {
-		Fail(w, http.StatusBadRequest, "参数错误")
+	if err := readJSON(r, &req); err != nil || !siteBackupName(req.File) {
+		Fail(w, http.StatusBadRequest, "非法备份文件名")
 		return
 	}
-	if !strings.HasSuffix(req.File, ".tar.gz") || strings.Contains(req.File, "/") || strings.Contains(req.File, "..") {
-		Fail(w, http.StatusBadRequest, "非法备份文件")
+	if req.SourceSite == "" {
+		req.SourceSite = id
+	}
+	if !siteBackupID(id) || !siteBackupID(req.SourceSite) {
+		Fail(w, http.StatusBadRequest, "非法站点 ID")
 		return
 	}
 	site, err := websites.GetSite(id)
 	if err != nil {
-		Fail(w, http.StatusBadRequest, err.Error())
+		Fail(w, http.StatusNotFound, err.Error())
 		return
 	}
-	src := filepath.Join(siteBackupDir(id), req.File)
-	if _, err := os.Stat(src); err != nil {
-		Fail(w, http.StatusBadRequest, "备份文件不存在")
+	archive, err := util.OpenRegularFile(filepath.Join(websites.SiteBackupDir(req.SourceSite), req.File))
+	if err != nil {
+		Fail(w, http.StatusNotFound, "备份文件无法读取")
 		return
 	}
 	t, err := taskx.M.Start("site-restore-"+id, func(w io.Writer) error {
+		defer archive.Close()
+		fmt.Fprintln(w, "正在解压并校验备份 …")
+		var err error
 		if site.Type == "php" && site.PHPMode == "native" {
-			archive, err := util.OpenRegularFile(src)
-			if err != nil {
-				return err
-			}
-			defer archive.Close()
-			fmt.Fprintln(w, "解压备份并恢复站点文件权限 …")
-			if err := websites.RestoreProjectBackup(site, archive, req.File); err != nil {
-				return fmt.Errorf("站点恢复失败：%w", err)
-			}
-			fmt.Fprintln(w, "站点已恢复")
-			return nil
+			err = websites.RestoreProjectBackup(site, archive, req.File, req.Unwrap)
+		} else {
+			err = restoreSiteFiles(site, archive, req.File, req.Unwrap)
 		}
-		// 原子化恢复:先解压到临时目录并归位,全部成功后才替换原目录。
-		// 旧流程先删原目录再解压,归档损坏会留下空站点(第三轮审计 P1)。
-		tmpExtract := site.Root + ".restore_tmp"
-		_ = os.RemoveAll(tmpExtract)
-		if err := os.MkdirAll(tmpExtract, 0o755); err != nil {
-			return err
+		if err != nil {
+			return fmt.Errorf("站点恢复失败: %w", err)
 		}
-		fmt.Fprintln(w, "解压归档到临时目录 ...")
-		if err := filemgr.Extract(src, tmpExtract); err != nil {
-			os.RemoveAll(tmpExtract)
-			return fmt.Errorf("解压失败(原站点未受影响): %v", err)
-		}
-		// 归位:归档可能带站点目录前缀(compressToGz 以父目录打包)
-		entries, _ := os.ReadDir(tmpExtract)
-		if len(entries) == 1 && entries[0].IsDir() && entries[0].Name() == filepath.Base(site.Root) {
-			inner := filepath.Join(tmpExtract, entries[0].Name())
-			if subs, e := os.ReadDir(inner); e == nil {
-				for _, s2 := range subs {
-					os.Rename(filepath.Join(inner, s2.Name()), filepath.Join(tmpExtract, s2.Name()))
-				}
-			}
-			_ = os.Remove(filepath.Join(tmpExtract, entries[0].Name()))
-		}
-		// 交换:原目录挪到 .restore_old,新内容就位,成功后清理备份
-		oldDir := site.Root + ".restore_old"
-		_ = os.RemoveAll(oldDir)
-		fmt.Fprintln(w, "替换站点目录 ...")
-		if err := os.Rename(site.Root, oldDir); err != nil {
-			os.RemoveAll(tmpExtract)
-			return fmt.Errorf("备份原目录失败: %v", err)
-		}
-		if err := os.Rename(tmpExtract, site.Root); err != nil {
-			_ = os.Rename(oldDir, site.Root) // 回滚
-			return fmt.Errorf("恢复失败(已回滚): %v", err)
-		}
-		_ = os.RemoveAll(oldDir)
-		fmt.Fprintln(w, "✅ 站点已恢复,建议检查网站内容后重新开放")
+		fmt.Fprintln(w, "站点文件已恢复")
 		return nil
 	})
 	if err != nil {
+		_ = archive.Close()
 		Fail(w, http.StatusConflict, err.Error())
 		return
 	}
 	OK(w, map[string]string{"task_id": t.ID})
 }
 
-// handleSiteBackupUpload 上传备份包到服务端留存
+func restoreSiteFiles(site websites.Site, archive *os.File, name string, unwrap *bool) error {
+	rootInfo, err := os.Lstat(site.Root)
+	if err != nil || !rootInfo.IsDir() {
+		return fmt.Errorf("站点根目录不存在或为符号链接")
+	}
+	archiveInfo, err := archive.Stat()
+	if err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(site.Root), ".site-restore-")
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	payload := filepath.Join(stage, "files")
+	if err := os.Mkdir(payload, rootInfo.Mode().Perm()); err != nil {
+		return err
+	}
+	out, err := os.OpenRoot(payload)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if err := filemgr.RestoreStaged(archive, archiveInfo.Size(), name, out); err != nil {
+		return err
+	}
+	content, err := websites.SiteBackupContent(archive, out, site, unwrap)
+	if err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return websites.PublishRestoredSite(site, rootInfo, func() error {
+		previous := filepath.Join(stage, "previous")
+		if err := os.Rename(site.Root, previous); err != nil {
+			return err
+		}
+		if err := os.Rename(filepath.Join(payload, content), site.Root); err != nil {
+			if rollbackErr := os.Rename(previous, site.Root); rollbackErr != nil {
+				cleanup = false
+				return errors.Join(err, fmt.Errorf("原目录保存在 %s: %w", previous, rollbackErr))
+			}
+			return err
+		}
+		return nil
+	})
+}
+
 func (s *Server) handleSiteBackupUpload(w http.ResponseWriter, r *http.Request) {
-	id, ok := safeID(r.PathValue("id"))
-	if !ok {
-		Fail(w, http.StatusBadRequest, "非法站点 ID")
+	site, err := websites.GetSite(r.PathValue("id"))
+	if err != nil {
+		Fail(w, http.StatusNotFound, err.Error())
 		return
 	}
-	site, err := websites.GetSite(id)
+	r.Body = http.MaxBytesReader(w, r.Body, 1024<<20)
+	multipart, err := r.MultipartReader()
 	if err != nil {
-		Fail(w, http.StatusBadRequest, err.Error())
+		Fail(w, http.StatusBadRequest, "无效的上传表单")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 512<<20)
-	f, fh, err := r.FormFile("file")
-	if err != nil {
+	part, err := multipart.NextPart()
+	if err != nil || part.FormName() != "file" {
 		Fail(w, http.StatusBadRequest, "未选择备份文件")
 		return
 	}
-	defer f.Close()
-	if !strings.HasSuffix(strings.ToLower(fh.Filename), ".tar.gz") && !strings.HasSuffix(strings.ToLower(fh.Filename), ".tgz") {
-		Fail(w, http.StatusBadRequest, "仅支持 .tar.gz 备份包")
+	name := strings.ToLower(part.FileName())
+	if !strings.HasSuffix(name, ".tar.gz") && !strings.HasSuffix(name, ".tgz") {
+		Fail(w, http.StatusBadRequest, "仅支持 .tar.gz 或 .tgz 备份包")
 		return
 	}
-	dir := siteBackupDir(id)
-	_ = os.MkdirAll(dir, 0o755)
-	dst := filepath.Join(dir, fmt.Sprintf("%s_%s", site.Alias, time.Now().Format("20060102_150405"))+".tar.gz")
-	out, err := os.Create(dst)
+	dir := websites.SiteBackupDir(site.ID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		Fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out, err := os.CreateTemp(dir, ".upload-*")
 	if err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if _, err := io.Copy(out, f); err != nil {
-		out.Close()
-		os.Remove(dst)
-		Fail(w, http.StatusInternalServerError, "保存失败: "+err.Error())
+	defer os.Remove(out.Name())
+	_, copyErr := io.Copy(out, part)
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		Fail(w, http.StatusBadRequest, "备份上传失败: "+err.Error())
 		return
 	}
-	out.Close()
-	OK(w, map[string]string{"file": filepath.Base(dst)})
+	file := fmt.Sprintf("%s_%s-%s.tar.gz", site.Alias, time.Now().Format("20060102_150405"), filepath.Base(out.Name())[1:])
+	if err := os.Rename(out.Name(), filepath.Join(dir, file)); err != nil {
+		Fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	OK(w, map[string]string{"file": file})
 }
 
-// handleSiteBackupDownloadStored 下载服务端留存的备份
 func (s *Server) handleSiteBackupDownloadStored(w http.ResponseWriter, r *http.Request) {
-	id, ok := safeID(r.PathValue("id"))
-	if !ok {
-		Fail(w, http.StatusBadRequest, "非法站点 ID")
+	id, file := r.PathValue("id"), r.PathValue("file")
+	if !siteBackupID(id) || !siteBackupName(file) {
+		Fail(w, http.StatusBadRequest, "非法站点 ID 或备份文件名")
 		return
 	}
-	file, ok := safeID(r.PathValue("file"))
-	if !ok || !strings.HasSuffix(file, ".tar.gz") {
-		Fail(w, http.StatusBadRequest, "非法备份文件")
-		return
-	}
-	p := filepath.Join(siteBackupDir(id), file)
-	f, err := os.Open(p)
+	f, err := util.OpenRegularFile(filepath.Join(websites.SiteBackupDir(id), file))
 	if err != nil {
 		Fail(w, http.StatusNotFound, "备份不存在")
 		return
 	}
 	defer f.Close()
-	fi, _ := f.Stat()
+	serveSiteArchive(w, f, file)
+}
+
+func serveSiteArchive(w http.ResponseWriter, f *os.File, name string) {
+	info, err := f.Stat()
+	if err != nil {
+		Fail(w, http.StatusInternalServerError, "读取备份失败")
+		return
+	}
 	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(file)))
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", fi.Size()))
-	io.Copy(w, f)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(name)))
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size()))
+	_, _ = io.Copy(w, f)
 }

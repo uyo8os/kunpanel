@@ -4,7 +4,6 @@ package websites
 
 import (
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +13,7 @@ import (
 	"kunpanel/internal/filemgr"
 )
 
-func RestoreProjectBackup(site Site, archive *os.File, filename string) error {
+func RestoreProjectBackup(site Site, archive *os.File, filename string, unwrap *bool) error {
 	p, err := openProjectFiles(site)
 	if err != nil {
 		return err
@@ -45,15 +44,12 @@ func RestoreProjectBackup(site Site, archive *os.File, filename string) error {
 	if err := filemgr.RestoreStaged(archive, info.Size(), filename, files); err != nil {
 		return err
 	}
-	entries, err := fs.ReadDir(files.FS(), ".")
+	leaf := filepath.Base(site.Root)
+	content, err := SiteBackupContent(archive, files, site, unwrap)
 	if err != nil {
 		return err
 	}
-	leaf := filepath.Base(site.Root)
-	from := "payload"
-	if len(entries) == 1 && entries[0].Name() == leaf && entries[0].IsDir() {
-		from = filepath.Join(from, leaf)
-	}
+	from := filepath.Join("payload", content)
 	if err := chownProjectTree(files, p.worker); err != nil {
 		return err
 	}
@@ -62,7 +58,7 @@ func RestoreProjectBackup(site Site, archive *os.File, filename string) error {
 		if err != nil || !actual.IsDir() || !os.SameFile(p.info, actual) {
 			return fmt.Errorf("站点目录已变化或为符号链接，请检查后重试")
 		}
-		if err := checkRestoreMounts(site.Root); err != nil {
+		if err := checkSharedRestoreRoot(site); err != nil {
 			return err
 		}
 		return publishProjectEntry(stage, from, parent, leaf, unix.RENAME_EXCHANGE)

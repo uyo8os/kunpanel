@@ -17,19 +17,34 @@ import (
 
 // CertInfo 证书元信息
 type CertInfo struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Domains    string `json:"domains"`
-	Expire     string `json:"expire"` // 2006-01-02
-	Days       int    `json:"days"`   // 距到期天数,-1 表示永久(自签默认长期)
-	SelfSigned bool   `json:"self_signed"`
-	Acme       bool   `json:"acme"`               // Let's Encrypt 签发,支持自动续期
-	Staging    bool   `json:"staging,omitempty"`  // ACME 测试环境
-	SiteID     string `json:"site_id,omitempty"`  // 签发来源站点(续期时定位挑战目录)
-	VMethod    string `json:"v_method,omitempty"` // ACME 验证方式:http / dns
-	VAlias     string `json:"v_alias,omitempty"`  // DNS 别名域名(CNAME 委托目标)
-	Profile    string `json:"profile,omitempty"`  // ACME 证书档案:shortlived = LE 短期证书(约 6 天;IP 证书仅此档案)
-	Created    string `json:"created"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Domains           string `json:"domains"`
+	Expire            string `json:"expire"` // 2006-01-02
+	ExpiresAt         string `json:"expires_at,omitempty"`
+	Days              int    `json:"days"` // 距到期天数,-1 表示永久(自签默认长期)
+	SelfSigned        bool   `json:"self_signed"`
+	Acme              bool   `json:"acme"` // Let's Encrypt 签发,支持自动续期
+	Provider          string `json:"provider,omitempty"`
+	Staging           bool   `json:"staging,omitempty"`  // ACME 测试环境
+	SiteID            string `json:"site_id,omitempty"`  // 签发来源站点(续期时定位挑战目录)
+	VMethod           string `json:"v_method,omitempty"` // ACME 验证方式:http / dns
+	VAlias            string `json:"v_alias,omitempty"`  // DNS 别名域名(CNAME 委托目标)
+	Profile           string `json:"profile,omitempty"`  // ACME 证书档案:shortlived = LE 短期证书(约 6 天;IP 证书仅此档案)
+	Created           string `json:"created"`
+	LastRenewalAt     string `json:"last_renewal_at,omitempty"`
+	LastRenewalStatus string `json:"last_renewal_status,omitempty"`
+	LastRenewalError  string `json:"last_renewal_error,omitempty"`
+}
+
+func (c CertInfo) remainingDays(now time.Time) int {
+	if exact, err := time.Parse(time.RFC3339, c.ExpiresAt); err == nil {
+		return int(math.Ceil(exact.Sub(now).Hours() / 24))
+	}
+	if date, err := time.ParseInLocation("2006-01-02", c.Expire, now.Location()); err == nil {
+		return int(math.Ceil(date.Sub(now).Hours() / 24))
+	}
+	return c.Days
 }
 
 // renewDueDays 续期/临期判定阈值:普通证书 30 天;shortlived 短期证书按半衰期
@@ -60,6 +75,7 @@ func ListCerts() []CertInfo {
 		return []CertInfo{}
 	}
 	var out []CertInfo
+	now := time.Now()
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -70,6 +86,7 @@ func ListCerts() []CertInfo {
 		}
 		var c CertInfo
 		if json.Unmarshal(b, &c) == nil && c.ID != "" {
+			c.Days = c.remainingDays(now)
 			out = append(out, c)
 		}
 	}
@@ -195,6 +212,8 @@ func SelfSignCert(domain string, days int) (CertInfo, error) {
 
 // DeleteCert 删除证书(被站点绑定时拒绝)
 func DeleteCert(id string) error {
+	renewMu.Lock()
+	defer renewMu.Unlock()
 	mu.Lock()
 	load()
 	inUse := ""
@@ -238,11 +257,7 @@ func StartCertWatch(stop <-chan struct{}, notify func(msg string)) {
 		lastAlertDate := ""
 		check := func() {
 			for _, c := range ListCerts() {
-				// 剩余天数按当前到期日实时计算(Days 仅签发时写入,不随时间流逝更新)
 				days := c.Days
-				if t, e := time.Parse("2006-01-02", c.Expire); e == nil {
-					days = int(math.Ceil(time.Until(t).Hours() / 24))
-				}
 				if c.Expire == "" || days > 30 {
 					continue
 				}

@@ -113,6 +113,70 @@ func (s *Server) nativePHPRuntimeAction(w http.ResponseWriter, r *http.Request, 
 	}
 	minor := inst.Params["Minor"]
 	switch action {
+	case "php-tuning":
+		limits, err := nativephp.Limits(minor)
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		pool, err := nativephp.Pool(minor)
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var nginxLimit string
+		if fields, err := nativeNginxPerformance(); err == nil {
+			for _, field := range fields {
+				if field.Name == "client_max_body_size" {
+					nginxLimit = field.Value
+					if nginxLimit == "" {
+						nginxLimit = field.Placeholder
+					}
+					break
+				}
+			}
+		}
+		OK(w, map[string]any{"limits": limits, "pool": pool, "nginx_limit": nginxLimit})
+	case "php-limits-save":
+		var req nativephp.RuntimeLimits
+		if err := readJSON(r, &req); err != nil {
+			Fail(w, http.StatusBadRequest, "PHP 限制参数无效")
+			return
+		}
+		restarted, err := nativephp.SetLimits(minor, req)
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		OK(w, map[string]bool{"restarted": restarted})
+	case "php-pool-save":
+		var req nativephp.PoolSettings
+		if err := readJSON(r, &req); err != nil {
+			Fail(w, http.StatusBadRequest, "PHP-FPM 进程参数无效")
+			return
+		}
+		restarted, err := nativephp.SetPool(minor, req)
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		OK(w, map[string]bool{"restarted": restarted})
+	case "php-error-log":
+		w.Header().Set("Cache-Control", "no-store")
+		path := nativephp.ErrorLogPath(minor)
+		var content string
+		file, err := util.OpenRegularFile(path)
+		if err == nil {
+			defer file.Close()
+			content, err = logFileTail(file, 200)
+		} else if os.IsNotExist(err) {
+			err = nil
+		}
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		OK(w, map[string]string{"path": path, "content": content})
 	case "php-disabled-functions-get":
 		names, err := nativephp.DisabledFunctions(minor)
 		if err != nil {

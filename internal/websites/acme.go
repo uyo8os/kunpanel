@@ -5,15 +5,16 @@
 package websites
 
 import (
-	"sync"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-acme/lego/v4/certcrypto"
@@ -96,19 +98,21 @@ func (u *acmeUser) GetPrivateKey() crypto.PrivateKey        { return u.key }
 
 // ACMEAccount 账户持久化结构
 type ACMEAccount struct {
-	Email        string          `json:"email"`
-	Provider     string          `json:"provider"`
-	Directory    string          `json:"directory"`
-	KeyPEM       string          `json:"key_pem"`
+	Email        string                 `json:"email"`
+	Provider     string                 `json:"provider"`
+	Directory    string                 `json:"directory"`
+	KeyPEM       string                 `json:"key_pem"`
 	Registration *registration.Resource `json:"registration,omitempty"`
-	EABKeyID     string          `json:"eab_key_id,omitempty"`
-	EABHMAC      string          `json:"eab_hmac,omitempty"`
+	EABKeyID     string                 `json:"eab_key_id,omitempty"`
+	EABHMAC      string                 `json:"eab_hmac,omitempty"`
 }
 
 func acmeAccountPath() string { return filepath.Join(sslDir(), "acme_account.json") }
 
+var acmeAccountMu sync.Mutex
+
 func loadACMEAccount() *ACMEAccount {
-	a := &ACMEAccount{Provider: "letsencrypt"}
+	a := &ACMEAccount{}
 	b, err := os.ReadFile(acmeAccountPath())
 	if err == nil {
 		_ = json.Unmarshal(b, a)
@@ -123,12 +127,62 @@ func loadACMEAccount() *ACMEAccount {
 }
 
 func saveACMEAccount(a *ACMEAccount) error {
-	_ = os.MkdirAll(sslDir(), 0o755)
+	return writeACMEAccount(acmeAccountPath(), a)
+}
+
+func writeACMEAccount(path string, a *ACMEAccount) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(a, "", "  ")
 	if err != nil {
 		return err
 	}
-	return util.AtomicWrite(acmeAccountPath(), b, 0o600)
+	return util.AtomicWrite(path, b, 0o600)
+}
+
+func acmeProviderAccountPath(provider string) string {
+	return filepath.Join(sslDir(), "acme-accounts", provider+".json")
+}
+
+func acmeProviderAccount(current *ACMEAccount, provider string) (*ACMEAccount, error) {
+	if _, ok := acmeProviders[provider]; !ok {
+		return nil, fmt.Errorf("不支持的证书服务商: %s", provider)
+	}
+	if current.Provider == provider {
+		return current, nil
+	}
+	path := acmeProviderAccountPath(provider)
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return &ACMEAccount{Provider: provider, Directory: providerDir(provider), Email: current.Email}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var account ACMEAccount
+	if err := json.Unmarshal(data, &account); err != nil || account.Provider != provider {
+		return nil, fmt.Errorf("%s 的 ACME 账户记录无效", providerName(provider))
+	}
+	return &account, nil
+}
+
+func saveClientAccount(account *ACMEAccount, previous ACMEAccount) error {
+	acmeAccountMu.Lock()
+	defer acmeAccountMu.Unlock()
+	current := loadACMEAccount()
+	latest, err := acmeProviderAccount(current, account.Provider)
+	if err != nil {
+		return err
+	}
+	if latest.Email != previous.Email || latest.EABKeyID != previous.EABKeyID || latest.EABHMAC != previous.EABHMAC ||
+		latest.KeyPEM != previous.KeyPEM {
+		return fmt.Errorf("ACME 账户设置在操作期间已修改，请重试")
+	}
+	if current.Provider == account.Provider {
+		return saveACMEAccount(account)
+	}
+	return writeACMEAccount(acmeProviderAccountPath(account.Provider), account)
 }
 
 // GetACMEConfig 返回账户配置(隐藏私钥;HMAC 掩码)
@@ -223,7 +277,7 @@ func SetACMEConfigEx(email, provider, eabKeyID, eabHMAC string) error {
 		// 兼容旧版前端/缓存页面把显示名(如 "Let's Encrypt")当 key 传来的情况
 		for k, p2 := range acmeProviders {
 			if strings.EqualFold(p2.Name, provider) {
-				provider, ok = k, true
+				provider, p, ok = k, p2, true
 				break
 			}
 		}
@@ -231,7 +285,13 @@ func SetACMEConfigEx(email, provider, eabKeyID, eabHMAC string) error {
 	if !ok {
 		return fmt.Errorf("不支持的证书服务商: %s", provider)
 	}
-	a0 := loadACMEAccount()
+	acmeAccountMu.Lock()
+	defer acmeAccountMu.Unlock()
+	current := loadACMEAccount()
+	a0, err := acmeProviderAccount(current, provider)
+	if err != nil {
+		return err
+	}
 	// ZeroSSL:填邮箱即可自动注册——EAB 由 ZeroSSL 公开接口按邮箱自动获取
 	// (acme.sh 同款)。注意签发接口会带「KeyID + 空 HMAC」调用本函数(HMAC
 	// 掩码不回传),必须先用已存凭据补齐,否则会把 HMAC 覆盖成空、注册变成
@@ -286,27 +346,32 @@ func SetACMEConfigEx(email, provider, eabKeyID, eabHMAC string) error {
 	if dirChanged || keyIDChanged {
 		a.Registration = nil // 换 CA/凭据:重新注册
 	}
+	if current.Provider != provider {
+		if _, known := acmeProviders[current.Provider]; known {
+			if err := writeACMEAccount(acmeProviderAccountPath(current.Provider), current); err != nil {
+				return err
+			}
+		}
+	}
 	return saveACMEAccount(a)
 }
 
 // acmeClientFor 构造 lego 客户端(自动注册/恢复账户)
 func acmeClientFor(provider string, w io.Writer) (*lego.Client, *acmeUser, error) {
-	return acmeClientForStaged(provider, false, w)
-}
-
-// acmeClientForStaged stagingOverride=true 时本次使用 LE staging 目录,
-// 但不改动已保存的账户目录(生产账户继续用于正常签发)
-func acmeClientForStaged(provider string, stagingOverride bool, w io.Writer) (*lego.Client, *acmeUser, error) {
 	dir := providerDir(provider)
-	if stagingOverride && !providerStaging(provider) {
-		dir = acmeDirStaging
+	acmeAccountMu.Lock()
+	a, err := acmeProviderAccount(loadACMEAccount(), provider)
+	acmeAccountMu.Unlock()
+	if err != nil {
+		return nil, nil, err
 	}
-	a := loadACMEAccount()
-	if a.Provider != provider {
-		a.Provider = provider
-		a.Directory = dir
+	if acmeProviders[provider].NeedEAB && a.Registration == nil && (a.EABKeyID == "" || a.EABHMAC == "") {
+		return nil, nil, fmt.Errorf("请在证书设置中补齐 %s 的账户凭据", providerName(provider))
 	}
+	previous := *a
+	a.Directory = dir
 	if a.KeyPEM == "" {
+		a.Registration = nil
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return nil, nil, err
@@ -316,9 +381,10 @@ func acmeClientForStaged(provider string, stagingOverride bool, w io.Writer) (*l
 			return nil, nil, err
 		}
 		a.KeyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
-		if err := saveACMEAccount(a); err != nil {
+		if err := saveClientAccount(a, previous); err != nil {
 			return nil, nil, err
 		}
+		previous = *a
 	}
 	blk, _ := pem.Decode([]byte(a.KeyPEM))
 	if blk == nil {
@@ -331,9 +397,14 @@ func acmeClientForStaged(provider string, stagingOverride bool, w io.Writer) (*l
 	// Registration 必须在 NewClient 前设置:lego core 构造时一次性固化 KID,
 	// 之后设置无效(恢复账户场景会导致所有请求缺 kid 而 400)
 	u := &acmeUser{Email: a.Email, key: key, Registration: a.Registration}
-	// staging 覆盖签发:生产账户的 KID 在 staging 无效(报 No embedded JWK),
-	// 必须清空走独立注册
-	if stagingOverride {
+	if u.Registration != nil {
+		remote, remoteErr := url.Parse(u.Registration.URI)
+		directory, directoryErr := url.Parse(dir)
+		if remoteErr != nil || directoryErr != nil || remote.Host != directory.Host || remote.Host == "" {
+			u.Registration = nil
+		}
+	}
+	if previous.Directory != "" && previous.Directory != dir {
 		u.Registration = nil
 	}
 	cfg := lego.NewConfig(u)
@@ -347,17 +418,15 @@ func acmeClientForStaged(provider string, stagingOverride bool, w io.Writer) (*l
 	}); err != nil {
 		return nil, nil, fmt.Errorf("初始化 ACME 客户端失败: %v%s", err, caHint(provider, err))
 	}
-	// 注册信息一致性:registration URI 必须属于当前 CA(存量脏数据自动作废重注册)
-	regOK := a.Registration != nil && a.Registration.URI != "" && !stagingOverride
-	if regOK {
-		if ru, err := url.Parse(a.Registration.URI); err == nil {
-			if du, err2 := url.Parse(dir); err2 == nil {
-				regOK = ru.Host == du.Host
-			}
-		}
-	}
-	if !regOK {
+	if u.Registration == nil {
 		fmt.Fprintf(w, ">> 向 %s 注册账户...\n", providerName(provider))
+		if provider == "zerossl" && (a.EABKeyID == "" || a.EABHMAC == "") {
+			kid, mac, err := fetchZeroSSLEAB(a.Email, 20*time.Second)
+			if err != nil {
+				return nil, nil, fmt.Errorf("获取 ZeroSSL EAB 凭据失败: %w", err)
+			}
+			a.EABKeyID, a.EABHMAC = kid, mac
+		}
 		if a.EABKeyID != "" && a.EABHMAC != "" {
 			hmacKey, err := base64.RawURLEncoding.DecodeString(a.EABHMAC)
 			if err != nil {
@@ -392,13 +461,9 @@ func acmeClientForStaged(provider string, stagingOverride bool, w io.Writer) (*l
 			u.Registration = reg
 		}
 		a.Registration = u.Registration
-		if !stagingOverride {
-			if err := saveACMEAccount(a); err != nil {
-				return nil, nil, err
-			}
+		if err := saveClientAccount(a, previous); err != nil {
+			return nil, nil, err
 		}
-	} else {
-		u.Registration = a.Registration
 	}
 	return client, u, nil
 }
@@ -424,8 +489,11 @@ func (p *httpFileProvider) Present(domain, token, keyAuth string) error {
 }
 
 func (p *httpFileProvider) CleanUp(domain, token, keyAuth string) error {
-	_ = os.RemoveAll(filepath.Join(p.site.Root, ".well-known"))
-	return nil
+	err := os.Remove(filepath.Join(acmeChallengeDir(p.site), token))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
 
 // manualDNSProvider DNS-01:输出 TXT 记录 → 轮询生效(present 阻塞等待用户操作)。
@@ -697,12 +765,13 @@ func IssueCertForSite(siteID string, opts AcmeIssueOpts, w io.Writer) (string, e
 		fmt.Fprintf(w, ">> 已组合泛域名,实际申请: %s\n", strings.Join(domains, " "))
 	}
 	prov := loadACMEAccount().Provider
-	staging := opts.Staging || providerStaging(prov)
-	// staging 覆盖:账户目录仍是生产时,本次签发强制走 staging 目录
-	stagingOverride := staging && !providerStaging(prov)
+	if opts.Staging {
+		prov = "letsencrypt_test"
+	}
+	staging := providerStaging(prov)
 	fmt.Fprintf(w, ">> 为 %s 申请 %s 证书(%s / %s 验证)...\n", strings.Join(domains, " "), providerName(prov), stageName(staging), map[string]string{"http": "HTTP 文件", "dns": "DNS", "dnsapi": "DNS API"}[method])
 
-	client, _, err := acmeClientForStaged(prov, stagingOverride, w)
+	client, _, err := acmeClientFor(prov, w)
 	if err != nil {
 		return "", err
 	}
@@ -815,10 +884,10 @@ func IssueCertForSite(siteID string, opts AcmeIssueOpts, w io.Writer) (string, e
 				return "", fmt.Errorf("签发失败: 域名 %s 的 DNS 未托管在该服务商。两种解决:①把该域名的 DNS 托管/迁移到 %s;②保持现有 DNS 不变,在主域 DNS 添加 CNAME 后,在「DNS 别名记录」填写别名再重试", domains[0], dnsName)
 			case strings.Contains(es, "6003") || strings.Contains(es, "Invalid request headers") || strings.Contains(es, "InvalidAccessKeyId") || strings.Contains(es, "Unauthorized") || strings.Contains(es, "authentication") || strings.Contains(es, "401") || strings.Contains(es, "403"):
 				clip := es
-	if len(clip) > 200 {
-		clip = clip[:200]
-	}
-	return "", fmt.Errorf("签发失败: DNS 服务商 API 凭据无效或权限不足(%s)", clip)
+				if len(clip) > 200 {
+					clip = clip[:200]
+				}
+				return "", fmt.Errorf("签发失败: DNS 服务商 API 凭据无效或权限不足(%s)", clip)
 			}
 			return "", fmt.Errorf("签发失败: %v%s(请检查 DNS API 凭据与域名归属)", err, caHint(prov, err))
 		}
@@ -847,9 +916,14 @@ func IssueCertForSite(siteID string, opts AcmeIssueOpts, w io.Writer) (string, e
 	info := CertInfo{
 		ID: certID, Name: domains[0] + "(" + providerName(prov) + ")", Domains: strings.Join(domains, " "),
 		Expire: expire, Days: days, SelfSigned: false,
-		Acme: true, SiteID: siteID, Staging: staging,
+		Acme: true, SiteID: siteID, Staging: staging, Provider: prov,
 		VMethod: method, VAlias: vAliasOut, Profile: profile,
 		Created: time.Now().Format("2006-01-02 15:04:05"),
+	}
+	if block, _ := pem.Decode(res.Certificate); block != nil {
+		if parsed, err := x509.ParseCertificate(block.Bytes); err == nil {
+			info.ExpiresAt = parsed.NotAfter.Format(time.RFC3339)
+		}
 	}
 	if profile != "" {
 		fmt.Fprintf(w, ">> shortlived 档案:有效期约 %d 天,到期前 3 天自动续期\n", days)
@@ -865,8 +939,23 @@ func IssueCertForSite(siteID string, opts AcmeIssueOpts, w io.Writer) (string, e
 	return certID, nil
 }
 
-// renewCertInPlace 原位续期:按证书的验证方式重新验证并替换证书内容
-func renewCertInPlace(id string, w io.Writer) error {
+func certificateProvider(info CertInfo) string {
+	if info.Staging {
+		return "letsencrypt_test"
+	}
+	if info.Provider != "" {
+		return info.Provider
+	}
+	for key, provider := range acmeProviders {
+		if strings.HasSuffix(info.Name, "("+provider.Name+")") {
+			return key
+		}
+	}
+	return "letsencrypt"
+}
+
+// renewCertInPlace uses the certificate's original CA and records each attempt.
+func renewCertInPlace(id string, w io.Writer) (renewErr error) {
 	info, ok := GetCert(id)
 	if !ok {
 		return fmt.Errorf("证书不存在")
@@ -874,6 +963,19 @@ func renewCertInPlace(id string, w io.Writer) error {
 	if !info.Acme {
 		return fmt.Errorf("非 ACME 证书不支持自动续期")
 	}
+	info.Provider = certificateProvider(info)
+	info.LastRenewalAt = time.Now().Format("2006-01-02 15:04:05")
+	defer func() {
+		info.LastRenewalStatus, info.LastRenewalError = "success", ""
+		if renewErr != nil {
+			detail := []rune(renewErr.Error())
+			info.LastRenewalStatus = "failed"
+			info.LastRenewalError = string(detail[:min(len(detail), 500)])
+		}
+		if err := saveCertMeta(info); err != nil {
+			renewErr = errors.Join(renewErr, fmt.Errorf("保存证书续期状态失败: %w", err))
+		}
+	}()
 	domains := strings.Fields(info.Domains)
 	if len(domains) == 0 {
 		return fmt.Errorf("证书没有域名信息")
@@ -889,9 +991,10 @@ func renewCertInPlace(id string, w io.Writer) error {
 			site = s0
 		}
 	}
-	prov := loadACMEAccount().Provider
-	client, user, err := acmeClientFor(prov, w)
-	_ = user
+	if method == "http" && site.ID == "" {
+		return fmt.Errorf("原站点已删除，无法完成 HTTP 验证，请在新站点重新申请证书")
+	}
+	client, _, err := acmeClientFor(info.Provider, w)
 	if err != nil {
 		return err
 	}
@@ -907,9 +1010,6 @@ func renewCertInPlace(id string, w io.Writer) error {
 		client.Challenge.SetDNS01Provider(prov,
 			dns01.AddRecursiveNameservers([]string{"8.8.8.8:53", "1.1.1.1:53"}))
 	} else {
-		if site.ID == "" {
-			return fmt.Errorf("原站点已删除,无法续期(请删除该证书后重新申请)")
-		}
 		client.Challenge.SetHTTP01Provider(&httpFileProvider{site: &site})
 	}
 	// lego Renew:从现有证书/私钥文件构造 Resource 并重签。存有 CSR 的证书
@@ -919,6 +1019,9 @@ func renewCertInPlace(id string, w io.Writer) error {
 		Certificate: certCrtBytes(id),
 		PrivateKey:  certKeyBytes(id),
 		CSR:         certCSRBytes(id),
+	}
+	if len(certRes.Certificate) == 0 || len(certRes.PrivateKey) == 0 {
+		return fmt.Errorf("现有证书或私钥无法读取")
 	}
 	var res *certificate.Resource
 	err = caRetry(w, func() error {
@@ -942,20 +1045,29 @@ func renewCertInPlace(id string, w io.Writer) error {
 	if len(res.PrivateKey) == 0 {
 		res.PrivateKey = certRes.PrivateKey
 	}
+	pair, err := tls.X509KeyPair(res.Certificate, res.PrivateKey)
+	if err != nil || pair.Leaf == nil {
+		return fmt.Errorf("续签证书与私钥校验失败: %v", err)
+	}
+	rollback := func(cause error) error {
+		return errors.Join(cause, util.AtomicWrite(certCrtPath(id), certRes.Certificate, 0o644),
+			util.AtomicWrite(certKeyPath(id), certRes.PrivateKey, 0o600))
+	}
 	if err := util.AtomicWrite(certCrtPath(id), res.Certificate, 0o644); err != nil {
 		return err
 	}
 	if err := util.AtomicWrite(certKeyPath(id), res.PrivateKey, 0o600); err != nil {
-		return err
+		return rollback(err)
 	}
-	expire, days := parseCertPEM(res.Certificate)
-	info.Expire, info.Days = expire, days
+	if err := Reload(); err != nil {
+		return rollback(fmt.Errorf("新证书重载失败: %w", err))
+	}
+	info.Expire = pair.Leaf.NotAfter.Format("2006-01-02")
+	info.ExpiresAt = pair.Leaf.NotAfter.Format(time.RFC3339)
+	info.Days = info.remainingDays(time.Now())
 	info.Created = time.Now().Format("2006-01-02 15:04:05")
-	if err := saveCertMeta(info); err != nil {
-		return err
-	}
-	fmt.Fprintf(w, ">> 续期完成,新有效期至 %s(%d 天)\n", expire, days)
-	return Reload()
+	fmt.Fprintf(w, ">> 续期完成,新有效期至 %s(%d 天)\n", info.Expire, info.Days)
+	return nil
 }
 
 // StartACMERenew 证书巡检自动续期;DNS 证书仅提醒手动续
@@ -997,8 +1109,8 @@ func StartACMERenew(stop <-chan struct{}, notify func(msg string)) {
 					if notify != nil {
 						if err != nil {
 							notify(fmt.Sprintf("【证书续期失败】%s: %v", cert.Domains, err))
-						} else {
-							notify(fmt.Sprintf("【证书已自动续期】%s 新有效期至 %s", cert.Domains, cert.Expire))
+						} else if renewed, ok := GetCert(cert.ID); ok {
+							notify(fmt.Sprintf("【证书已自动续期】%s 新有效期至 %s", renewed.Domains, renewed.Expire))
 						}
 					}
 				}()

@@ -410,6 +410,78 @@ func RemoveApplicationEntity(key, database, username, host string) error {
 	return removeApplicationEntity(key, database, username, host)
 }
 
+// RemoveDatabase optionally disposes of a panel-created MySQL account whose
+// privileges are limited to this database. siteID pins the association on site deletion.
+func RemoveDatabase(key, database, siteID string, dropAccount bool) (string, error) {
+	connectionMu.Lock()
+	defer connectionMu.Unlock()
+	var account storedConnection
+	if siteID != "" || dropAccount {
+		inst, _, err := connectionInstance(key)
+		if err != nil {
+			return "", err
+		}
+		records, err := readConnections()
+		if err != nil {
+			return "", err
+		}
+		var found bool
+		account, found = records[recordKey(inst, database)]
+		if !found || siteID != "" && account.SiteID != siteID {
+			return "", fmt.Errorf("数据库的应用账号或网站关联已改变，请重新确认")
+		}
+		if dropAccount {
+			if err := checkDedicatedMySQLAccount(key, database, account); err != nil {
+				return "", err
+			}
+		}
+	}
+	if err := removeApplicationEntity(key, database, "", ""); err != nil {
+		return "", err
+	}
+	if dropAccount {
+		if err := DropUser(key, account.User, account.Host); err != nil {
+			return "数据库已删除，未能删除应用账号 " + account.User + "：" + err.Error(), nil
+		}
+	}
+	return "", nil
+}
+
+func checkDedicatedMySQLAccount(key, database string, account storedConnection) error {
+	scope, err := exactMySQLScope(key, database)
+	if err != nil {
+		return err
+	}
+	grants, err := ShowGrants(key, account.User, account.Host)
+	if err != nil {
+		return fmt.Errorf("无法确认应用账号的授权范围: %w", err)
+	}
+	if !dedicatedMySQLGrants(grants, scope) {
+		return fmt.Errorf("应用账号仍有其他授权，请保留该账号或先在用户管理中调整其权限")
+	}
+	return nil
+}
+
+func dedicatedMySQLGrants(grants, scope string) bool {
+	seen := false
+	for line := range strings.SplitSeq(grants, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "Grants for ") {
+			continue
+		}
+		seen = true
+		line = strings.ReplaceAll(line, `\\`, `\`)
+		if strings.HasPrefix(line, "GRANT USAGE ON *.* TO ") && !strings.Contains(line, "WITH GRANT OPTION") {
+			continue
+		}
+		_, target, found := strings.Cut(line, " ON ")
+		if !strings.HasPrefix(line, "GRANT ") || !found || !strings.HasPrefix(target, scope+" TO ") {
+			return false
+		}
+	}
+	return seen
+}
+
 // ReleaseSiteDatabase changes only a connection still owned by the specified site.
 func ReleaseSiteDatabase(key, database, siteID string, drop bool) error {
 	connectionMu.Lock()
