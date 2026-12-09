@@ -8126,6 +8126,10 @@ PAGES.files = {
     const root = project.root.replace(/\/+$/, "");
     return path === root || path.startsWith(root + "/") ? project : null;
   },
+  fileMutation(path, action) {
+    const project = this.projectForPath(path);
+    return (project ? "/websites/" + encodeURIComponent(project.id) : "") + "/files/" + action;
+  },
   syncFileLocation(path) {
     this.siteProject = this.projectForPath(path);
     const query = new URLSearchParams({ path });
@@ -8181,7 +8185,7 @@ PAGES.files = {
 
     /* ----- 工具栏 ----- */
     var inSearch = this.searchMode !== "";
-    var html = (project ? '<p class="help" style="margin-bottom:10px">' + esc(project.alias) + ' · 上传与解压属主 <code>' + esc(project.user) + '</code></p>' : '') + '<div class="fm-toolbar">' +
+    var html = (project ? '<p class="help" style="margin-bottom:10px">' + esc(project.alias) + ' · 新建、上传和解压使用 <code>' + esc(project.user) + '</code></p>' : '') + '<div class="fm-toolbar">' +
       '<button class="btn btn-sm btn-plain" id="fm-home" title="回到根目录">' + I("home") + "</button>" +
       '<input class="fm-path-input mono" id="fm-path-input" value="' + esc(self.cwd || "/") + '" spellcheck="false" title="可直接编辑路径后回车跳转">' +
       '<button class="btn btn-sm btn-plain" id="fm-up" title="上级目录">' + I("chevronLeft") + "</button>" +
@@ -8326,14 +8330,16 @@ PAGES.files = {
     if (nf) nf.onclick = async function() {
       var r = await promptDlg("新建文件", [{ key: "name", label: "文件名", required: true, placeholder: "如 index.html" }]);
       if (!r) return;
-      try { await api("/files/save", { method: "POST", body: { path: self.cwd + "/" + r.name, content: "" } }); toast("文件已创建"); refresh(); }
+      var target = self.cwd + "/" + r.name;
+      try { await api(self.fileMutation(target, "save"), { method: "POST", body: { path: target, content: "" } }); toast("文件已创建"); refresh(); }
       catch (e) { toast(e.message, "error"); }
     };
     var nd = qs("#fm-newdir", el);
     if (nd) nd.onclick = async function() {
       var r = await promptDlg("新建目录", [{ key: "name", label: "目录名", required: true }]);
       if (!r) return;
-      try { await api("/files/mkdir", { method: "POST", body: { path: self.cwd + "/" + r.name } }); toast("目录已创建"); refresh(); }
+      var target = self.cwd + "/" + r.name;
+      try { await api(self.fileMutation(target, "mkdir"), { method: "POST", body: { path: target } }); toast("目录已创建"); refresh(); }
       catch (e) { toast(e.message, "error"); }
     };
     // 上传(按钮选文件 + 拖拽,共用 uploadFiles)
@@ -8476,9 +8482,7 @@ PAGES.files = {
       var doExtract = async function(p) {
         toast("解压中...", "info");
         try {
-          const scope = self.projectForPath(p);
-          const endpoint = scope ? "/websites/" + encodeURIComponent(scope.id) + "/files/extract" : "/files/extract";
-          var r = await api(endpoint, { method: "POST", timeout: 0, body: { src: p } });
+          var r = await api(self.fileMutation(p, "extract"), { method: "POST", timeout: 0, body: { src: p } });
           toast("已解压到 " + (r.dest || "目标目录"));
           refresh();
         } catch (e) { toast(e.message, "error"); }
@@ -8549,8 +8553,7 @@ PAGES.files = {
     if (!files.length) return;
     if (this.uploadDialogOpen) { toast("请先完成当前上传", "info"); return; }
     const dir = this.cwd;
-    const project = this.projectForPath(dir);
-    const uploadEndpoint = project ? "/websites/" + encodeURIComponent(project.id) + "/files/upload" : "/files/upload";
+    const uploadEndpoint = this.fileMutation(dir, "upload");
     const entries = Array.from(files, file => ({file, state: "queued", fraction: 0}));
     const totalBytes = entries.reduce((sum, entry) => sum + entry.file.size, 0);
     const labels = {
@@ -8766,6 +8769,8 @@ PAGES.files = {
   },
   async editFile(path, btn) {
     var self = this;
+    const saveEndpoint = this.fileMutation(path, "save");
+    const restoreEndpoint = this.fileMutation(path, "history/restore");
     // 防重复点击:大文件拉取+渲染需要数秒,期间重复点击只会叠加弹窗
     if (self._fmEditing) { toast("文件正在打开中,请稍候...", "info"); return; }
     self._fmEditing = true;
@@ -8823,7 +8828,7 @@ PAGES.files = {
       var sb = qs('[data-act="save"]', m.el);
       if (sb) { sb.disabled = true; sb.innerHTML = "保存中..."; }
       try {
-        await api("/files/save", { method: "POST", body: { path: path, content: getValue() }, timeout: 0 });
+        await api(saveEndpoint, { method: "POST", body: { path: path, content: getValue() }, timeout: 0 });
         toast("已保存(旧版本已存入历史)");
         if (useCM && window.__cme) window.__cme.markClean();
       } catch (e) { toast(e.message, "error", 6000); }
@@ -8893,7 +8898,7 @@ PAGES.files = {
       var fd2 = qs("#cme-find", m.el);
       if (fd2) fd2.onclick = function() { cm.execCommand("findPersistent"); };
       var histBtn = qs("#cme-history", m.el);
-      if (histBtn) histBtn.onclick = function() { self.historyDialog(path, cm); };
+      if (histBtn) histBtn.onclick = function() { self.historyDialog(path, cm, restoreEndpoint); };
     }
     var saveBtn = qs('[data-act="save"]', m.el);
     if (saveBtn) saveBtn.onclick = doSave;
@@ -8902,7 +8907,7 @@ PAGES.files = {
     restoreBtn();
   },
   /* 历史版本列表 / 查看 / 恢复 */
-  async historyDialog(path, cm) {
+  async historyDialog(path, cm, restoreEndpoint = this.fileMutation(path, "history/restore")) {
     var items = [];
     try { items = (await api("/files/history?path=" + encodeURIComponent(path))) || []; }
     catch (e) { toast(e.message, "error"); return; }
@@ -8934,7 +8939,7 @@ PAGES.files = {
         var ts = b.getAttribute("data-hrestore");
         if (!(await confirmDlg("确定恢复到该版本吗?当前内容会先自动存入历史。"))) return;
         try {
-          await api("/files/history/restore", { method: "POST", body: { path: path, ts: ts } });
+          await api(restoreEndpoint, { method: "POST", body: { path: path, ts: ts } });
           toast("已恢复");
           m.close();
           if (cm) {

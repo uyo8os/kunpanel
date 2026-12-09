@@ -84,8 +84,23 @@ func Read(path string) (string, error) {
 }
 
 func Write(path, content string) error {
-	// 原子写:编辑器保存中途崩溃不会截断用户文件
-	return util.AtomicWriteString(path, content, 0o644)
+	return writeEditorFile(path, []byte(content))
+}
+
+func writeEditorFile(path string, data []byte) error {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return util.AtomicWrite(path, data, 0o644)
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("请选择要修改的普通文件")
+	}
+	return util.AtomicWritePrepared(path, data, info.Mode().Perm(), func(file *os.File) error {
+		return util.CopyFileOwner(file, info)
+	})
 }
 
 func Mkdir(path string) error {

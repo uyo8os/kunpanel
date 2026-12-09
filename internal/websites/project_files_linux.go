@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"kunpanel/internal/filemgr"
+	"kunpanel/internal/util"
 )
 
 type siteProjectFiles struct {
@@ -102,7 +103,7 @@ func privateProjectStage(parent *os.Root) (*os.Root, func(), error) {
 	}, nil
 }
 
-func publishProjectEntry(stage *os.Root, from string, dest *os.Root, to string, noReplace bool) error {
+func publishProjectEntry(stage *os.Root, from string, dest *os.Root, to string, flags uint) error {
 	sourceDir, err := stage.Open(".")
 	if err != nil {
 		return err
@@ -113,8 +114,8 @@ func publishProjectEntry(stage *os.Root, from string, dest *os.Root, to string, 
 		return err
 	}
 	defer destDir.Close()
-	if noReplace {
-		err = unix.Renameat2(int(sourceDir.Fd()), from, int(destDir.Fd()), to, unix.RENAME_NOREPLACE)
+	if flags != 0 {
+		err = unix.Renameat2(int(sourceDir.Fd()), from, int(destDir.Fd()), to, flags)
 	} else {
 		err = unix.Renameat(int(sourceDir.Fd()), from, int(destDir.Fd()), to)
 	}
@@ -131,11 +132,23 @@ func (p *siteProjectFiles) publishFile(stage, dest *os.Root, relativeDir, name s
 		if previousErr != nil || currentErr != nil || !os.SameFile(previous, current) {
 			return fmt.Errorf("目标目录在操作期间发生变化，请重试")
 		}
-		return publishProjectEntry(stage, "payload", dest, name, noReplace)
+		var flags uint
+		if noReplace {
+			flags = unix.RENAME_NOREPLACE
+		}
+		return publishProjectEntry(stage, "payload", dest, name, flags)
 	})
 }
 
 func UploadProjectFile(site Site, directory, name string, contents io.Reader) error {
+	return writeProjectFile(site, directory, name, contents, false)
+}
+
+func SaveProjectFile(site Site, path string, contents io.Reader) error {
+	return writeProjectFile(site, filepath.Dir(path), filepath.Base(path), contents, true)
+}
+
+func writeProjectFile(site Site, directory, name string, contents io.Reader, editing bool) error {
 	if name == "." || !filepath.IsLocal(name) || strings.ContainsAny(name, "/\\\x00") {
 		return fmt.Errorf("文件名无效")
 	}
@@ -154,11 +167,27 @@ func UploadProjectFile(site Site, directory, name string, contents io.Reader) er
 	}
 	defer dest.Close()
 	mode := os.FileMode(0o644)
+	var existing os.FileInfo
 	if original, err := dest.Lstat(name); err == nil {
 		if !original.Mode().IsRegular() {
 			return fmt.Errorf("上传目标不是普通文件：%s", name)
 		}
-		mode = original.Mode().Perm() | 0o600
+		mode = original.Mode().Perm()
+		if editing {
+			previous, err := dest.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+			if err != nil {
+				return err
+			}
+			defer previous.Close()
+			info, err := previous.Stat()
+			if err != nil || !os.SameFile(original, info) {
+				return fmt.Errorf("文件在操作期间发生变化，请重试")
+			}
+			existing = info
+			filemgr.SnapshotFile(filepath.Join(directory, name), previous)
+		} else {
+			mode |= 0o600
+		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -173,15 +202,72 @@ func UploadProjectFile(site Site, directory, name string, contents io.Reader) er
 	}
 	_, err = io.Copy(file, contents)
 	if err == nil {
-		err = file.Chown(p.worker.uid, p.worker.gid)
+		if existing != nil {
+			err = util.CopyFileOwner(file, existing)
+		} else {
+			err = file.Chown(p.worker.uid, p.worker.gid)
+		}
 	}
 	if err == nil {
 		err = file.Chmod(mode)
+	}
+	if err == nil && editing {
+		err = file.Sync()
 	}
 	if err := errors.Join(err, file.Close()); err != nil {
 		return err
 	}
 	return p.publishFile(stage, dest, rel, name, false)
+}
+
+func MkdirProject(site Site, path string) error {
+	p, err := openProjectFiles(site)
+	if err != nil {
+		return err
+	}
+	defer p.root.Close()
+	rel, err := p.relative(path)
+	if err != nil {
+		return err
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	parent := "."
+	for i, part := range parts {
+		candidate := filepath.Join(parent, part)
+		info, err := p.root.Stat(candidate)
+		if os.IsNotExist(err) {
+			dest, err := p.root.OpenRoot(parent)
+			if err != nil {
+				return err
+			}
+			defer dest.Close()
+			stage, cleanup, err := privateProjectStage(dest)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+			if err := stage.MkdirAll(filepath.Join("payload", filepath.Join(parts[i+1:]...)), 0o755); err != nil {
+				return err
+			}
+			tree, err := stage.OpenRoot("payload")
+			if err != nil {
+				return err
+			}
+			defer tree.Close()
+			if err := chownProjectTree(tree, p.worker); err != nil {
+				return err
+			}
+			return p.publishFile(stage, dest, parent, part, true)
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("路径不是目录：%s", candidate)
+		}
+		parent = candidate
+	}
+	return nil
 }
 
 func ExtractProjectFile(site Site, source, target string) error {

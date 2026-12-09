@@ -15,6 +15,7 @@ import (
 	"kunpanel/internal/config"
 	"kunpanel/internal/filemgr"
 	"kunpanel/internal/taskx"
+	"kunpanel/internal/util"
 	"kunpanel/internal/websites"
 )
 
@@ -234,6 +235,19 @@ func (s *Server) handleSiteBackupRestore(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	t, err := taskx.M.Start("site-restore-"+id, func(w io.Writer) error {
+		if site.Type == "php" && site.PHPMode == "native" {
+			archive, err := util.OpenRegularFile(src)
+			if err != nil {
+				return err
+			}
+			defer archive.Close()
+			fmt.Fprintln(w, "解压备份并恢复站点文件权限 …")
+			if err := websites.RestoreProjectBackup(site, archive, req.File); err != nil {
+				return fmt.Errorf("站点恢复失败：%w", err)
+			}
+			fmt.Fprintln(w, "站点已恢复")
+			return nil
+		}
 		// 原子化恢复:先解压到临时目录并归位,全部成功后才替换原目录。
 		// 旧流程先删原目录再解压,归档损坏会留下空站点(第三轮审计 P1)。
 		tmpExtract := site.Root + ".restore_tmp"

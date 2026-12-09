@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -84,9 +85,18 @@ func (s *Server) handleFileSave(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	// 保存前留存历史版本(宝塔式,可在编辑器中回滚)
-	filemgr.Snapshot(req.Path)
-	if err := filemgr.Write(req.Path, req.Content); err != nil {
+	var err error
+	if r.PathValue("id") != "" {
+		site, ok := siteFromRequest(w, r)
+		if !ok {
+			return
+		}
+		err = websites.SaveProjectFile(site, req.Path, strings.NewReader(req.Content))
+	} else {
+		filemgr.Snapshot(req.Path)
+		err = filemgr.Write(req.Path, req.Content)
+	}
+	if err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -129,7 +139,21 @@ func (s *Server) handleFileHistoryRestore(w http.ResponseWriter, r *http.Request
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if err := filemgr.RestoreHistory(req.Path, req.TS); err != nil {
+	var err error
+	if r.PathValue("id") != "" {
+		site, ok := siteFromRequest(w, r)
+		if !ok {
+			return
+		}
+		var data []byte
+		data, err = filemgr.HistoryContent(req.Path, req.TS)
+		if err == nil {
+			err = websites.SaveProjectFile(site, req.Path, bytes.NewReader(data))
+		}
+	} else {
+		err = filemgr.RestoreHistory(req.Path, req.TS)
+	}
+	if err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -142,7 +166,17 @@ func (s *Server) handleFileMkdir(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if err := filemgr.Mkdir(req.Path); err != nil {
+	var err error
+	if r.PathValue("id") != "" {
+		site, ok := siteFromRequest(w, r)
+		if !ok {
+			return
+		}
+		err = websites.MkdirProject(site, req.Path)
+	} else {
+		err = filemgr.Mkdir(req.Path)
+	}
+	if err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}

@@ -1,9 +1,87 @@
 package nativenginx
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
+
+func TestSiteProtectionPreservesConfigurationAndACME(t *testing.T) {
+	const active = `# existing configuration
+server {
+    listen 443 ssl;
+    include /etc/nginx/custom.conf;
+    location ^~ /.well-known/acme-challenge/ { root /srv/app; }
+    location /images/ { alias /srv/assets/; }
+}
+server { listen 81; server_name sub.example.test; }
+`
+	updated, err := ProtectSiteFiles(active)
+	if err != nil || strings.Count(updated, SiteFileProtection()) != 2 || !strings.Contains(updated, "    include /etc/nginx/custom.conf;") || !strings.Contains(updated, "location ^~ /.well-known/acme-challenge/") {
+		t.Fatalf("unexpected protected configuration: %v\n%s", err, updated)
+	}
+	repeated, err := ProtectSiteFiles(updated)
+	if err != nil || repeated != updated {
+		t.Fatalf("second application changed the configuration: %v\n%s", err, repeated)
+	}
+	for path, want := range map[string]string{
+		"/.env": "404", "/app/.env.local": "404", "/app/.git/HEAD": "404", "/dump.sql.gz": "404", "/.user.ini": "404",
+		"/config/application-test.yaml": "404", "/runtime/logs": "404", "/README.md": "404",
+		"/.well-known/acme-challenge/bundle.tar.gz": "403", "/.well-known/upload.php": "403",
+		"/.well-known/acme-challenge/example_token-81": "", "/index.php": "", "/download/app.zip": "", "/assets/cover.jpg": "",
+	} {
+		got := ""
+		for _, rule := range siteProtectionRules {
+			if regexp.MustCompile("(?i)" + rule.pattern).MatchString(path) {
+				got = rule.status
+				break
+			}
+		}
+		if got != want {
+			t.Errorf("%s matched %q, want %q", path, got, want)
+		}
+	}
+}
+
+func TestApplySiteSettingsUpdatesDomainsPortsAndPHP(t *testing.T) {
+	const generated = `server {
+    listen 82;
+    listen 443 ssl;
+    server_name example.test www.example.test;
+    access_log /logs/example.access.log;
+    error_log /logs/example.error.log;
+    location ~ \.php$ { fastcgi_pass "unix:/run/php/8.4.sock"; }
+}
+server {
+    listen 82;
+    server_name sub.example.test;
+    location ~ \.php$ { fastcgi_pass "unix:/run/php/8.4.sock"; }
+}
+`
+	updated := strings.ReplaceAll(generated, "listen 82;", "listen 81;")
+	updated = strings.Replace(updated, "example.test www.example.test", "example.net www.example.net", 1)
+	updated = strings.ReplaceAll(updated, "/logs/example.", "/logs/example-net.")
+	updated = strings.ReplaceAll(updated, "8.4.sock", "8.5.sock")
+	active := strings.Replace(generated, "server_name example.test www.example.test;", "server_name www.example.test example.test; # keep this", 1)
+	active = strings.Replace(active, "    access_log /logs/example.access.log;", "    access_log /logs/example.access.log custom_fmt;\n    location /custom/ { alias /data/custom/; }", 1)
+	active = strings.Replace(active, "/logs/example.error.log", "/logs/custom.error.log", 1)
+	got, err := ApplySiteSettings(active, generated, updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"listen 81;", "listen 443 ssl;", "server_name example.net www.example.net; # keep this", "alias /data/custom/;", "/logs/example-net.access.log custom_fmt", "/logs/custom.error.log", `fastcgi_pass "unix:/run/php/8.5.sock";`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in:\n%s", want, got)
+		}
+	}
+	if strings.Count(got, "listen 81;") != 2 || strings.Count(got, "8.5.sock") != 2 {
+		t.Fatalf("subdomain was not updated:\n%s", got)
+	}
+	conflict := strings.Replace(active, "8.4.sock", "handwritten.sock", 1)
+	if _, err := ApplySiteSettings(conflict, generated, updated); err == nil || !strings.Contains(err.Error(), "fastcgi_pass") {
+		t.Fatalf("expected a PHP binding conflict, got %v", err)
+	}
+}
 
 func TestApplySiteSettingsPreservesHandwrittenConfig(t *testing.T) {
 	const before = `server {

@@ -1,9 +1,9 @@
 package app
 
 import (
-	"io"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -20,6 +20,7 @@ import (
 
 	"kunpanel/internal/config"
 	"kunpanel/internal/cronx"
+	"kunpanel/internal/dockerx"
 	"kunpanel/internal/fwmgmt"
 	"kunpanel/internal/monhist"
 	"kunpanel/internal/nativephp"
@@ -31,7 +32,6 @@ import (
 	"kunpanel/internal/system"
 	"kunpanel/internal/upmon"
 	"kunpanel/internal/util"
-	"kunpanel/internal/dockerx"
 	"kunpanel/internal/websites"
 )
 
@@ -41,7 +41,6 @@ type Options struct {
 	ConfigFile string // 预留:自定义配置路径
 	WebFS      fs.FS
 }
-
 
 // Run 面板主入口:加载配置 -> 启动调度器 -> 监听 HTTP
 // recoverPanic 在 goroutine 中捕获 panic(防止单个后台任务崩溃导致整个面板退出)
@@ -79,6 +78,9 @@ func Run(o Options) error {
 
 	// 插件系统(注入网站模块 WAF 钩子)
 	plugins.Init()
+	if err := websites.EnsureNativeSiteProtection(); err != nil {
+		log.Printf("[网站敏感文件保护] %v", err)
+	}
 
 	// 监控告警循环
 	// 系统状态后台采样(dashboard 轮询读缓存,不再阻塞)

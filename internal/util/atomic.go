@@ -8,6 +8,11 @@ import (
 // AtomicWrite 原子写文件:先写同目录临时文件,fsync 落盘后 rename 替换。
 // 进程崩溃/断电不会留下截断的半截文件(配置损坏会导致面板无法启动)。
 func AtomicWrite(path string, data []byte, perm os.FileMode) error {
+	return AtomicWritePrepared(path, data, perm, nil)
+}
+
+// AtomicWritePrepared allows the caller to set metadata before publishing the file.
+func AtomicWritePrepared(path string, data []byte, perm os.FileMode, prepare func(*os.File) error) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".atomic-*")
 	if err != nil {
@@ -23,14 +28,21 @@ func AtomicWrite(path string, data []byte, perm os.FileMode) error {
 		tmp.Close()
 		return err
 	}
+	if prepare != nil {
+		if err := prepare(tmp); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, perm); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {

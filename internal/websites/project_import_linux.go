@@ -74,7 +74,7 @@ func importEmptyProject(site Site, fill func(*siteProjectFiles, *os.Root, *os.Ro
 		}
 		// A directory rename can only replace an empty directory. If a file
 		// was uploaded during staging, the kernel leaves the site intact.
-		return publishProjectEntry(stage, from, parent, leaf, false)
+		return publishProjectEntry(stage, from, parent, leaf, 0)
 	})
 }
 

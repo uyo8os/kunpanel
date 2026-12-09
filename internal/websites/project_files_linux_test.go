@@ -14,8 +14,144 @@ import (
 	"syscall"
 	"testing"
 
+	"kunpanel/internal/appstore"
+	"kunpanel/internal/filemgr"
+	"kunpanel/internal/nativenginx"
 	"kunpanel/internal/nativephp"
 )
+
+func TestSiteBasicChangesAndReloadRollbackPreserveConfig(t *testing.T) {
+	site, _ := testProjectSite(t)
+	site.Domain, site.Alias, site.Port, site.Enabled = "before.test", "before.test", 80, true
+	data, err := json.Marshal([]Site{site})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(storeFile(), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appstore.RegisterNativePHP("8.4", "8.4.10"); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateNginxCache()
+	t.Cleanup(InvalidateNginxCache)
+	binary := ManagedNginxBinary()
+	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(confDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	confPath := filepath.Join(confDir(), site.ID+".conf")
+	t.Setenv("TEST_SITE_CONF", confPath)
+	const fakeNginx = "#!/bin/sh\nif grep -q 'server_name rejected.test' \"$TEST_SITE_CONF\"; then echo rejected; exit 1; fi\nexit 0\n"
+	if err := os.WriteFile(binary, []byte(fakeNginx), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := renderSiteConf(site, ReloadMode{Mode: "host", Target: binary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const custom = "    location /custom/ { alias /srv/assets/; } # keep comments\n"
+	conf = strings.Replace(conf, "    server_name before.test;\n", "    server_name before.test;\n"+custom, 1)
+	legacy := strings.Replace(conf, nativenginx.SiteFileProtection(), "", 1)
+	if err := os.WriteFile(confPath, []byte(legacy), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureNativeSiteProtection(); err != nil {
+		t.Fatal(err)
+	}
+	if migrated, err := os.ReadFile(confPath); err != nil || string(migrated) != conf {
+		t.Fatalf("backfill changed more than the protection rules: %v", err)
+	}
+	if err := UpdateDomains(site.ID, "after.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSiteDetails(site.ID, "", "remark", 81, "", "php84"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := os.ReadFile(confPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"server_name after.test;", "listen 81;", nativephp.Socket("8.4"), custom} {
+		if !strings.Contains(string(updated), want) {
+			t.Fatalf("missing %s in %s", want, updated)
+		}
+	}
+	if err := UpdateDomains(site.ID, "rejected.test"); err == nil || !strings.Contains(err.Error(), "rejected") {
+		t.Fatalf("expected rejected configuration: %v", err)
+	}
+	if current, err := os.ReadFile(confPath); err != nil || !bytes.Equal(current, updated) {
+		t.Fatalf("rollback did not preserve exact configuration: %v", err)
+	}
+	if current, err := GetSite(site.ID); err != nil || current.Domain != "after.test" || current.Port != 81 || current.PhpKey != "php84" {
+		t.Fatalf("rollback changed persisted site: %+v, %v", current, err)
+	}
+}
+
+func TestProjectEditorAndBackupKeepPermissions(t *testing.T) {
+	site, worker := testProjectSite(t)
+	public := filepath.Join(site.Root, "public")
+	private := filepath.Join(public, "draft")
+	if err := MkdirProject(site, private); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{public, private} {
+		assertProjectOwner(t, dir, worker)
+	}
+	file := filepath.Join(private, "settings.ini")
+	if err := SaveProjectFile(site, file, strings.NewReader("initial")); err != nil {
+		t.Fatal(err)
+	}
+	assertProjectOwner(t, file, worker)
+	if err := os.Chmod(file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(private, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := filemgr.Write(file, "global update"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveProjectFile(site, file, strings.NewReader("site update")); err != nil {
+		t.Fatal(err)
+	}
+	assertProjectOwner(t, file, worker)
+	if info, err := os.Stat(file); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("editor changed the file mode: %v, %v", info, err)
+	}
+	versions := filemgr.History(file)
+	if len(versions) == 0 {
+		t.Fatal("site edit did not save history")
+	}
+	if err := filemgr.RestoreHistory(file, versions[0].TS); err != nil {
+		t.Fatal(err)
+	}
+	assertProjectOwner(t, file, worker)
+	backup := filepath.Join(t.TempDir(), "project.tar.gz")
+	if err := filemgr.Compress(backup, []string{site.Root}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := os.Open(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	if err := RestoreProjectBackup(site, archive, backup); err != nil {
+		t.Fatal(err)
+	}
+	assertProjectOwner(t, site.Root, worker)
+	for path, mode := range map[string]os.FileMode{private: 0o700, file: 0o600} {
+		assertProjectOwner(t, path, worker)
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != mode {
+			t.Fatalf("restore changed the mode of %s: %v, %v", path, info, err)
+		}
+	}
+}
 
 func testProjectSite(t *testing.T) (Site, phpWorkerIdentity) {
 	t.Helper()

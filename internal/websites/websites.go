@@ -513,52 +513,34 @@ echo '</body></html>';
 
 // UpdateDomains 修改站点域名(域名管理)
 func UpdateDomains(id, domain string) error {
-	mu.Lock()
-	load()
-	domain = strings.TrimSpace(strings.Join(strings.Fields(domain), " "))
+	domain = strings.Join(strings.Fields(domain), " ")
 	if err := validateDomains(domain); err != nil {
-		mu.Unlock()
 		return err
 	}
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			site = &list[i]
-			break
-		}
-	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
-	}
-	// 跨站点冲突检测:同端口下域名不能与其他站点重复
-	newDomains := map[string]bool{}
-	for _, d := range strings.Fields(domain) {
-		newDomains[strings.ToLower(d)] = true
+	_, err := updateSiteSettings(id, func(site *Site) error {
+		site.Domain = domain
+		site.Alias = strings.Fields(domain)[0]
+		return checkSiteDomainConflict(*site)
+	})
+	return err
+}
+
+func checkSiteDomainConflict(site Site) error {
+	domains := make(map[string]bool)
+	for _, domain := range strings.Fields(site.Domain) {
+		domains[strings.ToLower(domain)] = true
 	}
 	for _, other := range list {
-		if other.ID == id || other.Port != site.Port {
+		if other.ID == site.ID || other.Port != site.Port {
 			continue
 		}
-		for _, d := range strings.Fields(other.Domain) {
-			if newDomains[strings.ToLower(d)] {
-				mu.Unlock()
-				return fmt.Errorf("域名 %s 已被站点 %s(端口 %d)占用", d, other.Alias, other.Port)
+		for _, domain := range strings.Fields(other.Domain) {
+			if domains[strings.ToLower(domain)] {
+				return fmt.Errorf("域名 %s 已被站点 %s（端口 %d）占用", domain, other.Alias, other.Port)
 			}
 		}
 	}
-	site.Domain = domain
-	site.Alias = strings.Fields(domain)[0]
-	if err := save(); err != nil {
-		mu.Unlock()
-		return err
-	}
-	cp := *site
-	mu.Unlock()
-	if err := writeConf(&cp); err != nil {
-		return err
-	}
-	return Reload()
+	return nil
 }
 
 // GetSiteConf 读取站点 nginx 配置原文
@@ -577,8 +559,15 @@ func GetSiteConf(id string) (string, error) {
 func SaveSiteConf(id, content string) error {
 	mu.Lock()
 	defer mu.Unlock()
-	if _, err := getSiteLocked(id); err != nil {
+	site, err := getSiteLocked(id)
+	if err != nil {
 		return err
+	}
+	if DetectNginx().Target == ManagedNginxBinary() && site.Type != "proxy" {
+		content, err = nativenginx.ProtectSiteFiles(content)
+		if err != nil {
+			return err
+		}
 	}
 	path := filepath.Join(confDir(), id+".conf")
 	old, _ := os.ReadFile(path)
@@ -834,51 +823,35 @@ func UpdateSite(id, proxyTo, remark string, port int) error {
 
 // UpdateSiteEx 同 UpdateSite,额外支持自定义发送域名 Host(空 = 默认 $http_host)
 func UpdateSiteEx(id, proxyTo, remark string, port int, proxyHost string) error {
-	mu.Lock()
-	load()
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			site = &list[i]
-			break
-		}
-	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
-	}
+	return UpdateSiteDetails(id, proxyTo, remark, port, proxyHost, "")
+}
+
+// UpdateSiteDetails applies all fields of the basic settings form as one change.
+func UpdateSiteDetails(id, proxyTo, remark string, port int, proxyHost, phpKey string) error {
 	if port <= 0 {
 		port = 80
 	}
 	if port > 65535 {
-		mu.Unlock()
 		return fmt.Errorf("端口超出范围")
 	}
-	if site.Type == "proxy" && strings.TrimSpace(proxyTo) == "" {
-		mu.Unlock()
-		return fmt.Errorf("代理目标不能为空")
-	}
-	// 换端口时防重复
-	for _, s := range list {
-		if s.ID != id && s.Domain == site.Domain && s.Port == port {
-			mu.Unlock()
-			return fmt.Errorf("端口 %d 已被站点 %s 使用", port, s.Alias)
+	_, err := updateSiteSettings(id, func(site *Site) error {
+		if site.Type == "proxy" && strings.TrimSpace(proxyTo) == "" {
+			return fmt.Errorf("代理目标不能为空")
 		}
-	}
-	site.ProxyTo = strings.TrimSpace(proxyTo)
-	site.Remark = remark
-	site.Port = port
-	site.ProxyHost = SanitizeProxyHost(proxyHost)
-	if err := save(); err != nil {
-		mu.Unlock()
-		return err
-	}
-	cp := *site // 解锁后写 conf 用副本
-	mu.Unlock()
-	if err := writeConf(&cp); err != nil {
-		return err
-	}
-	return Reload()
+		if site.Type != "php" || strings.TrimSpace(proxyTo) != "" {
+			site.ProxyTo = strings.TrimSpace(proxyTo)
+		}
+		site.Remark, site.Port = remark, port
+		site.ProxyHost = SanitizeProxyHost(proxyHost)
+		if err := checkSiteDomainConflict(*site); err != nil {
+			return err
+		}
+		if phpKey != "" {
+			return setSitePHPVersion(site, phpKey)
+		}
+		return nil
+	})
+	return err
 }
 
 // proxyHostHeader 反代/PHP 站点发往上游的 Host 头:自定义值优先,默认 $http_host
@@ -1385,6 +1358,9 @@ server {
 }
 `, s.Domain, challengeLoc))
 	}
+	if mode.Target == ManagedNginxBinary() && site.Type != "proxy" {
+		return nativenginx.ProtectSiteFiles(b.String())
+	}
 	return b.String(), nil
 }
 
@@ -1672,69 +1648,26 @@ func SetRewrite(id, content string) error {
 	return nil
 }
 
-// UpdateSitePhp 切换 PHP 站点使用的 PHP 实例(多版本):更新 PhpKey、重写 conf 并重载
+// UpdateSitePhp switches the PHP binding and updates the corresponding vhost directives.
 func UpdateSitePhp(id, phpKey string) error {
-	phpKey = normalizePHPKey(phpKey)
-	mu.Lock()
-	defer mu.Unlock()
-	load()
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			site = &list[i]
-			break
-		}
-	}
-	if site == nil {
-		return fmt.Errorf("站点不存在")
-	}
+	_, err := updateSiteSettings(id, func(site *Site) error { return setSitePHPVersion(site, phpKey) })
+	return err
+}
+
+func setSitePHPVersion(site *Site, key string) error {
 	if site.Type != "php" {
 		return fmt.Errorf("仅 PHP 站点支持切换 PHP 版本")
 	}
-	if site.PhpKey == phpKey {
-		return nil // 无变化
+	key = normalizePHPKey(key)
+	if site.PhpKey == key {
+		return nil
 	}
-	old, next := *site, *site
-	if err := bindSitePHP(&next, phpKey); err != nil {
+	old := *site
+	if err := bindSitePHP(site, key); err != nil {
 		return err
 	}
-	if next.PHPMode != "native" {
-		if err := checkSiteHasNoQueues(old); err != nil {
-			return err
-		}
-	}
-	path := filepath.Join(confDir(), id+".conf")
-	previous, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	*site = next
-	if err := save(); err != nil {
-		*site = old
-		return err
-	}
-	restore := func(cause error) error {
-		*site = old
-		err := save()
-		if previous != nil {
-			err = errors.Join(err, util.AtomicWrite(path, previous, 0o644))
-		} else if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
-			err = errors.Join(err, removeErr)
-		}
-		return errors.Join(cause, err, Reload())
-	}
-	// 切换 PHP 实例后,自定义根目录要挂到新实例的容器(kun-<phpKey>)
-	ensureSitePHPMount(&next, io.Discard)
-	if err := writeConf(&next); err != nil {
-		return restore(err)
-	}
-	if err := Reload(); err != nil {
-		return restore(err)
-	}
-	if next.PHPMode == "native" {
-		if err := rebindSiteQueues(next); err != nil {
-			return restore(err)
-		}
+	if old.PHPMode == "native" && site.PHPMode != "native" {
+		return checkSiteHasNoQueues(old)
 	}
 	return nil
 }

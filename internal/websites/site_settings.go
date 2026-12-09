@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -293,17 +294,20 @@ func updateSiteSettings(id string, change func(*Site) error) (SiteSettings, erro
 		if err := change(&next); err != nil {
 			return SiteSettings{}, err
 		}
-		if next.Root == old.Root && next.RunDir == old.RunDir && next.IndexFiles == old.IndexFiles {
+		if reflect.DeepEqual(next, old) {
 			return SiteSettingsFor(old), nil
 		}
 		var restore func() error
-		if old.Enabled {
+		configBefore := old
+		configBefore.Remark = next.Remark
+		runtimeChanged := old.Root != next.Root || old.PhpKey != next.PhpKey || old.FpmPass != next.FpmPass
+		if old.Enabled && !reflect.DeepEqual(configBefore, next) {
 			rollback, err := applySiteSettingsConfig(old, next, mode)
 			if err != nil {
 				return SiteSettings{}, err
 			}
 			restore = rollback
-		} else if old.Root != next.Root {
+		} else if !old.Enabled && runtimeChanged {
 			if err := ensureDirectoryMounts(next, mode); err != nil {
 				return SiteSettings{}, err
 			}
@@ -316,7 +320,7 @@ func updateSiteSettings(id string, change func(*Site) error) (SiteSettings, erro
 			}
 			return SiteSettings{}, err
 		}
-		if next.Root != old.Root && next.Type == "php" && next.PHPMode == "native" {
+		if runtimeChanged && next.Type == "php" && next.PHPMode == "native" {
 			if err := rebindSiteQueues(next); err != nil {
 				list[i] = old
 				err = errors.Join(err, save())
@@ -352,11 +356,18 @@ func applySiteSettingsConfig(old, next Site, mode ReloadMode) (func() error, err
 	if err != nil {
 		return nil, err
 	}
-	content, err := nativenginx.ApplySiteSettings(string(active), before, after)
+	live := string(active)
+	if mode.Target == ManagedNginxBinary() && old.Type != "proxy" {
+		live, err = nativenginx.ProtectSiteFiles(live)
+		if err != nil {
+			return nil, err
+		}
+	}
+	content, err := nativenginx.ApplySiteSettings(live, before, after)
 	if err != nil {
 		return nil, err
 	}
-	if old.Root != next.Root {
+	if old.Root != next.Root || old.PhpKey != next.PhpKey {
 		if err := ensureDirectoryMounts(next, mode); err != nil {
 			return nil, err
 		}

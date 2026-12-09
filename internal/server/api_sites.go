@@ -40,15 +40,9 @@ func (s *Server) handleSiteUpdate(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if err := websites.UpdateSiteEx(id, req.ProxyTo, req.Remark, req.Port, req.ProxyHost); err != nil {
+	if err := websites.UpdateSiteDetails(id, req.ProxyTo, req.Remark, req.Port, req.ProxyHost, req.PhpKey); err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	if req.PhpKey != "" {
-		if err := websites.UpdateSitePhp(id, req.PhpKey); err != nil {
-			Fail(w, http.StatusBadRequest, err.Error())
-			return
-		}
 	}
 	site, err := websites.GetSite(id)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,8 +17,8 @@ import (
 )
 
 const (
-	histKeep    = 20             // 每文件保留版本数
-	histMaxByte = 8 << 20        // 单文件超 8MB 不留历史(编辑器本身也不加载这么大)
+	histKeep    = 20      // 每文件保留版本数
+	histMaxByte = 8 << 20 // 单文件超 8MB 不留历史(编辑器本身也不加载这么大)
 )
 
 // HistItem 历史版本条目
@@ -38,12 +39,19 @@ func histDirFor(path string) string {
 
 // Snapshot 保存前把当前内容快照进历史(文件不存在=新文件,跳过;超限跳过;尽力而为)
 func Snapshot(path string) {
-	fi, err := os.Stat(path)
-	if err != nil || fi.IsDir() || fi.Size() > histMaxByte {
+	f, err := util.OpenRegularFile(path)
+	if err != nil {
 		return
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
+	defer f.Close()
+	SnapshotFile(path, f)
+}
+
+// SnapshotFile reads an already opened file, including when site scope was
+// resolved through a directory descriptor instead of a filesystem path.
+func SnapshotFile(path string, file io.Reader) {
+	data, err := io.ReadAll(io.LimitReader(file, histMaxByte+1))
+	if err != nil || len(data) > histMaxByte {
 		return
 	}
 	dir := histDirFor(path)
@@ -98,7 +106,7 @@ func RestoreHistory(path, ts string) error {
 		return err
 	}
 	Snapshot(path)
-	return util.AtomicWrite(path, data, 0o644)
+	return writeEditorFile(path, data)
 }
 
 func validTS(ts string) bool {

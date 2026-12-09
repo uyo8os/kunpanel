@@ -43,6 +43,7 @@ var (
 type configDirective struct {
 	scope, name string
 	start, end  int
+	headerStart int
 	parent      int
 	block       bool
 	spans       [][2]int
@@ -75,7 +76,7 @@ func configDirectives(conf string, rootScope string) ([]configDirective, error) 
 				parent := parents[len(parents)-1]
 				if conf[i] == '{' {
 					parents = append(parents, len(directives))
-					directives = append(directives, configDirective{scope: scope, name: name, start: i, end: i, parent: parent, block: true, spans: words[1:]})
+					directives = append(directives, configDirective{scope: scope, name: name, start: i, end: i, headerStart: words[0][0], parent: parent, block: true, spans: words[1:]})
 					scopes = append(scopes, name)
 				} else {
 					directives = append(directives, configDirective{scope: scope, name: name, start: words[0][0], end: i, parent: parent, spans: words[1:]})
@@ -84,6 +85,7 @@ func configDirectives(conf string, rootScope string) ([]configDirective, error) 
 				if len(scopes) == 1 || len(words) != 0 {
 					return nil, fmt.Errorf("无法识别 Nginx 配置块")
 				}
+				directives[parents[len(parents)-1]].end = i
 				scopes = scopes[:len(scopes)-1]
 				parents = parents[:len(parents)-1]
 			}

@@ -15,15 +15,30 @@ import (
 // ExtractStaged writes an archive into a private, empty staging directory.
 // Archive entries can never overwrite another entry or write through links.
 func ExtractStaged(src io.ReaderAt, size int64, filename string, dest *os.Root) error {
+	return extractStaged(src, size, filename, dest, false)
+}
+
+func RestoreStaged(src io.ReaderAt, size int64, filename string, dest *os.Root) error {
+	return extractStaged(src, size, filename, dest, true)
+}
+
+func extractStaged(src io.ReaderAt, size int64, filename string, dest *os.Root, restore bool) error {
+	dirs := make(map[string]os.FileMode)
 	write := func(name string, mode os.FileMode, data io.Reader) error {
 		rel := path.Clean(name)
 		if rel == "." && mode.IsDir() {
+			if restore {
+				dirs[rel] = mode.Perm()
+			}
 			return nil
 		}
 		if rel == "." || !filepath.IsLocal(filepath.FromSlash(rel)) || strings.ContainsAny(name, "\\\x00") {
 			return fmt.Errorf("压缩包包含无效路径：%q", name)
 		}
 		if mode.IsDir() {
+			if restore {
+				dirs[rel] = mode.Perm()
+			}
 			return dest.MkdirAll(rel, 0o755)
 		}
 		if err := dest.MkdirAll(path.Dir(rel), 0o755); err != nil {
@@ -34,13 +49,26 @@ func ExtractStaged(src io.ReaderAt, size int64, filename string, dest *os.Root) 
 			return err
 		}
 		_, copyErr := io.Copy(out, data)
+		if copyErr == nil && restore {
+			copyErr = out.Chmod(mode.Perm())
+		}
 		closeErr := out.Close()
 		if copyErr != nil {
 			return copyErr
 		}
 		return closeErr
 	}
-	return readArchive(src, size, filename, write)
+	if err := readArchive(src, size, filename, write); err != nil {
+		return err
+	}
+	// Directory modes are applied after extraction so read-only directories
+	// can still contain entries later in the archive.
+	for name, mode := range dirs {
+		if err := dest.Chmod(name, mode); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func readArchive(src io.ReaderAt, size int64, filename string, write func(string, os.FileMode, io.Reader) error) error {
