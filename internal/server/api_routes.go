@@ -270,6 +270,7 @@ func (s *Server) registerAPI() {
 
 	// 计划任务
 	m.Handle("GET /api/v1/crons", wrap(http.HandlerFunc(s.handleCronList)))
+	m.Handle("GET /api/v1/crons/users", wrap(http.HandlerFunc(s.handleCronUsers)))
 	m.Handle("POST /api/v1/crons", wrap(http.HandlerFunc(s.handleCronAdd)))
 	m.Handle("PUT /api/v1/crons", wrap(http.HandlerFunc(s.handleCronUpdate)))
 	m.Handle("DELETE /api/v1/crons/{id}", wrap(http.HandlerFunc(s.handleCronDelete)))

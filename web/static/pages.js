@@ -6578,8 +6578,9 @@ PAGES.cron = {
         '<option value="hour">每小时</option><option value="minute">每 N 分钟</option><option value="custom">自定义(cron)</option></select></div>' +
         '<div id="cr-cyc-fields" style="margin-bottom:12px"></div>' +
         '<div id="cr-shell">' +
-        '<div class="form-row2"><div class="form-item"><label for="cr-run-user">运行用户</label>' +
-        '<select class="select" id="cr-run-user"><option value="">面板运行用户</option></select></div>' +
+        '<div class="form-row2"><div class="form-item"><label for="cr-run-user">执行用户</label>' +
+        '<select class="select" id="cr-run-user"><option value="">面板运行用户</option></select>' +
+        '<div class="help" id="cr-run-user-help" role="status"></div></div>' +
         '<div class="form-item"><label for="cr-work-dir">工作目录</label><input class="input mono" id="cr-work-dir" value="' +
         esc(job.work_dir || "") + '" placeholder="留空使用面板工作目录"></div></div>' +
         '<div class="form-item required"><label>脚本命令</label><textarea class="textarea mono" id="cr-cmd" rows="4">' + esc(job.command || "") + "</textarea></div></div>" +
@@ -6613,14 +6614,20 @@ PAGES.cron = {
       footer: '<button class="btn btn-plain" data-act="no">取 消</button><button class="btn btn-primary" data-act="yes">' + (isEdit ? "保存修改" : "创 建") + "</button>",
     });
     qs("#cr-type", m.el).value = job.type || "shell";
+    const runUser = qs("#cr-run-user", m.el);
     if (!website && (!isEdit || job.type === "shell")) {
-      const runUser = qs("#cr-run-user", m.el);
+      const userHelp = qs("#cr-run-user-help", m.el);
       if (job.run_user) runUser.add(new Option(job.run_user, job.run_user, true, true));
-      api("/tools/supervisor/users").then(users => {
+      runUser.disabled = true;
+      userHelp.textContent = "正在读取服务器本地账号…";
+      api("/crons/users").then(users => {
         for (const user of users || []) {
           if (user !== job.run_user) runUser.add(new Option(user, user));
         }
-      }).catch(() => {});
+        userHelp.textContent = "网站脚本请选择「网站目录」显示的运行用户。";
+      }).catch(e => {
+        userHelp.textContent = e.message || "无法读取服务器本地账号";
+      }).finally(() => { runUser.disabled = false; });
     }
     const siteSelect = qs("#cr-website", m.el);
     if (website) siteSelect.replaceChildren(new Option(website.alias, website.id));
@@ -6714,13 +6721,17 @@ PAGES.cron = {
     qs('[data-act="no"]', m.el).onclick = m.close;
     qs('[data-act="yes"]', m.el).onclick = async function() {
       var t = qs("#cr-type", m.el).value;
+      if (t === "shell" && runUser.disabled) {
+        toast("正在读取服务器本地账号，请稍候", "info");
+        return;
+      }
       var body = {
         id: job.id || "",
         name: qs("#cr-name", m.el).value.trim(),
         type: t,
         spec: scheduleBuild(),
         command: qs("#cr-cmd", m.el) ? qs("#cr-cmd", m.el).value : "",
-        run_user: t === "shell" ? qs("#cr-run-user", m.el).value : "",
+        run_user: t === "shell" ? runUser.value : "",
         work_dir: t === "shell" ? qs("#cr-work-dir", m.el).value.trim() : "",
         backup_src: qs("#cr-src", m.el) ? qs("#cr-src", m.el).value.trim() : "",
         backup_dir: qs("#cr-dir", m.el) ? qs("#cr-dir", m.el).value.trim() : "",

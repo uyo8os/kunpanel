@@ -311,8 +311,8 @@ func validateJob(j *Job) error {
 		}
 		j.RunUser = strings.TrimSpace(j.RunUser)
 		if j.RunUser != "" {
-			if runtime.GOOS != "linux" || os.Geteuid() != 0 {
-				return fmt.Errorf("选择脚本运行用户需要以 root 运行的 Linux 面板服务")
+			if err := CheckShellUserSupport(); err != nil {
+				return err
 			}
 			if _, err := user.Lookup(j.RunUser); err != nil {
 				return fmt.Errorf("运行用户 %q 不存在", j.RunUser)
@@ -326,6 +326,16 @@ func validateJob(j *Job) error {
 			}
 			j.WorkDir = filepath.Clean(j.WorkDir)
 		}
+	}
+	return nil
+}
+
+func CheckShellUserSupport() error {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		return fmt.Errorf("选择执行用户需要以 root 运行的 Linux 面板服务")
+	}
+	if _, err := exec.LookPath("runuser"); err != nil {
+		return fmt.Errorf("选择执行用户需要系统提供 runuser")
 	}
 	return nil
 }
@@ -358,11 +368,8 @@ func Add(j Job) (Job, error) {
 }
 
 // Update 修改任务
-func Update(j Job) error {
+func Update(j Job, runUser, workDir *string) error {
 	if err := ParseCron(j.Spec); err != nil {
-		return err
-	}
-	if err := validateJob(&j); err != nil {
 		return err
 	}
 	mu.Lock()
@@ -373,6 +380,16 @@ func Update(j Job) error {
 	}
 	for i := range list {
 		if list[i].ID == j.ID {
+			j.RunUser, j.WorkDir = list[i].RunUser, list[i].WorkDir
+			if runUser != nil {
+				j.RunUser = *runUser
+			}
+			if workDir != nil {
+				j.WorkDir = *workDir
+			}
+			if err := validateJob(&j); err != nil {
+				return err
+			}
 			lastRun, lastStat := list[i].LastRun, list[i].LastStat
 			j.ID = list[i].ID
 			j.CreatedAt = list[i].CreatedAt

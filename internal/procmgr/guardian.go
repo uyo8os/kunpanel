@@ -98,7 +98,7 @@ func guardUnits(name string, count int) []string {
 
 func (g *Guardian) path(name string) string { return filepath.Join(g.dir, guardUnit(name)) }
 
-func GuardUsers() ([]string, error) {
+func LocalUsers() ([]string, error) {
 	data, err := os.ReadFile("/etc/passwd")
 	if err != nil {
 		return nil, err

@@ -46,7 +46,7 @@ func (s *Server) handleGuardUsers(w http.ResponseWriter, r *http.Request) {
 	if !guardReady(w) {
 		return
 	}
-	users, err := procmgr.GuardUsers()
+	users, err := procmgr.LocalUsers()
 	if err != nil {
 		Fail(w, http.StatusInternalServerError, "无法读取系统用户列表")
 		return
