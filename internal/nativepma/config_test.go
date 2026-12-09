@@ -75,3 +75,46 @@ func TestDatabaseSelectionRetainsServerIdentifiers(t *testing.T) {
 		}
 	}
 }
+
+func TestNginxRoutesJavaScriptMessagesToPHP(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	conf := nginxConfig(Settings{Host: "panel.example.test", Port: 8082})
+	_, after, found := strings.Cut(conf, "location = /js/messages.php {")
+	if !found {
+		t.Fatal("missing exact location for phpMyAdmin JavaScript messages")
+	}
+	location, _, found := strings.Cut(after, "\n    }")
+	if !found {
+		t.Fatal("unclosed location for phpMyAdmin JavaScript messages")
+	}
+	for _, want := range []string{
+		"try_files $uri =404;",
+		"fastcgi_param SCRIPT_FILENAME $document_root/js/messages.php;",
+		"fastcgi_pass ",
+	} {
+		if !strings.Contains(location, want) {
+			t.Errorf("message script location missing %q", want)
+		}
+	}
+}
+
+func TestPanelAndPublicListeners(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	s := Settings{Host: "panel.example.test", Port: 8082, PanelOnly: true}
+	private := nginxConfig(s)
+	for _, directive := range []string{"listen ", "unix:", "KUNPANEL_PMA_ACCOUNT $http_x_kunpanel_pma_account", "location = /js/messages.php"} {
+		if !strings.Contains(private, directive) {
+			t.Fatalf("private vhost missing %q", directive)
+		}
+	}
+	if strings.Count(private, "listen ") != 1 || strings.Contains(private, "auth_basic") || strings.Contains(private, ":8082") {
+		t.Fatal("panel-only mode includes a public listener or public authentication")
+	}
+	s.PanelOnly = false
+	both := nginxConfig(s)
+	public := strings.TrimPrefix(both, private)
+	if public == both || !strings.Contains(public, "listen 0.0.0.0:8082 ssl;") || !strings.Contains(public, "auth_basic_user_file ") ||
+		strings.Contains(public, "KUNPANEL_PMA_ACCOUNT") || !strings.Contains(public, "location = /js/messages.php") {
+		t.Fatal("public HTTPS listener is missing or accepts panel credentials")
+	}
+}

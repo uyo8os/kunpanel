@@ -491,6 +491,8 @@ func (s *Server) handleAppRuntimeAction(w http.ResponseWriter, r *http.Request) 
 		switch r.PathValue("action") {
 		case "access":
 			s.nativePMAAccess(w, r)
+		case "public-access":
+			s.nativePMAPublicAccess(w, r)
 		case "access-password":
 			s.nativePMAAccessPassword(w, r)
 		default:

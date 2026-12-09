@@ -42,6 +42,7 @@ type Server struct {
 	webFS     fs.FS
 	assetVer  string // 静态资源内容哈希(自动 cache-bust,替代手工 ?v= 递增)
 	cspScript string // script-src 值(按 index.html 内联脚本动态计算哈希)
+	pmaPanel  pmaPanelSessions
 }
 
 // Options 服务构建参数

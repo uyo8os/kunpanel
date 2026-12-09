@@ -35,16 +35,18 @@ const NginxConfigName = "kunpanel-phpmyadmin.conf"
 
 var mu sync.Mutex
 
-func root() string          { return filepath.Join(config.DataDir(), "native", "phpmyadmin") }
-func current() string       { return filepath.Join(root(), "current") }
-func socket() string        { return filepath.Join(root(), "fpm.sock") }
-func tempPath() string      { return filepath.Join(root(), "tmp") }
-func sessionPath() string   { return filepath.Join(root(), "sessions") }
-func accessFile() string    { return filepath.Join(root(), "access.htpasswd") }
-func phpConfigPath() string { return filepath.Join(root(), "config.inc.php") }
-func fpmConfig() string     { return filepath.Join(root(), "php-fpm.conf") }
-func settingsFile() string  { return filepath.Join(root(), "settings.json") }
-func unitPath() string      { return filepath.Join("/etc/systemd/system", service+".service") }
+func root() string            { return filepath.Join(config.DataDir(), "native", "phpmyadmin") }
+func current() string         { return filepath.Join(root(), "current") }
+func socket() string          { return filepath.Join(root(), "fpm.sock") }
+func PanelSocket() string     { return filepath.Join(root(), "proxy", "http.sock") }
+func panelSignonPath() string { return filepath.Join(root(), "panel-signon.php") }
+func tempPath() string        { return filepath.Join(root(), "tmp") }
+func sessionPath() string     { return filepath.Join(root(), "sessions") }
+func accessFile() string      { return filepath.Join(root(), "access.htpasswd") }
+func phpConfigPath() string   { return filepath.Join(root(), "config.inc.php") }
+func fpmConfig() string       { return filepath.Join(root(), "php-fpm.conf") }
+func settingsFile() string    { return filepath.Join(root(), "settings.json") }
+func unitPath() string        { return filepath.Join("/etc/systemd/system", service+".service") }
 func nginxPath() string {
 	return filepath.Join(config.DataDir(), "websites", "conf.d", NginxConfigName)
 }
@@ -112,7 +114,7 @@ func validateEnvironment(s Settings) error {
 	if _, err := os.Stat("/run/systemd/system"); err != nil {
 		return fmt.Errorf("当前系统未运行 systemd")
 	}
-	if !filepath.IsAbs(root()) || len(socket()) > 100 || strings.ContainsAny(root(), "\r\n\x00$%\"\\") {
+	if !filepath.IsAbs(root()) || len(PanelSocket()) > 100 || strings.ContainsAny(root(), "\r\n\x00$%\"\\") {
 		return fmt.Errorf("面板数据路径不适用于 phpMyAdmin 服务")
 	}
 	if err := s.Validate(); err != nil {
@@ -183,6 +185,17 @@ func configureDatabases(s Settings, dbs []Database, gid int) error {
 	}
 	if err != nil || len(secret) != 32 {
 		return fmt.Errorf("无法读取有效的 phpMyAdmin Cookie 密钥")
+	}
+	const signon = `<?php
+function get_login_credentials($user) {
+    $account = json_decode(base64_decode($_SERVER['KUNPANEL_PMA_ACCOUNT'] ?? ''), true);
+    return [$account['user'] ?? '', $account['password'] ?? ''];
+}
+`
+	if previous, err := os.ReadFile(panelSignonPath()); err != nil || string(previous) != signon {
+		if err := writeGroupFile(panelSignonPath(), signon, gid); err != nil {
+			return err
+		}
 	}
 	contents := phpConfig(s, dbs, secret)
 	if previous, err := os.ReadFile(phpConfigPath()); err == nil && string(previous) == contents {
@@ -374,6 +387,14 @@ func prepareRelease(s Settings, version string, log io.Writer) (string, error) {
 }
 
 func waitReady(s Settings, password string) error {
+	if ownsFile(nginxPath(), "listen "+strconv.Quote("unix:"+PanelSocket())+";") || s.PanelOnly {
+		if err := waitPanelReady(); err != nil {
+			return err
+		}
+	}
+	if s.PanelOnly {
+		return nil
+	}
 	_, local := listenAddress(s)
 	crt, _ := certificatePaths(s.SelfSigned)
 	pem, err := os.ReadFile(crt)
@@ -420,41 +441,70 @@ func waitReady(s Settings, password string) error {
 	return fmt.Errorf("phpMyAdmin 的 HTTPS 或 PHP-FPM 未就绪: %w", lastErr)
 }
 
-func start(s Settings, password string, log io.Writer) error {
+func applyNginx(s Settings, check func() error) error {
 	previous, err := os.ReadFile(nginxPath())
 	if !os.IsNotExist(err) && (err != nil || !strings.HasPrefix(string(previous), nginxMarker)) {
 		return fmt.Errorf("已存在其他 nginx 配置文件: %s", nginxPath())
 	}
+	dir := filepath.Dir(PanelSocket())
+	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("phpMyAdmin 本机访问目录需要 0700 权限")
+	}
+	contents := nginxConfig(s)
+	running := nativenginx.Status() == "running"
+	if !running && check != nil {
+		return fmt.Errorf("原生 Nginx 未运行")
+	}
+	if string(previous) == contents {
+		if check != nil {
+			return check()
+		}
+		return nil
+	}
+	rollback := func(cause error) error {
+		var restoreErr error
+		if previous == nil {
+			restoreErr = os.Remove(nginxPath())
+		} else {
+			restoreErr = util.AtomicWrite(nginxPath(), previous, 0o644)
+		}
+		if restoreErr == nil {
+			restoreErr = nativenginx.Action("reload")
+		}
+		return errors.Join(cause, restoreErr)
+	}
+	if err := util.AtomicWriteString(nginxPath(), contents, 0o644); err != nil {
+		return err
+	}
+	if !running {
+		return nil
+	}
+	if err := nativenginx.Action("reload"); err != nil {
+		return rollback(err)
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return rollback(err)
+		}
+	}
+	return nil
+}
+
+func start(s Settings, password string, log io.Writer) error {
 	wasRunning := systemctl("is-active", "--quiet", service) == nil
 	since := time.Now()
 	if err := startFPM("enable", "--now"); err != nil {
 		return withFPMJournal(err, since, log)
 	}
-	rollback := func(cause error, restoreConfig bool) error {
-		var restoreErr, stopErr error
-		if restoreConfig {
-			if previous == nil {
-				restoreErr = os.Remove(nginxPath())
-			} else {
-				restoreErr = util.AtomicWrite(nginxPath(), previous, 0o644)
-			}
-			if restoreErr == nil {
-				restoreErr = nativenginx.Action("reload")
-			}
-		}
+	if err := applyNginx(s, func() error { return waitReady(s, password) }); err != nil {
 		if !wasRunning {
-			stopErr = systemctl("disable", "--now", service)
+			err = errors.Join(err, systemctl("disable", "--now", service))
 		}
-		return errors.Join(cause, restoreErr, stopErr)
-	}
-	if err := util.AtomicWriteString(nginxPath(), nginxConfig(s), 0o644); err != nil {
-		return rollback(err, false)
-	}
-	if err := nativenginx.Action("reload"); err != nil {
-		return rollback(err, true)
-	}
-	if err := waitReady(s, password); err != nil {
-		return rollback(withFPMJournal(err, since, log), true)
+		return withFPMJournal(err, since, log)
 	}
 	return nil
 }
@@ -498,20 +548,21 @@ func Install(s Settings, version, password string, dbs []Database, log io.Writer
 	if err := validateEnvironment(s); err != nil {
 		return err
 	}
-	if err := ValidateAccessPassword(password); err != nil {
-		return err
+	if !s.PanelOnly {
+		if err := ValidateAccessPassword(password); err != nil {
+			return err
+		}
 	}
 	for _, file := range []string{unitPath(), nginxPath()} {
 		if _, err := os.Lstat(file); !os.IsNotExist(err) {
 			return fmt.Errorf("服务文件已存在或无法检查: %s", file)
 		}
 	}
-	addr, _ := listenAddress(s)
-	l, err := net.Listen("tcp", addr)
-	if err != nil {
-		return fmt.Errorf("访问端口 %d 不可用: %w", s.Port, err)
+	if !s.PanelOnly {
+		if err := checkPublicPort(s); err != nil {
+			return err
+		}
 	}
-	_ = l.Close()
 	if err := os.MkdirAll(root(), 0o755); err != nil {
 		return err
 	}
@@ -535,11 +586,13 @@ func Install(s Settings, version, password string, dbs []Database, log io.Writer
 	if err := configureDatabases(s, dbs, gid); err != nil {
 		return err
 	}
-	if err := writeAccessPassword(password); err != nil {
-		return err
-	}
-	if err := prepareCertificate(&s); err != nil {
-		return err
+	if !s.PanelOnly {
+		if err := writeAccessPassword(password); err != nil {
+			return err
+		}
+		if err := prepareCertificate(&s); err != nil {
+			return err
+		}
 	}
 	if err := writeFPM(s); err != nil {
 		return err
@@ -568,7 +621,7 @@ func Install(s Settings, version, password string, dbs []Database, log io.Writer
 		return rollback(err)
 	}
 	keep = true
-	fmt.Fprintln(log, "原生 phpMyAdmin 已就绪", version, s.URL())
+	fmt.Fprintln(log, "原生 phpMyAdmin 已就绪", version)
 	return nil
 }
 
@@ -646,8 +699,10 @@ func Action(verb string) error {
 	default:
 		return fmt.Errorf("不支持的 phpMyAdmin 服务操作")
 	}
-	if err := prepareCertificate(&s); err != nil {
-		return err
+	if !s.PanelOnly {
+		if err := prepareCertificate(&s); err != nil {
+			return err
+		}
 	}
 	if err := start(s, "", nil); err != nil {
 		return err

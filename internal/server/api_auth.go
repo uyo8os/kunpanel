@@ -212,6 +212,7 @@ func (s *Server) handleTotpDisable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	s.pmaPanel.revoke(BearerToken(r))
 	logsx.AppendLoginResult(ClientIP(r), true, "退出登录")
 	OK(w, nil)
 }

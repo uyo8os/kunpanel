@@ -32,6 +32,7 @@ type Settings struct {
 	Host       string `json:"host"`
 	Port       int    `json:"port"`
 	SelfSigned bool   `json:"self_signed"`
+	PanelOnly  bool   `json:"panel_only"`
 }
 
 type Database struct {
@@ -178,7 +179,13 @@ func phpLiteral(value string) string {
 func phpConfig(s Settings, dbs []Database, secret []byte) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<?php\n$cfg['blowfish_secret'] = hex2bin('%s');\n", hex.EncodeToString(secret))
-	fmt.Fprintf(&b, "$cfg['PmaAbsoluteUri'] = %s;\n", phpLiteral(s.URL()))
+	fmt.Fprintf(&b, "$cfg['PmaAbsoluteUri'] = $_SERVER['KUNPANEL_PMA_PUBLIC_URI'] ?? %s;\n", phpLiteral(s.URL()))
+	b.WriteString(`if (!empty($_SERVER['KUNPANEL_PMA_BASE'])) {
+    $cfg['PmaAbsoluteUri'] = $_SERVER['KUNPANEL_PMA_BASE'];
+    $cfg['CookieSameSite'] = 'Strict';
+}
+$kunpanelAccount = json_decode(base64_decode($_SERVER['KUNPANEL_PMA_ACCOUNT'] ?? ''), true);
+`)
 	fmt.Fprintf(&b, "$cfg['TempDir'] = %s;\n", phpLiteral(tempPath()))
 	b.WriteString("$cfg['AllowArbitraryServer'] = false;\n$cfg['VersionCheck'] = false;\n$cfg['LoginCookieStore'] = 0;\n")
 	if len(dbs) != 0 {
@@ -187,6 +194,13 @@ func phpConfig(s Settings, dbs []Database, secret []byte) string {
 	for _, db := range dbs {
 		key := fmt.Sprintf("$cfg['Servers'][%d]", db.ServerID())
 		fmt.Fprintf(&b, "%s['host'] = '127.0.0.1';\n%s['port'] = %d;\n%s['verbose'] = %s;\n%s['auth_type'] = 'cookie';\n%s['AllowNoPassword'] = false;\n", key, key, db.Port, key, phpLiteral(db.Name), key, key)
+		fmt.Fprintf(&b, `if (!empty($_SERVER['KUNPANEL_PMA_BASE']) && ($kunpanelAccount['server'] ?? 0) === %d) {
+    %s['auth_type'] = 'signon';
+    %s['SignonScript'] = %s;
+    %s['SignonURL'] = $_SERVER['KUNPANEL_PMA_BASE'] . '_login';
+    %s['LogoutURL'] = $_SERVER['KUNPANEL_PMA_BASE'] . '_logout';
+}
+`, db.ServerID(), key, key, phpLiteral(panelSignonPath()), key, key)
 	}
 	return b.String()
 }
@@ -199,20 +213,31 @@ func listenAddress(s Settings) (string, string) {
 }
 
 func nginxConfig(s Settings) string {
-	crt, key := certificatePaths(s.SelfSigned)
-	listen, _ := listenAddress(s)
-	return fmt.Sprintf(`# Managed by KunPanel phpMyAdmin
-server {
+	var b strings.Builder
+	b.WriteString(nginxMarker)
+	fmt.Fprintf(&b, "server {\n    listen %q;\n    absolute_redirect off;\n", "unix:"+PanelSocket())
+	writeNginxLocations(&b, "")
+	if !s.PanelOnly {
+		crt, key := certificatePaths(s.SelfSigned)
+		listen, _ := listenAddress(s)
+		fmt.Fprintf(&b, `server {
     listen %s ssl;
-    server_name _;
     ssl_certificate %q;
     ssl_certificate_key %q;
     ssl_protocols TLSv1.2 TLSv1.3;
+    auth_basic "KunPanel phpMyAdmin";
+    auth_basic_user_file %q;
+`, listen, crt, key, accessFile())
+		writeNginxLocations(&b, s.URL())
+	}
+	return b.String()
+}
+
+func writeNginxLocations(b *strings.Builder, publicURL string) {
+	fmt.Fprintf(b, `    server_name _;
     root %q;
     index index.php;
     client_max_body_size 128m;
-    auth_basic "KunPanel phpMyAdmin";
-    auth_basic_user_file %q;
     add_header X-Frame-Options DENY always;
     add_header X-Content-Type-Options nosniff always;
     add_header Referrer-Policy same-origin always;
@@ -221,26 +246,32 @@ server {
     location ~ (^|/)\. { return 404; }
     location ~ \.php(?:/|$) { return 404; }
     location / { try_files $uri $uri/ =404; }
-    location = /index.php {
-        include %q;
-        fastcgi_param SCRIPT_FILENAME $document_root/index.php;
-        fastcgi_param HTTPS on;
-        fastcgi_param HTTP_PROXY "";
-        fastcgi_param HTTP_AUTHORIZATION "";
-        fastcgi_read_timeout 300s;
-        fastcgi_pass %q;
-    }
-    location = /url.php {
+`, current())
+	for _, path := range []string{"/index.php", "/url.php", "/js/messages.php"} {
+		fmt.Fprintf(b, `    location = %s {
         try_files $uri =404;
         include %q;
-        fastcgi_param SCRIPT_FILENAME $document_root/url.php;
-        fastcgi_param HTTPS on;
+        fastcgi_param SCRIPT_FILENAME $document_root%s;
         fastcgi_param HTTP_PROXY "";
         fastcgi_param HTTP_AUTHORIZATION "";
+`, path, fastcgiParams(), path)
+		if publicURL == "" {
+			b.WriteString(`        fastcgi_param HTTPS $http_x_kunpanel_pma_https if_not_empty;
+        fastcgi_param KUNPANEL_PMA_BASE $http_x_kunpanel_pma_base;
+        fastcgi_param KUNPANEL_PMA_ACCOUNT $http_x_kunpanel_pma_account;
+        fastcgi_param SCRIPT_NAME $http_x_kunpanel_pma_prefix$fastcgi_script_name;
+        fastcgi_param REQUEST_URI $http_x_kunpanel_pma_prefix$request_uri;
+        fastcgi_param PHP_ADMIN_VALUE "session.cookie_secure=0";
+`)
+		} else {
+			fmt.Fprintf(b, "        fastcgi_param HTTPS on;\n        fastcgi_param KUNPANEL_PMA_PUBLIC_URI %q;\n", publicURL)
+		}
+		fmt.Fprintf(b, `        fastcgi_read_timeout 300s;
         fastcgi_pass %q;
     }
-}
-`, listen, crt, key, current(), accessFile(), fastcgiParams(), "unix:"+socket(), fastcgiParams(), "unix:"+socket())
+`, "unix:"+socket())
+	}
+	b.WriteString("}\n")
 }
 
 func fastcgiParams() string { return filepath.Join(nativenginx.Prefix(), "conf", "fastcgi_params") }

@@ -4222,11 +4222,11 @@ PAGES.apps = {
       if (pel) PAGES.apps.render(pel);
     };
   },
-  async openNativePMA(database, name) {
+  async openNativePMA(database, name, mode = "panel") {
     var tab = window.open("about:blank", "_blank");
     if (tab) tab.opener = null;
     try {
-      var result = await api("/apps/instances/phpmyadmin-native/runtime/access", {method: "POST", body: {database: database || "", name: name || ""}});
+      var result = await api("/apps/instances/phpmyadmin-native/runtime/access", {method: "POST", body: {database: database || "", name: name || "", mode: mode}});
       if (tab) tab.location.replace(result.url);
       else location.assign(result.url);
     } catch (e) {
@@ -4247,46 +4247,78 @@ PAGES.apps = {
     var view = qs("#pma-info", m.el), upgrade = qs('[data-act="upgrade"]', m.el);
     qs('[data-act="close"]', m.el).onclick = m.close;
     upgrade.onclick = function() { m.close(); self.installNativePMADialog(pageEl, instance); };
-    api(base).then(function(result) {
+    function load() {
+      return api(base).then(render).catch(function(e) { view.innerHTML = emptyState("warn", "加载失败", e.message); });
+    }
+    async function setPublicAccess(enabled, password, port) {
+      await api(base + "/public-access", {method: "POST", body: {enabled: enabled, password: password || "", port: port || 0}});
+      toast(enabled ? "公共访问已启用" : "公共访问已关闭");
+      await load();
+    }
+    function render(result) {
+      if (hidePassword) hidePassword();
       var status = {running: "运行中", exited: "已停止", missing: "安装异常"}[result.status] || "未知";
+      var publicAccess = !result.settings.panel_only;
       view.innerHTML = '<div class="form-item"><label>版本与运行状态</label><div>phpMyAdmin ' + esc(result.version) + ' · PHP ' + esc(result.settings.php) + ' · ' + status + '</div></div>' +
-        '<div class="form-item"><label>HTTPS 地址</label><div class="mono" style="overflow-wrap:anywhere">' + esc(result.url) + '</div></div>' +
-        '<div class="form-item"><label>访问账号</label><div class="mono">' + esc(result.username) + '</div><div class="help">通过访问认证后，用数据库账号登录。</div></div>' +
-        currentPasswordField("当前访问密码") +
-        (result.settings.self_signed ? '<div class="help" style="margin-bottom:12px">此入口使用自签名证书。</div>' : '') +
+        '<div class="form-item"><label class="radio-line"><input type="checkbox" data-act="public-access"' + (publicAccess ? ' checked' : '') + '> 启用公共访问</label></div>' +
+        (publicAccess ? '<div class="form-item"><label>公共 HTTPS 地址</label><div class="mono" style="overflow-wrap:anywhere">' + esc(result.url) + '</div></div>' +
+          '<div class="form-item"><label>访问账号</label><div class="mono">' + esc(result.username) + '</div><div class="help">通过访问认证后，用数据库账号登录。</div></div>' +
+          currentPasswordField("当前访问密码") +
+          (result.settings.self_signed ? '<div class="help" style="margin-bottom:12px">公共入口使用自签名证书。</div>' : '') : '') +
         '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-        (result.status === "running" ? '<button class="btn btn-sm btn-primary" data-act="open">打开 phpMyAdmin</button>' : '') +
-        '<button class="btn btn-sm btn-plain" data-act="password">修改访问密码</button></div>';
-      hidePassword = bindCurrentPassword(qs("[data-current-password]", view),
-        function() { return api(base + "/access-password"); },
-        "旧版只保存了密码哈希，请修改一次访问密码后再查看。");
-      var open = qs('[data-act="open"]', view);
-      if (open) open.onclick = function() { self.openNativePMA(); };
-      qs('[data-act="password"]', view).onclick = function() {
-        hidePassword();
-        var pm = openLayer({title: "修改 phpMyAdmin 访问密码", width: 470,
-          body: '<div class="form-item required"><label for="pma-new-password">新密码</label><input class="input" id="pma-new-password" type="password" autocomplete="new-password" minlength="12" maxlength="72"></div>',
-          footer: '<button class="btn btn-plain" data-act="no">取消</button><button class="btn btn-primary" data-act="save">保存</button>',
-          onClose: function() { input.value = ""; }
-        });
-        var input = qs("#pma-new-password", pm.el);
-        qs('[data-act="no"]', pm.el).onclick = pm.close;
-        qs('[data-act="save"]', pm.el).onclick = async function() {
-          var button = this;
-          var password = input.value;
-          if (password.length < 12) { toast("访问密码至少 12 位", "error"); return; }
-          button.disabled = true;
-          try {
-            await api(base + "/access-password", {method: "POST", body: {password: password}});
-            hidePassword();
-            pm.close();
-            toast("访问密码已更新");
-          } catch (e) { toast(e.message, "error", 6000); }
-          finally { button.disabled = false; }
-        };
+        '<button class="btn btn-sm btn-primary" data-act="open"' + (result.status === "running" ? '' : ' disabled') + '>通过面板访问</button>' +
+        '<button class="btn btn-sm btn-plain" data-act="open-public"' + (result.status === "running" && publicAccess ? '' : ' disabled') + '>通过公共访问</button>' +
+        (publicAccess ? '<button class="btn btn-sm btn-plain" data-act="password">修改访问密码</button>' : '') + '</div>';
+      qs('[data-act="open"]', view).onclick = function() { self.openNativePMA(); };
+      qs('[data-act="open-public"]', view).onclick = function() { self.openNativePMA("", "", "public"); };
+      var toggle = qs('[data-act="public-access"]', view);
+      toggle.onchange = async function() {
+        var enabled = toggle.checked;
+        if (enabled) {
+          toggle.checked = false;
+          accessDialog(result);
+          return;
+        }
+        toggle.disabled = true;
+        try { await setPublicAccess(enabled); }
+        catch (e) { toggle.checked = publicAccess; toggle.disabled = false; toast(e.message, "error"); }
       };
+      if (publicAccess) {
+        hidePassword = bindCurrentPassword(qs("[data-current-password]", view),
+          function() { return api(base + "/access-password"); },
+          "旧版只保存了密码哈希，请修改一次访问密码后再查看。");
+        qs('[data-act="password"]', view).onclick = function() { accessDialog(); };
+      }
       upgrade.disabled = result.status === "missing" || !result.version;
-    }).catch(function(e) { view.innerHTML = emptyState("warn", "加载失败", e.message); });
+    }
+    function accessDialog(options) {
+      if (hidePassword) hidePassword();
+      var pm = openLayer({title: options ? "启用 phpMyAdmin 公共访问" : "修改 phpMyAdmin 访问密码", width: 470,
+        body: (options ? '<div class="form-item required"><label for="pma-public-port">HTTPS 端口</label><input class="input" id="pma-public-port" type="number" min="1" max="65535" value="' + esc(options.settings.port) + '"></div>' : '') +
+          (!options || !options.public_password_configured ? '<div class="form-item required"><label for="pma-new-password">访问密码</label><input class="input" id="pma-new-password" type="password" autocomplete="new-password" minlength="12" maxlength="72"></div>' : ''),
+        footer: '<button class="btn btn-plain" data-act="no">取消</button><button class="btn btn-primary" data-act="save">保存</button>',
+        onClose: function() { if (input) input.value = ""; }
+      });
+      var input = qs("#pma-new-password", pm.el);
+      var port = qs("#pma-public-port", pm.el);
+      qs('[data-act="no"]', pm.el).onclick = pm.close;
+      qs('[data-act="save"]', pm.el).onclick = async function() {
+        var password = input ? input.value : "";
+        if (input && password.length < 12) { toast("访问密码至少 12 位", "error"); return; }
+        if (port && (!port.value || !port.checkValidity())) { toast("请输入有效的 HTTPS 端口", "error"); return; }
+        this.disabled = true;
+        try {
+          if (options) await setPublicAccess(true, password, Number(port.value));
+          else {
+            await api(base + "/access-password", {method: "POST", body: {password: password}});
+            toast("访问密码已更新");
+          }
+          pm.close();
+        } catch (e) { toast(e.message, "error", 6000); }
+        finally { this.disabled = false; }
+      };
+    }
+    load();
   },
   installNativePMADialog(el, instance) {
     var self = this, upgrading = !!instance;
@@ -4296,9 +4328,10 @@ PAGES.apps = {
       body: '<div class="form-item"><label>官方正式版</label><div class="mono" id="pma-official-version">正在获取…</div><div class="help" id="pma-install-help"></div></div>' +
         (upgrading ? '<div class="help">当前版本 ' + esc(current || "-") + '。升级会短暂重启 phpMyAdmin 的 PHP-FPM 服务。</div>' :
           '<div class="form-item required"><label for="pma-php">原生 PHP 版本</label><select class="select" id="pma-php" disabled></select></div>' +
+          '<div class="form-item"><label class="radio-line"><input id="pma-public" type="checkbox"> 启用公共访问</label></div><div id="pma-public-fields" hidden>' +
           '<div class="form-item required"><label for="pma-host">访问域名或 IP</label><input class="input" id="pma-host" value="' + esc(location.hostname.replace(/^\[|\]$/g, "")) + '"></div>' +
           '<div class="form-item required"><label for="pma-port">HTTPS 端口</label><input class="input" id="pma-port" type="number" min="1" max="65535" value="8082"><div class="help">优先使用匹配的面板证书，否则生成自签名证书。</div></div>' +
-          '<div class="form-item required"><label for="pma-password">访问密码</label><input class="input" id="pma-password" type="password" autocomplete="new-password" minlength="12" maxlength="72" placeholder="至少 12 位"><div class="help">访问用户名为 phpmyadmin。随后使用 MySQL 或 MariaDB 账号登录。</div></div>'),
+          '<div class="form-item required"><label for="pma-password">访问密码</label><input class="input" id="pma-password" type="password" autocomplete="new-password" minlength="12" maxlength="72" placeholder="至少 12 位"><div class="help">访问用户名为 phpmyadmin。随后使用 MySQL 或 MariaDB 账号登录。</div></div></div>'),
       footer: '<button class="btn btn-plain" data-act="no">取消</button><button class="btn btn-plain" data-act="retry">刷新</button><button class="btn btn-primary" data-act="yes" disabled>' + (upgrading ? '开始升级' : '开始安装') + '</button>'
     });
     var version = "", ready = false;
@@ -4334,6 +4367,7 @@ PAGES.apps = {
     }
     qs('[data-act="no"]', m.el).onclick = m.close;
     retry.onclick = load;
+    if (!upgrading) qs("#pma-public", m.el).onchange = function() { qs("#pma-public-fields", m.el).hidden = !this.checked; };
     submit.onclick = async function() {
       if (!ready || submit.disabled) return;
       var params = {Version: version};
@@ -4343,8 +4377,10 @@ PAGES.apps = {
         params.Host = qs("#pma-host", m.el).value.trim();
         var port = qs("#pma-port", m.el);
         params.Port = port.value;
-        params.AccessPassword = qs("#pma-password", m.el).value;
-        if (!params.Host || !port.value || !port.checkValidity() || params.AccessPassword.length < 12) {
+        var publicAccess = qs("#pma-public", m.el).checked;
+        params.PublicAccess = String(publicAccess);
+        params.AccessPassword = publicAccess ? qs("#pma-password", m.el).value : "";
+        if (publicAccess && (!params.Host || !port.value || !port.checkValidity() || params.AccessPassword.length < 12)) {
           toast("请填写访问地址、有效端口和至少 12 位的访问密码", "error");
           return;
         }
@@ -6126,7 +6162,7 @@ PAGES.databases = {
         var actions = button("tools", "工具");
         if (!isSystem) {
           actions = button("backup", "备份") + button("import", "导入") + actions;
-          if (nativePMA || legacyPMA) actions += button("pma", "phpMyAdmin");
+          if (nativePMA || legacyPMA) actions += button("pma", nativePMA ? "管理" : "phpMyAdmin");
           if (mysql || conn) actions += button("permissions", "权限");
           if (conn) actions += button("rotate", "改密");
           else if (!failed && editable) actions += button("account", "创建账号");

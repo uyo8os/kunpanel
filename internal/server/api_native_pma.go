@@ -69,13 +69,16 @@ func (s *Server) installNativePMA(w http.ResponseWriter, params map[string]strin
 	} else {
 		opt.PHP, opt.Host = params["PHP"], strings.Trim(strings.TrimSpace(params["Host"]), "[]")
 		opt.Port, _ = strconv.Atoi(params["Port"])
+		opt.PanelOnly = params["PublicAccess"] == "false"
 		if err := opt.Validate(); err != nil {
 			Fail(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := nativepma.ValidateAccessPassword(password); err != nil {
-			Fail(w, http.StatusBadRequest, err.Error())
-			return
+		if !opt.PanelOnly {
+			if err := nativepma.ValidateAccessPassword(password); err != nil {
+				Fail(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 	}
 	minor, err := nativephp.Minor(opt.PHP)
@@ -126,6 +129,8 @@ func (s *Server) installNativePMA(w http.ResponseWriter, params map[string]strin
 }
 
 func (s *Server) nativePMAAction(w http.ResponseWriter, action string) {
+	unlockNG := lockAppOp("nginx")
+	defer unlockNG()
 	unlock := lockAppOp(appstore.NativePMAKey)
 	defer unlock()
 	if _, ok := appstore.NativePMAInstance(); !ok {
@@ -145,6 +150,9 @@ func (s *Server) nativePMAAction(w http.ResponseWriter, action string) {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if action == "stop" || action == "uninstall" {
+		s.pmaPanel.revoke("")
+	}
 	OK(w, nil)
 }
 
@@ -154,18 +162,26 @@ func (s *Server) nativePMAInfo(w http.ResponseWriter) {
 		Fail(w, http.StatusBadRequest, "无法读取原生 phpMyAdmin 配置")
 		return
 	}
-	OK(w, map[string]any{"version": nativepma.Version(), "status": nativepma.Status(), "settings": opt, "url": opt.URL(), "username": nativepma.AccessUser})
+	OK(w, map[string]any{"version": nativepma.Version(), "status": nativepma.Status(), "settings": opt,
+		"url": opt.URL(), "username": nativepma.AccessUser, "public_password_configured": nativepma.HasPublicPassword()})
 }
 
 func (s *Server) nativePMAAccess(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Database string `json:"database"`
 		Name     string `json:"name"`
+		Mode     string `json:"mode"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		Fail(w, http.StatusBadRequest, "请求格式有误")
 		return
 	}
+	if req.Mode != "" && req.Mode != "public" && req.Mode != "panel" {
+		Fail(w, http.StatusBadRequest, "无效的 phpMyAdmin 访问方式")
+		return
+	}
+	unlockNG := lockAppOp("nginx")
+	defer unlockNG()
 	unlock := lockAppOp(appstore.NativePMAKey)
 	defer unlock()
 	opt, err := nativepma.ReadSettings()
@@ -173,23 +189,75 @@ func (s *Server) nativePMAAccess(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "原生 phpMyAdmin 未运行")
 		return
 	}
+	if req.Mode != "panel" && opt.PanelOnly {
+		Fail(w, http.StatusBadRequest, "phpMyAdmin 公共访问已关闭，请通过面板访问")
+		return
+	}
 	dbs := managedPMADatabases()
 	if err := nativepma.ConfigureDatabases(dbs); err != nil {
 		Fail(w, http.StatusBadRequest, "同步数据库实例失败: "+err.Error())
 		return
 	}
-	address := opt.URL()
+	serverID := 0
 	for _, db := range dbs {
 		if db.Key == req.Database {
-			q := url.Values{"server": {strconv.Itoa(db.ServerID())}}
-			if req.Name != "" {
-				q.Set("db", req.Name)
-			}
-			address += "?" + q.Encode()
+			serverID = db.ServerID()
 			break
 		}
 	}
+	if req.Mode == "panel" {
+		if req.Database != "" && serverID == 0 {
+			Fail(w, http.StatusBadRequest, "phpMyAdmin 无法找到所选数据库实例")
+			return
+		}
+		if err := nativepma.EnsurePanelAccess(); err != nil {
+			Fail(w, http.StatusBadGateway, "面板入口未就绪: "+err.Error())
+			return
+		}
+		address, err := s.openPanelPMA(w, r, req.Database, req.Name, serverID)
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		OK(w, map[string]string{"url": address})
+		return
+	}
+	address := opt.URL()
+	if serverID > 0 {
+		q := url.Values{"server": {strconv.Itoa(serverID)}}
+		if req.Name != "" {
+			q.Set("db", req.Name)
+		}
+		address += "?" + q.Encode()
+	}
 	OK(w, map[string]string{"url": address})
+}
+
+func (s *Server) nativePMAPublicAccess(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled  *bool  `json:"enabled"`
+		Port     int    `json:"port"`
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &req); err != nil || req.Enabled == nil {
+		Fail(w, http.StatusBadRequest, "请选择是否启用公共访问")
+		return
+	}
+	unlockNG := lockAppOp("nginx")
+	defer unlockNG()
+	unlock := lockAppOp(appstore.NativePMAKey)
+	defer unlock()
+	if *req.Enabled {
+		if err := nativepma.ConfigureDatabases(managedPMADatabases()); err != nil {
+			Fail(w, http.StatusBadRequest, "更新 phpMyAdmin 运行配置失败: "+err.Error())
+			return
+		}
+	}
+	if err := nativepma.SetPublicAccess(*req.Enabled, req.Port, req.Password); err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	OK(w, nil)
 }
 
 func (s *Server) nativePMAAccessPasswordGet(w http.ResponseWriter, r *http.Request) {

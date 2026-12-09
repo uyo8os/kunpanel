@@ -6,6 +6,7 @@ import "net/http"
 func (s *Server) registerAPI() {
 	m := s.mux
 	wrap := s.auth
+	m.HandleFunc("/phpmyadmin/{pma}/{path...}", s.servePanelPMA)
 
 	// 认证
 	m.Handle("GET /api/v1/auth/captcha", http.HandlerFunc(s.handleCaptcha))
