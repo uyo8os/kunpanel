@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -35,6 +36,8 @@ type Job struct {
 	Type      string `json:"type"` // shell / backup / sitebackup / logrotate / dbbackup / trashclean / panelbackup / containerlog / buildcache
 	Spec      string `json:"spec"` // 标准 5 位 cron 表达式
 	Command   string `json:"command"`
+	RunUser   string `json:"run_user,omitempty"`
+	WorkDir   string `json:"work_dir,omitempty"`
 	BackupSrc string `json:"backup_src,omitempty"`
 	BackupDir string `json:"backup_dir,omitempty"`
 	SiteID    string `json:"site_id,omitempty"`
@@ -306,6 +309,23 @@ func validateJob(j *Job) error {
 		if strings.TrimSpace(j.Command) == "" {
 			return fmt.Errorf("命令不能为空")
 		}
+		j.RunUser = strings.TrimSpace(j.RunUser)
+		if j.RunUser != "" {
+			if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+				return fmt.Errorf("选择脚本运行用户需要以 root 运行的 Linux 面板服务")
+			}
+			if _, err := user.Lookup(j.RunUser); err != nil {
+				return fmt.Errorf("运行用户 %q 不存在", j.RunUser)
+			}
+		}
+		j.WorkDir = strings.TrimSpace(j.WorkDir)
+		if j.WorkDir != "" {
+			info, err := os.Stat(j.WorkDir)
+			if !filepath.IsAbs(j.WorkDir) || err != nil || !info.IsDir() {
+				return fmt.Errorf("请选择已存在的工作目录绝对路径")
+			}
+			j.WorkDir = filepath.Clean(j.WorkDir)
+		}
 	}
 	return nil
 }
@@ -526,10 +546,16 @@ func execute(j Job) (string, error) {
 	defer cancel()
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
+		if j.RunUser != "" {
+			return "", fmt.Errorf("当前系统无法以指定用户运行任务")
+		}
 		cmd = exec.CommandContext(ctx, "cmd", "/C", j.Command)
+	} else if j.RunUser != "" {
+		cmd = exec.CommandContext(ctx, "runuser", "-u", j.RunUser, "--", "sh", "-c", j.Command)
 	} else {
 		cmd = exec.CommandContext(ctx, "sh", "-c", j.Command)
 	}
+	cmd.Dir = j.WorkDir
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }

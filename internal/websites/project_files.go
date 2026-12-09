@@ -3,15 +3,47 @@ package websites
 import (
 	"fmt"
 	"net/url"
+	"os/user"
+	"path/filepath"
+	"runtime"
 	"strings"
+
+	"kunpanel/internal/nativephp"
 )
 
-// ProjectFileUser is the owner of files deployed through a native PHP site.
+// ProjectFileUser is the owner of new files in a panel-managed website.
 func ProjectFileUser(site Site) (string, error) {
-	if site.Type != "php" || site.PHPMode != "native" {
-		return "", fmt.Errorf("站点文件权限管理适用于原生 PHP 站点")
+	if site.Type == "php" && site.PHPMode == "native" {
+		return sitePHPUser(site)
 	}
-	return sitePHPUser(site)
+	if site.Type == "static" && runtime.GOOS == "linux" {
+		account, err := user.Lookup(nativephp.SharedWorkerUser)
+		if err == nil && account.Uid != "0" && account.Gid != "0" {
+			return account.Username, nil
+		}
+	}
+	return "", fmt.Errorf("此网站未配置面板网站运行账号")
+}
+
+// ProjectSiteAtPath locates the most specific managed website even when the
+// administrator reached its directory through the global file manager.
+func ProjectSiteAtPath(path string) (Site, bool) {
+	if !filepath.IsAbs(path) || runtime.GOOS != "linux" {
+		return Site{}, false
+	}
+	sites, _ := List()
+	var match Site
+	for _, site := range sites {
+		if site.Root == "" || len(site.Root) <= len(match.Root) || !pathWithin(site.Root, path) {
+			continue
+		}
+		match = site
+	}
+	if match.Type == "php" && match.PHPMode == "native" {
+		return match, true
+	}
+	_, err := ProjectFileUser(match)
+	return match, match.ID != "" && err == nil
 }
 
 type ProjectGitSource struct {

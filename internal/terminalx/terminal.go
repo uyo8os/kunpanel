@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -88,10 +89,30 @@ func ConsumeTicket(tk, site string) bool {
 	return time.Now().Before(entry.expires)
 }
 
+func StartDirectory(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("终端目录须为绝对路径")
+	}
+	path = filepath.Clean(path)
+	info, err := os.Stat(path)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("终端目录不存在或不可访问")
+	}
+	return path, nil
+}
+
 // Handle WebSocket 终端入口。Linux/macOS 使用 PTY;Windows 使用管道 shell(功能受限)。
 // 鉴权由调用方(server.handleTerminal)完成;票据是一次性的,此处不得重复校验,
 // 否则票据被二次消费必然 401(终端无法连接的根因)。
 func Handle(w http.ResponseWriter, r *http.Request) {
+	directory, err := StartDirectory(r.URL.Query().Get("path"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -101,7 +122,7 @@ func Handle(w http.ResponseWriter, r *http.Request) {
 	logsx.AppendOp(r.RemoteAddr, "打开", "终端会话", "", 200)
 
 	if runtime.GOOS == "windows" {
-		handlePiped(conn)
+		handlePiped(conn, directory)
 		return
 	}
 
@@ -138,12 +159,15 @@ func Handle(w http.ResponseWriter, r *http.Request) {
 		shell = "/bin/sh"
 	}
 	cmd := exec.Command(shell)
+	cmd.Dir = directory
 	// 与 SSH 登录一致:从当前用户家目录开始,而不是面板进程的工作目录
-	if u, uerr := user.Current(); uerr == nil && u.HomeDir != "" {
-		cmd.Dir = u.HomeDir
-	}
-	if _, herr := os.Stat(cmd.Dir); herr != nil {
+	if cmd.Dir == "" {
 		cmd.Dir = "/"
+		if account, err := user.Current(); err == nil && account.HomeDir != "" {
+			if directory, err := StartDirectory(account.HomeDir); err == nil {
+				cmd.Dir = directory
+			}
+		}
 	}
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 	ptmx, err := pty.Start(cmd)
@@ -201,12 +225,13 @@ func Handle(w http.ResponseWriter, r *http.Request) {
 }
 
 // handlePiped Windows 降级方案:PowerShell 管道(非交互 TTY,支持基本命令)
-func handlePiped(conn *websocket.Conn) {
+func handlePiped(conn *websocket.Conn, directory string) {
 	shell := "powershell"
 	if _, err := exec.LookPath("powershell"); err != nil {
 		shell = "cmd"
 	}
 	cmd := exec.Command(shell)
+	cmd.Dir = directory
 	stdin, _ := cmd.StdinPipe()
 	stdout, _ := cmd.StdoutPipe()
 	cmd.Stderr = cmd.Stdout

@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"os/user"
 
 	"kunpanel/internal/authx"
 	"kunpanel/internal/config"
@@ -25,12 +26,22 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 
 // handleTerminalTicket 签发一次性终端连接票据(需已登录)
 func (s *Server) handleTerminalTicket(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	directory, err := terminalx.StartDirectory(r.URL.Query().Get("path"))
+	if err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	ticket := terminalx.IssueTicket("")
 	if ticket == "" {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	OK(w, map[string]string{"ticket": ticket})
+	reply := map[string]string{"ticket": ticket, "directory": directory}
+	if account, err := user.Current(); err == nil {
+		reply["user"] = account.Username
+	}
+	OK(w, reply)
 }
 
 func (s *Server) handleSiteTerminalTicket(w http.ResponseWriter, r *http.Request) {

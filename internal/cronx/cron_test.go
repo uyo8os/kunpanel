@@ -2,11 +2,36 @@ package cronx
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestShellTaskUsesSelectedUserAndDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		t.Skip("selecting a system account needs Linux root")
+	}
+	if _, err := exec.LookPath("runuser"); err != nil {
+		t.Skip("runuser is unavailable")
+	}
+	directory := t.TempDir()
+	for _, path := range []string{directory, filepath.Dir(directory)} {
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	job := Job{Type: "shell", Command: "id -un && pwd", RunUser: "nobody", WorkDir: directory}
+	if err := validateJob(&job); err != nil {
+		t.Fatal(err)
+	}
+	output, err := execute(job)
+	if err != nil || strings.TrimSpace(output) != "nobody\n"+directory {
+		t.Fatalf("unexpected user or directory: %q %v", output, err)
+	}
+}
 
 // 同一分钟只评估一次:30s tick 与分钟边界不对齐时,相邻两个 tick 会算出
 // 同一分钟(如 :37 tick 与下一分钟的 :07 tick),快任务曾因此每次到点跑两遍
@@ -64,11 +89,11 @@ func TestNextSemantics(t *testing.T) {
 		expr string
 		want string
 	}{
-		{"30 1 * * *", "2026-10-17 01:30"},          // 每天次日
-		{"0 3 15 * *", "2026-11-15 03:00"},           // 每月 15 日(10 月已过)
-		{"0 4 * * 0", "2026-10-18 04:00"},            // 周日(10/16 周五)
-		{"*/5 * * * *", "2026-10-16 20:05"},          // 每 5 分钟
-		{"0 0 31 2 *", ""},                           // 2 月无 31 日:一年内无匹配
+		{"30 1 * * *", "2026-10-17 01:30"},  // 每天次日
+		{"0 3 15 * *", "2026-11-15 03:00"},  // 每月 15 日(10 月已过)
+		{"0 4 * * 0", "2026-10-18 04:00"},   // 周日(10/16 周五)
+		{"*/5 * * * *", "2026-10-16 20:05"}, // 每 5 分钟
+		{"0 0 31 2 *", ""},                  // 2 月无 31 日:一年内无匹配
 	}
 	for _, c := range cases {
 		got, err := Next(c.expr, from)

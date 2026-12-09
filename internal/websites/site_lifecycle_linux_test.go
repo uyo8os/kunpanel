@@ -41,12 +41,26 @@ func TestCreateAndToggleNativePHPSite(t *testing.T) {
 		t.Fatal(err)
 	}
 	database := SiteDatabase{Instance: "mysql", Name: "project"}
-	site, err := Create(CreateOpts{Domain: "php.test", SiteType: "php", PhpKey: "php85", Database: &database})
+	site, err := Create(CreateOpts{Domain: "php.test\napi.php.test:8081", SiteType: "php", PhpKey: "php85", Database: &database})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !site.Enabled || site.PHPMode != "native" || site.RunDir != "" {
 		t.Fatalf("unexpected PHP site: %+v", site)
+	}
+	config, err := GetSiteConf(site.ID)
+	if err != nil || !strings.Contains(config, "listen 8081;") || !strings.Contains(config, "server_name php.test api.php.test;") {
+		t.Fatalf("domain bindings missing from the site: %v\n%s", err, config)
+	}
+	if _, err := Create(CreateOpts{Domain: "other.test api.php.test", Port: 8081, SiteType: "static"}); err == nil {
+		t.Fatal("created an overlapping alias on an existing site listener")
+	}
+	empty, err := Create(CreateOpts{Domain: "empty.test", SiteType: "php", PhpKey: "php85", SkipHomepage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(empty.Root); err != nil || len(entries) != 0 {
+		t.Fatalf("site meant for import was not empty: %v %v", entries, err)
 	}
 	if got, err := GetSite(site.ID); err != nil || got.Database == nil || *got.Database != database {
 		t.Fatalf("missing database reference after reload: %+v, %v", got, err)

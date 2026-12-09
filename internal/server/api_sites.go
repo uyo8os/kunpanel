@@ -24,7 +24,10 @@ func (s *Server) handleSiteList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNginxStatus(w http.ResponseWriter, r *http.Request) {
-	OK(w, websites.DetectNginx())
+	OK(w, struct {
+		websites.ReloadMode
+		WebRoot string `json:"web_root"`
+	}{websites.DetectNginx(), websites.WebRoot()})
 }
 
 // handleSiteUpdate 编辑站点(代理目标 / 端口 / 备注)
@@ -35,17 +38,18 @@ func (s *Server) handleSiteUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ProxyTo   string `json:"proxy_to"`
-		ProxyHost string `json:"proxy_host"` // 发往上游的 Host 头(空 = $http_host)
-		Remark    string `json:"remark"`
-		PhpKey    string `json:"php_key"` // PHP 站点:切换 PHP 实例(多版本)
-		Port      int    `json:"port"`
+		Domain    *string `json:"domain"`
+		ProxyTo   string  `json:"proxy_to"`
+		ProxyHost string  `json:"proxy_host"` // 发往上游的 Host 头(空 = $http_host)
+		Remark    string  `json:"remark"`
+		PhpKey    string  `json:"php_key"` // PHP 站点:切换 PHP 实例(多版本)
+		Port      int     `json:"port"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if err := websites.UpdateSiteDetails(id, req.ProxyTo, req.Remark, req.Port, req.ProxyHost, req.PhpKey); err != nil {
+	if err := websites.UpdateSiteDetailsAndDomains(id, req.ProxyTo, req.Remark, req.Port, req.ProxyHost, req.PhpKey, req.Domain); err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -90,17 +94,18 @@ func (s *Server) handleSiteSetType(w http.ResponseWriter, r *http.Request) {
 }
 
 type siteAddReq struct {
-	Domain     string                `json:"domain"`
-	Type       string                `json:"type"`
-	ProxyTo    string                `json:"proxy_to"`
-	ProxyHost  string                `json:"proxy_host"` // 发往上游的 Host 头(空 = $http_host)
-	Port       int                   `json:"port"`
-	Remark     string                `json:"remark"`
-	RootDir    string                `json:"root_dir"`
-	DbInstance string                `json:"db_instance"`
-	DbName     string                `json:"db_name"`
-	DbAccount  *dbmgr.AccountOptions `json:"db_account"`
-	FTPAccount *struct {
+	Domain       string                `json:"domain"`
+	Type         string                `json:"type"`
+	ProxyTo      string                `json:"proxy_to"`
+	ProxyHost    string                `json:"proxy_host"` // 发往上游的 Host 头(空 = $http_host)
+	Port         int                   `json:"port"`
+	Remark       string                `json:"remark"`
+	RootDir      string                `json:"root_dir"`
+	SkipHomepage bool                  `json:"skip_homepage"`
+	DbInstance   string                `json:"db_instance"`
+	DbName       string                `json:"db_name"`
+	DbAccount    *dbmgr.AccountOptions `json:"db_account"`
+	FTPAccount   *struct {
 		Name     string `json:"name"`
 		Password string `json:"password"`
 	} `json:"ftp_account"`
@@ -125,7 +130,7 @@ func (s *Server) handleSiteAdd(w http.ResponseWriter, r *http.Request) {
 	site, err := websites.Create(websites.CreateOpts{
 		Domain: req.Domain, SiteType: req.Type, ProxyTo: req.ProxyTo,
 		ProxyHost: req.ProxyHost, RootDir: req.RootDir, Remark: req.Remark, Port: req.Port, PhpKey: req.PhpKey,
-		Database: database,
+		Database: database, SkipHomepage: req.SkipHomepage,
 	})
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
@@ -190,7 +195,8 @@ func createSiteFTP(id, name, password string) error {
 	if err != nil {
 		return err
 	}
-	return nativeftp.ChangeAccount("add", name, password, site.ID, site.Root, true)
+	owner, _ := websites.ProjectFileUser(site)
+	return nativeftp.ChangeAccount("add", name, password, site.ID, site.Root, owner, true)
 }
 
 func (s *Server) handleSiteResources(w http.ResponseWriter, r *http.Request) {

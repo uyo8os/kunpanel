@@ -56,13 +56,14 @@ func validateDomains(domain string) error {
 
 // Site 一个网站条目
 type Site struct {
-	ID      string `json:"id"`
-	Domain  string `json:"domain"` // 多个用空格分隔
-	Alias   string `json:"alias"`
-	Type    string `json:"type"` // static / php / phpfpm / proxy
-	Root    string `json:"root"`
-	RunDir  string `json:"run_dir,omitempty"` // 主站运行目录，相对于 Root
-	ProxyTo string `json:"proxy_to"`
+	ID             string          `json:"id"`
+	Domain         string          `json:"domain"` // 多个用空格分隔
+	DomainBindings []DomainBinding `json:"domain_bindings,omitempty"`
+	Alias          string          `json:"alias"`
+	Type           string          `json:"type"` // static / php / phpfpm / proxy
+	Root           string          `json:"root"`
+	RunDir         string          `json:"run_dir,omitempty"` // 主站运行目录，相对于 Root
+	ProxyTo        string          `json:"proxy_to"`
 	// 反代/PHP 站点发送给上游的 Host 头:空 = $http_host(默认),
 	// 可自定义域名或变量(如 api.example.com、$host)
 	ProxyHost   string `json:"proxy_host,omitempty"`
@@ -299,16 +300,17 @@ func List() ([]Site, error) {
 
 // CreateOpts 创建站点参数
 type CreateOpts struct {
-	Domain    string
-	SiteType  string // static / php / phpfpm / proxy
-	ProxyTo   string // proxy 类型必填
-	ProxyHost string // 可选:发往上游的 Host 头(空 = $http_host)
-	RootDir   string // 可选:自定义根目录(默认自动生成)
-	Remark    string
-	Port      int
-	PhpKey    string // php 类型:PHP 实例键(php/php82...;空=默认)
-	FpmPass   string // phpfpm 类型:fastcgi 上游(如 172.17.0.1:9072)
-	Database  *SiteDatabase
+	Domain       string
+	SiteType     string // static / php / phpfpm / proxy
+	ProxyTo      string // proxy 类型必填
+	ProxyHost    string // 可选:发往上游的 Host 头(空 = $http_host)
+	RootDir      string // 可选:自定义根目录(默认自动生成)
+	Remark       string
+	Port         int
+	PhpKey       string // php 类型:PHP 实例键(php/php82...;空=默认)
+	FpmPass      string // phpfpm 类型:fastcgi 上游(如 172.17.0.1:9072)
+	Database     *SiteDatabase
+	SkipHomepage bool
 }
 
 // Add 新建站点(兼容旧签名)
@@ -321,10 +323,6 @@ func Create(o CreateOpts) (*Site, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	load()
-	domain := strings.TrimSpace(strings.Join(strings.Fields(o.Domain), " "))
-	if err := validateDomains(domain); err != nil {
-		return nil, err
-	}
 	if o.SiteType != "static" && o.SiteType != "proxy" && o.SiteType != "php" && o.SiteType != "phpfpm" {
 		return nil, fmt.Errorf("不支持的站点类型")
 	}
@@ -334,14 +332,20 @@ func Create(o CreateOpts) (*Site, error) {
 	if o.SiteType == "proxy" && strings.TrimSpace(o.ProxyTo) == "" {
 		return nil, fmt.Errorf("代理目标不能为空")
 	}
-	if o.Port <= 0 {
+	if o.Port == 0 {
 		o.Port = 80
 	}
-	for _, s := range list {
-		if s.Domain == domain && s.Port == o.Port {
-			return nil, fmt.Errorf("站点已存在: %s:%d", domain, o.Port)
-		}
+	if o.Port < 1 || o.Port > 65535 {
+		return nil, fmt.Errorf("监听端口须在 1 到 65535 之间")
 	}
+	s := &Site{Type: o.SiteType, Port: o.Port, Enabled: true, Remark: o.Remark, Database: o.Database}
+	if err := bindSiteDomains(s, o.Domain); err != nil {
+		return nil, err
+	}
+	if err := checkSiteDomainConflict(*s); err != nil {
+		return nil, err
+	}
+	domain := s.Domain
 	id := fmt.Sprintf("site_%d", time.Now().UnixNano())
 	// 站点目录以主域名命名(kun.bh.cx),比数字 ID 直观;重名追加序号,
 	// 非法字符转连字符,通配符剥掉 *. 前缀,极端情况回退站点 ID
@@ -367,12 +371,7 @@ func Create(o CreateOpts) (*Site, error) {
 			break
 		}
 	}
-	s := &Site{
-		ID: id, Domain: domain, Alias: strings.Fields(domain)[0], Type: o.SiteType,
-		Port: o.Port, Enabled: true,
-		CreatedAt: time.Now().Format("2006-01-02 15:04:05"), Remark: o.Remark,
-		Root: filepath.Join(webroot, dirBase), Database: o.Database,
-	}
+	s.ID, s.CreatedAt, s.Root = id, time.Now().Format("2006-01-02 15:04:05"), filepath.Join(webroot, dirBase)
 	if o.SiteType == "php" {
 		// PHP 站点:全部请求转发到所选 PHP 运行时实例,容器内按站点目录区分;
 		// 上游路径在根目录最终确定后赋值(见下方自定义根目录之后)
@@ -401,14 +400,12 @@ func Create(o CreateOpts) (*Site, error) {
 		}
 	}
 	if o.SiteType != "proxy" {
-		if s.PHPMode == "native" {
-			username, err := sitePHPUser(*s)
-			if err != nil {
-				return nil, err
-			}
+		if username, err := ProjectFileUser(*s); err == nil {
 			if err := prepareNativePHPSiteDirectory(s.Root, username); err != nil {
 				return nil, err
 			}
+		} else if s.PHPMode == "native" {
+			return nil, err
 		} else if err := os.MkdirAll(s.Root, 0o755); err != nil {
 			return nil, err
 		}
@@ -427,26 +424,26 @@ func Create(o CreateOpts) (*Site, error) {
 		// 挂载变更可能重建了容器(容器 ID 变化),主动失效快照缓存
 		dockerx.InvalidateDockerCache()
 		index := filepath.Join(s.Root, "index.html")
-		if !fileExists(index) {
-			_ = util.AtomicWrite(index, []byte(fmt.Sprintf(`<!DOCTYPE html>
+		if !o.SkipHomepage && !fileExists(index) {
+			_ = writeSiteHomepage(index, fmt.Sprintf(`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>%s</title></head>
 <body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:90vh">
 <h1>%s 部署成功 — 由坤面板驱动</h1>
 </body></html>
-`, domain, domain)), 0o644)
+`, domain, domain))
 		}
 		// PHP 站点默认文件加 index.php(php:apache 容器 DirectoryIndex 默认
 		// index.php 优先,phpfpm 的 index 指令也以 index.php 打头,见 writeConf)
-		if o.SiteType == "php" || o.SiteType == "phpfpm" {
+		if !o.SkipHomepage && (o.SiteType == "php" || o.SiteType == "phpfpm") {
 			phpIdx := filepath.Join(s.Root, "index.php")
 			if !fileExists(phpIdx) {
-				_ = util.AtomicWrite(phpIdx, []byte(fmt.Sprintf(`<?php
+				_ = writeSiteHomepage(phpIdx, fmt.Sprintf(`<?php
 // 由坤面板生成,可自行替换
 echo '<!DOCTYPE html><html><head><meta charset="utf-8"><title>%s</title></head>';
 echo '<body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:90vh">';
 echo '<h1>%s 部署成功 — PHP ' . PHP_VERSION . '</h1>';
 echo '</body></html>';
-`, domain, domain)), 0o644)
+`, domain, domain))
 			}
 		}
 	}
@@ -479,15 +476,22 @@ echo '</body></html>';
 	return s, nil
 }
 
-// UpdateDomains 修改站点域名(域名管理)
-func UpdateDomains(id, domain string) error {
-	domain = strings.Join(strings.Fields(domain), " ")
-	if err := validateDomains(domain); err != nil {
+func writeSiteHomepage(path, content string) error {
+	parent, err := os.Stat(filepath.Dir(path))
+	if err != nil {
 		return err
 	}
+	return util.AtomicWritePrepared(path, []byte(content), 0o644, func(file *os.File) error {
+		return util.CopyFileOwner(file, parent)
+	})
+}
+
+// UpdateDomains 修改站点域名(域名管理)
+func UpdateDomains(id, domain string) error {
 	_, err := updateSiteSettings(id, func(site *Site) error {
-		site.Domain = domain
-		site.Alias = strings.Fields(domain)[0]
+		if err := bindSiteDomains(site, domain); err != nil {
+			return err
+		}
 		return checkSiteDomainConflict(*site)
 	})
 	return err
@@ -495,16 +499,25 @@ func UpdateDomains(id, domain string) error {
 
 func checkSiteDomainConflict(site Site) error {
 	domains := make(map[string]bool)
+	ports := make(map[int]bool)
+	for _, port := range siteHTTPPorts(site) {
+		ports[port] = true
+	}
 	for _, domain := range strings.Fields(site.Domain) {
 		domains[strings.ToLower(domain)] = true
 	}
 	for _, other := range list {
-		if other.ID == site.ID || other.Port != site.Port {
+		if other.ID == site.ID {
 			continue
 		}
-		for _, domain := range strings.Fields(other.Domain) {
-			if domains[strings.ToLower(domain)] {
-				return fmt.Errorf("域名 %s 已被站点 %s（端口 %d）占用", domain, other.Alias, other.Port)
+		for _, port := range siteHTTPPorts(other) {
+			if !ports[port] {
+				continue
+			}
+			for _, domain := range strings.Fields(other.Domain) {
+				if domains[strings.ToLower(domain)] {
+					return fmt.Errorf("域名 %s 已被站点 %s（端口 %d）占用", domain, other.Alias, port)
+				}
 			}
 		}
 	}
@@ -787,6 +800,10 @@ func UpdateSiteEx(id, proxyTo, remark string, port int, proxyHost string) error 
 
 // UpdateSiteDetails applies all fields of the basic settings form as one change.
 func UpdateSiteDetails(id, proxyTo, remark string, port int, proxyHost, phpKey string) error {
+	return UpdateSiteDetailsAndDomains(id, proxyTo, remark, port, proxyHost, phpKey, nil)
+}
+
+func UpdateSiteDetailsAndDomains(id, proxyTo, remark string, port int, proxyHost, phpKey string, domains *string) error {
 	if port <= 0 {
 		port = 80
 	}
@@ -800,8 +817,14 @@ func UpdateSiteDetails(id, proxyTo, remark string, port int, proxyHost, phpKey s
 		if site.Type != "php" || strings.TrimSpace(proxyTo) != "" {
 			site.ProxyTo = strings.TrimSpace(proxyTo)
 		}
-		site.Remark, site.Port = remark, port
+		site.Remark = remark
+		updatePrimarySitePort(site, port)
 		site.ProxyHost = SanitizeProxyHost(proxyHost)
+		if domains != nil {
+			if err := bindSiteDomains(site, *domains); err != nil {
+				return err
+			}
+		}
 		if err := checkSiteDomainConflict(*site); err != nil {
 			return err
 		}
@@ -878,6 +901,7 @@ func SetSiteType(id, newType, target, phpKey, proxyHost string) error {
 			return fmt.Errorf("代理目标不能为空")
 		}
 		site.ProxyTo = target
+		site.DomainBindings = nil
 	case "php":
 		if err := bindSitePHP(site, phpKey); err != nil {
 			mu.Unlock()
@@ -1096,13 +1120,14 @@ func renderSiteConf(site Site, mode ReloadMode) (string, error) {
 		extraListen = " default_server"
 	}
 	b.WriteString("server {\n")
-	if redirectActive && s.Port == 80 {
-		b.WriteString("    listen 443 ssl" + h2 + extraListen + ";\n")
-	} else {
-		b.WriteString(fmt.Sprintf("    listen %d;\n", s.Port))
-		if s.SslCertID != "" {
-			b.WriteString("    listen 443 ssl" + h2 + extraListen + ";\n")
+	for _, port := range siteHTTPPorts(*s) {
+		if (redirectActive && s.Port == 80 && port == 80) || (s.SslCertID != "" && port == 443) {
+			continue
 		}
+		fmt.Fprintf(&b, "    listen %d;\n", port)
+	}
+	if s.SslCertID != "" {
+		b.WriteString("    listen 443 ssl" + h2 + extraListen + ";\n")
 	}
 	b.WriteString(fmt.Sprintf("    server_name %s;\n", s.Domain))
 	if s.Maintenance {

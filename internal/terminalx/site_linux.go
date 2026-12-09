@@ -88,7 +88,7 @@ func siteShell(directory, username, php string) (*exec.Cmd, error) {
 	}
 	cmd := exec.Command("/bin/sh", "-i")
 	cmd.Dir = directory
-	cmd.Env = []string{"PATH=" + bin + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "TERM=dumb", "LANG=C.UTF-8", "USER=" + username, "LOGNAME=" + username, "PS1=$ "}
+	cmd.Env = []string{"PATH=" + bin + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "TERM=xterm-256color", "LANG=C.UTF-8", "USER=" + username, "LOGNAME=" + username, "PS1=$ "}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: groups}}
 	return cmd, nil
 }

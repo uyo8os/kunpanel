@@ -167,7 +167,7 @@ func (s *Server) nativeFTPRuntimeAction(w http.ResponseWriter, r *http.Request) 
 			}
 			break
 		}
-		home := ""
+		home, owner := "", ""
 		if req.SiteID != "" && (action == "account-add" || action == "account-edit") {
 			site, err := websites.GetSite(req.SiteID)
 			if err != nil {
@@ -175,8 +175,9 @@ func (s *Server) nativeFTPRuntimeAction(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			home = site.Root
+			owner, _ = websites.ProjectFileUser(site)
 		}
-		err = nativeftp.ChangeAccount(action[len("account-"):], req.Name, req.Password, req.SiteID, home, req.Enabled)
+		err = nativeftp.ChangeAccount(action[len("account-"):], req.Name, req.Password, req.SiteID, home, owner, req.Enabled)
 	case "service-log", "transfer-log":
 		w.Header().Set("Cache-Control", "no-store")
 		var log string

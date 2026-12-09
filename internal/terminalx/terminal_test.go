@@ -1,6 +1,9 @@
 package terminalx
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestSiteTicketScope(t *testing.T) {
 	ticket := IssueTicket("site_1")
@@ -13,5 +16,17 @@ func TestSiteTicketScope(t *testing.T) {
 	global := IssueTicket("")
 	if ConsumeTicket(global, "site_1") || !ConsumeTicket(global, "") {
 		t.Fatal("global ticket scope changed")
+	}
+}
+
+func TestStartDirectory(t *testing.T) {
+	path := t.TempDir()
+	if got, err := StartDirectory(path); err != nil || got != path {
+		t.Fatalf("terminal selected %q: %v", got, err)
+	}
+	for _, invalid := range []string{"relative", filepath.Join(path, "missing")} {
+		if _, err := StartDirectory(invalid); err == nil {
+			t.Errorf("accepted invalid terminal directory %q", invalid)
+		}
 	}
 }

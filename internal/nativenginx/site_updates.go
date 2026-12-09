@@ -180,16 +180,31 @@ func patchSiteBlock(active, before, after string, live, prior, updated siteBlock
 		if log && !matches {
 			continue // preserve the site's explicit logging choices
 		}
+		if matches && key.name == "listen" {
+			for i := 0; i < min(len(liveFields), len(newFields)); i++ {
+				edits = append(edits, siteSettingEdits(after, liveFields[i], newFields[i])...)
+			}
+			if len(liveFields) > len(newFields) {
+				for _, field := range liveFields[len(newFields):] {
+					edits = append(edits, configEdit{field.start, field.end + 1, ""})
+				}
+			} else if len(newFields) > len(liveFields) {
+				var extra strings.Builder
+				for _, field := range newFields[len(liveFields):] {
+					extra.WriteString("\n    " + after[field.start:field.end+1])
+				}
+				position := live.start + 1
+				if len(liveFields) > 0 {
+					position = liveFields[len(liveFields)-1].end + 1
+				}
+				edits = append(edits, configEdit{position, position, extra.String()})
+			}
+			continue
+		}
 		if !matches || len(oldFields) > 1 || len(newFields) > 1 {
 			return nil, fmt.Errorf("%s 的 %s 指令与面板设置冲突，请在「配置文件」中调整", prior.names, key.name)
 		}
 		switch {
-		case len(oldFields) == 0 && key.name == "listen":
-			d := newFields[0]
-			edits = append(edits, configEdit{live.start + 1, live.start + 1, "\n    " + after[d.start:d.end+1]})
-		case len(newFields) == 0 && key.name == "listen":
-			d := liveFields[0]
-			edits = append(edits, configEdit{d.start, d.end + 1, ""})
 		case len(liveFields) == 1 && len(newFields) == 1 && len(liveFields[0].spans) != 0:
 			edits = append(edits, siteSettingEdits(after, liveFields[0], newFields[0])...)
 		default:

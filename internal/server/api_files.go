@@ -51,11 +51,28 @@ func (s *Server) handleFileList(w http.ResponseWriter, r *http.Request) {
 	if entries == nil {
 		entries = []filemgr.Entry{}
 	}
-	OK(w, map[string]any{
+	reply := map[string]any{
 		"path":    filepath.Clean(path),
 		"parent":  filepath.Dir(filepath.Clean(path)),
 		"entries": entries,
-	})
+	}
+	if site, ok := websites.ProjectSiteAtPath(path); ok {
+		if details, err := siteProjectDetails(site); err == nil {
+			reply["project"] = details
+		}
+	}
+	OK(w, reply)
+}
+
+func fileProject(w http.ResponseWriter, r *http.Request, path string) (*websites.Site, bool) {
+	if r.PathValue("id") != "" {
+		site, ok := siteFromRequest(w, r)
+		return &site, ok
+	}
+	if site, ok := websites.ProjectSiteAtPath(path); ok {
+		return &site, true
+	}
+	return nil, true
 }
 
 func (s *Server) handleFileContent(w http.ResponseWriter, r *http.Request) {
@@ -91,12 +108,12 @@ func (s *Server) handleFileSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var err error
-	if r.PathValue("id") != "" {
-		site, ok := siteFromRequest(w, r)
-		if !ok {
-			return
-		}
-		err = websites.SaveProjectFile(site, req.Path, strings.NewReader(req.Content))
+	site, ok := fileProject(w, r, req.Path)
+	if !ok {
+		return
+	}
+	if site != nil {
+		err = websites.SaveProjectFile(*site, req.Path, strings.NewReader(req.Content))
 	} else {
 		filemgr.Snapshot(req.Path)
 		err = filemgr.Write(req.Path, req.Content)
@@ -145,15 +162,15 @@ func (s *Server) handleFileHistoryRestore(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var err error
-	if r.PathValue("id") != "" {
-		site, ok := siteFromRequest(w, r)
-		if !ok {
-			return
-		}
+	site, ok := fileProject(w, r, req.Path)
+	if !ok {
+		return
+	}
+	if site != nil {
 		var data []byte
 		data, err = filemgr.HistoryContent(req.Path, req.TS)
 		if err == nil {
-			err = websites.SaveProjectFile(site, req.Path, bytes.NewReader(data))
+			err = websites.SaveProjectFile(*site, req.Path, bytes.NewReader(data))
 		}
 	} else {
 		err = filemgr.RestoreHistory(req.Path, req.TS)
@@ -172,12 +189,12 @@ func (s *Server) handleFileMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var err error
-	if r.PathValue("id") != "" {
-		site, ok := siteFromRequest(w, r)
-		if !ok {
-			return
-		}
-		err = websites.MkdirProject(site, req.Path)
+	site, ok := fileProject(w, r, req.Path)
+	if !ok {
+		return
+	}
+	if site != nil {
+		err = websites.MkdirProject(*site, req.Path)
 	} else {
 		err = filemgr.Mkdir(req.Path)
 	}
@@ -371,12 +388,13 @@ func (s *Server) handleFileExtract(w http.ResponseWriter, r *http.Request) {
 		dest = filepath.Join(filepath.Dir(req.Src), name+"_extracted")
 	}
 	var err error
-	if r.PathValue("id") != "" {
-		site, ok := siteFromRequest(w, r)
-		if !ok {
-			return
-		}
-		err = websites.ExtractProjectFile(site, req.Src, dest)
+	site, ok := fileProject(w, r, req.Src)
+	if !ok {
+		return
+	}
+	// The global endpoint also accepts explicit destinations outside a site.
+	if site != nil && (r.PathValue("id") != "" || sameProject(dest, site.ID)) {
+		err = websites.ExtractProjectFile(*site, req.Src, dest)
 	} else {
 		err = filemgr.Extract(req.Src, dest)
 	}
@@ -385,6 +403,11 @@ func (s *Server) handleFileExtract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	OK(w, map[string]string{"dest": dest})
+}
+
+func sameProject(path, id string) bool {
+	site, ok := websites.ProjectSiteAtPath(path)
+	return ok && site.ID == id
 }
 
 // handleFileDownload 下载文件
@@ -410,14 +433,6 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 
 // handleFileUpload 上传文件(multipart,单请求上限 1GB)
 func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
-	var site *websites.Site
-	if r.PathValue("id") != "" {
-		current, ok := siteFromRequest(w, r)
-		if !ok {
-			return
-		}
-		site = &current
-	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1024<<20)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		Fail(w, http.StatusBadRequest, "上传解析失败(超过 1GB 上限): "+err.Error())
@@ -427,6 +442,10 @@ func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 	dir := r.FormValue("path")
 	if dir == "" {
 		Fail(w, http.StatusBadRequest, "缺少目标目录")
+		return
+	}
+	site, ok := fileProject(w, r, dir)
+	if !ok {
 		return
 	}
 	files := r.MultipartForm.File["file"]

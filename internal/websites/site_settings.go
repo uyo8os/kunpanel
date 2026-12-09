@@ -20,24 +20,33 @@ import (
 )
 
 type SiteSettings struct {
-	Root          string `json:"root"`
-	RunDir        string `json:"run_dir"`
-	DocumentRoot  string `json:"document_root"`
-	IndexFiles    string `json:"index_files"`
-	DefaultIndex  string `json:"default_index"`
-	HasRunDir     bool   `json:"has_run_dir"`
-	HasIndex      bool   `json:"has_index"`
-	PHPUser       string `json:"php_user,omitempty"`
-	PHPCLI        string `json:"php_cli,omitempty"`
-	PHPLogin      string `json:"php_login,omitempty"`
-	HasPHPBasedir bool   `json:"has_php_basedir"`
-	PHPBasedir    bool   `json:"php_open_basedir"`
+	Root          string   `json:"root"`
+	RunDir        string   `json:"run_dir"`
+	DocumentRoot  string   `json:"document_root"`
+	IndexFiles    string   `json:"index_files"`
+	DefaultIndex  string   `json:"default_index"`
+	HasRunDir     bool     `json:"has_run_dir"`
+	RunDirs       []string `json:"run_dirs,omitempty"`
+	HasIndex      bool     `json:"has_index"`
+	PHPUser       string   `json:"php_user,omitempty"`
+	PHPCLI        string   `json:"php_cli,omitempty"`
+	PHPLogin      string   `json:"php_login,omitempty"`
+	HasPHPBasedir bool     `json:"has_php_basedir"`
+	PHPBasedir    bool     `json:"php_open_basedir"`
 }
 
 func SiteSettingsFor(s Site) SiteSettings {
 	settings := SiteSettings{
 		Root: s.Root, RunDir: s.RunDir, DocumentRoot: siteDocumentRoot(s),
 		IndexFiles: s.IndexFiles, HasRunDir: s.Type != "proxy",
+	}
+	if settings.HasRunDir {
+		entries, _ := os.ReadDir(s.Root)
+		for _, entry := range entries {
+			if entry.IsDir() {
+				settings.RunDirs = append(settings.RunDirs, entry.Name())
+			}
+		}
 	}
 	switch {
 	case s.Type == "static":

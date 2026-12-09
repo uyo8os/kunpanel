@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -62,7 +63,7 @@ func SiteAccounts(siteID string) ([]Account, error) {
 }
 
 // RebindSiteAccounts preserves passwords and publishes all changed home directories together.
-func RebindSiteAccounts(siteID, website string) (int, error) {
+func RebindSiteAccounts(siteID, website, websiteUser string) (int, error) {
 	stored, err := records()
 	if err != nil {
 		return 0, err
@@ -76,12 +77,12 @@ func RebindSiteAccounts(siteID, website string) (int, error) {
 			continue
 		}
 		if home == "" {
-			home, uid, gid, err = profile(a.Name, website)
+			home, uid, gid, err = profile(a.Name, website, websiteUser)
 			if err != nil {
 				return 0, err
 			}
 		}
-		if a.Home == home {
+		if a.Home == home && recordHasOwner(a.Record, uid, gid) {
 			continue
 		}
 		record, err := editRecord(a.Record, "", "usermod", a.Name, "-u", strconv.Itoa(uid), "-g", strconv.Itoa(gid), "-d", home)
@@ -172,7 +173,7 @@ func within(parent, child string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func profile(name, website string) (home string, uid, gid int, err error) {
+func profile(name, website, websiteUser string) (home string, uid, gid int, err error) {
 	uid, gid, err = ensureUser(ftpUser, io.Discard)
 	if err != nil {
 		return "", 0, 0, err
@@ -223,10 +224,27 @@ func profile(name, website string) (home string, uid, gid int, err error) {
 			return "", 0, 0, fmt.Errorf("网站上级目录须由 root 管理，避免 FTP 根目录被替换")
 		}
 	}
+	if websiteUser != "" {
+		account, err := user.Lookup(websiteUser)
+		if err != nil {
+			return "", 0, 0, fmt.Errorf("找不到网站运行用户 %s", websiteUser)
+		}
+		uid, uidErr := strconv.Atoi(account.Uid)
+		gid, gidErr := strconv.Atoi(account.Gid)
+		if uidErr != nil || gidErr != nil || uid < 100 || gid < 100 {
+			return "", 0, 0, fmt.Errorf("网站运行用户 %s 无法用于 FTP", websiteUser)
+		}
+		return home, uid, gid, nil
+	}
 	if siteUID, siteGID := owner(st); siteUID >= 100 && siteGID >= 100 {
 		uid, gid = siteUID, siteGID
 	}
 	return home, uid, gid, nil
+}
+
+func recordHasOwner(record string, uid, gid int) bool {
+	fields := strings.SplitN(record, ":", 5)
+	return len(fields) >= 4 && fields[2] == strconv.Itoa(uid) && fields[3] == strconv.Itoa(gid)
 }
 
 func editRecord(existing, password string, args ...string) (string, error) {
@@ -270,7 +288,7 @@ func editRecord(existing, password string, args ...string) (string, error) {
 }
 
 // ChangeAccount applies a create, edit, enable/disable, or delete in one DB switch.
-func ChangeAccount(action, name, password, siteID, website string, enabled bool) error {
+func ChangeAccount(action, name, password, siteID, website, websiteUser string, enabled bool) error {
 	if !accountName.MatchString(name) || strings.EqualFold(name, "anonymous") ||
 		strings.EqualFold(name, "ftp") || strings.EqualFold(name, "root") {
 		return fmt.Errorf("FTP 用户名须为 1 到 32 位字母、数字、点、下划线或连字符")
@@ -297,7 +315,7 @@ func ChangeAccount(action, name, password, siteID, website string, enabled bool)
 	}
 	switch action {
 	case "add":
-		home, uid, gid, err := profile(name, website)
+		home, uid, gid, err := profile(name, website, websiteUser)
 		if err != nil {
 			return err
 		}
@@ -312,16 +330,19 @@ func ChangeAccount(action, name, password, siteID, website string, enabled bool)
 		})
 	case "edit":
 		a := &stored[index]
-		if siteID != a.SiteID || website != "" && filepath.Clean(website) != a.Home {
-			home, uid, gid, err := profile(name, website)
+		if siteID != a.SiteID || websiteUser != "" || website != "" && filepath.Clean(website) != a.Home {
+			home, uid, gid, err := profile(name, website, websiteUser)
 			if err != nil {
 				return err
 			}
-			record, err := editRecord(a.Record, "", "usermod", name, "-u", strconv.Itoa(uid), "-g", strconv.Itoa(gid), "-d", home)
-			if err != nil {
-				return err
+			if a.Home != home || !recordHasOwner(a.Record, uid, gid) {
+				record, err := editRecord(a.Record, "", "usermod", name, "-u", strconv.Itoa(uid), "-g", strconv.Itoa(gid), "-d", home)
+				if err != nil {
+					return err
+				}
+				a.Home, a.Record = home, record
 			}
-			a.Home, a.SiteID, a.Record = home, siteID, record
+			a.SiteID = siteID
 		}
 		if password != "" {
 			record, err := editRecord(a.Record, password, "passwd", name)

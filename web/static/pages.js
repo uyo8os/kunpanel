@@ -1278,7 +1278,7 @@ PAGES.websites = {
         '<div class="wz-type-card" data-t="proxy"><span class="wt-ico" style="--ic1:#06b6d4">' + I("shuffle") + '</span><b>反向代理</b><div>把域名转发到本机端口或外部服务<br><span class="help" style="margin:0">Go/Node/Java 常用</span></div></div></div>' +
         '<div class="wz-sec"><span class="ws-n">2</span>域名与端口</div>' +
         '<div class="form-item required" style="margin-top:0"><div class="wz-domain-row">' +
-        '<input class="input" id="w-domain" placeholder="域名,多个用空格分隔">' +
+        '<textarea class="textarea mono" id="w-domain" rows="3" placeholder="域名，每行一个"></textarea>' +
         '<input class="input" id="w-port" type="number" value="80" title="监听端口"></div>' +
         '<div class="help">请先把域名解析到本服务器;右侧为监听端口(默认 80)</div></div>' +
         '<div class="wz-sec"><span class="ws-n">3</span>站点配置</div>' +
@@ -1289,6 +1289,8 @@ PAGES.websites = {
         '<div class="form-item"><label>数据库实例</label><select class="select" id="w-db-inst"></select></div>' +
         '<div id="w-db-status" class="help" aria-live="polite"></div>' +
         '<div class="form-item"><label>数据库名</label><input class="input mono" id="w-db-name" placeholder="小写字母/数字/下划线"></div>' +
+        '<div class="form-row2"><div class="form-item"><label for="w-db-user">数据库用户名</label><input class="input mono" id="w-db-user" placeholder="留空自动生成"></div>' +
+        '<div class="form-item"><label for="w-db-password">数据库密码</label><input class="input" id="w-db-password" type="password" autocomplete="new-password" placeholder="留空自动生成"></div></div>' +
         '<div class="help">面板生成密码，网站创建后会显示连接信息。</div></div></div>' +
         '<div class="wz-db-card" style="margin-top:10px"><label class="radio-line">' +
         '<input type="checkbox" id="w-ftp" aria-controls="w-ftp-fields"> 同时创建 FTP 账号</label>' +
@@ -1301,8 +1303,17 @@ PAGES.websites = {
     });
     var curType = "static";
     var gatewayMode = "";
+    var defaultRoot = "";
     var phpDetectSeq = 0;
     var dyn = qs("#w-dyn", m.el);
+    const rootFields = '<div class="form-item"><label for="w-root">网站目录</label>' +
+      '<input class="input mono" id="w-root" placeholder="留空自动生成，也可填写已有目录">' +
+      '<div class="help" id="w-default-root"></div></div>' +
+      '<label class="radio-line"><input type="checkbox" id="w-homepage" checked> 生成默认首页</label>';
+    function showDefaultRoot() {
+      const box = qs("#w-default-root", dyn);
+      if (box && defaultRoot) box.textContent = "默认根目录 " + defaultRoot;
+    }
     function wizardOpen() { return dyn.isConnected; }
     function setupNginx() {
       PAGES.apps.installNativeNginxDialog(el, { key: "nginx", name: "Nginx" }, null, function() {
@@ -1318,6 +1329,8 @@ PAGES.websites = {
         const gateway = await api("/websites/nginx");
         if (!box.isConnected) return;
         gatewayMode = gateway.mode;
+        defaultRoot = gateway.web_root || "";
+        showDefaultRoot();
         box.innerHTML = gateway.mode === "none" ? '未安装网站网关。 <button type="button" class="btn btn-xs btn-plain">安装 Nginx</button>' : "";
         const button = qs("button", box);
         if (button) button.onclick = setupNginx;
@@ -1369,15 +1382,16 @@ PAGES.websites = {
     }
     // 类型卡片切换
     function renderDyn(t) {
+      qs("#w-domain", m.el).placeholder = t === "proxy" ? "域名，每行一个" : "域名，每行一个，可填 example.com:8080";
       curType = t;
       ++phpDetectSeq;
       qsa(".wz-type-card", m.el).forEach(function(x) { x.classList.toggle("active", x.getAttribute("data-t") === t); });
       if (t === "static") {
-        dyn.innerHTML = '<div class="form-item"><label>根目录</label><input class="input mono" id="w-root" placeholder="留空自动生成,可自定义绝对路径"></div>';
+        dyn.innerHTML = rootFields;
       } else if (t === "php") {
         dyn.innerHTML = '<div class="form-item"><label>PHP 版本</label><select class="select" id="w-php-key" style="max-width:320px"></select>' +
           '<div id="w-php-status" class="help" style="margin-top:6px" aria-live="polite"></div></div>' +
-          '<div class="form-item"><label>根目录</label><input class="input mono" id="w-root" placeholder="留空自动生成,可自定义绝对路径"></div>';
+          rootFields;
         refreshPHP();
       } else {
         dyn.innerHTML = '<div class="form-item required"><label>目标 URL</label><input class="input mono" id="w-proxy" placeholder="如: http://127.0.0.1:3000">' +
@@ -1385,6 +1399,7 @@ PAGES.websites = {
           '<div class="form-item"><label>发送域名 Host</label><input class="input mono" id="w-proxy-host" placeholder="$http_host(默认;可写域名如 api.example.com 或 $host)">' +
           '<div class="help">转发给上游的 Host 请求头;留空使用访客原始域名。上游按域名区分站点时需在此指定</div></div>';
       }
+      showDefaultRoot();
       if (qs("#w-db-sw", m.el).checked) refreshDatabases();
     }
     qsa(".wz-type-card", m.el).forEach(function(c) { c.onclick = function() { renderDyn(c.getAttribute("data-t")); }; });
@@ -1440,6 +1455,7 @@ PAGES.websites = {
         proxy_to: curType === "proxy" ? qs("#w-proxy", m.el).value.trim() : "",
         proxy_host: curType === "proxy" && qs("#w-proxy-host", m.el) ? qs("#w-proxy-host", m.el).value.trim() : "",
         root_dir: qs("#w-root", m.el) ? qs("#w-root", m.el).value.trim() : "",
+        skip_homepage: qs("#w-homepage", m.el)?.checked === false,
         remark: qs("#w-remark", m.el).value.trim(),
       };
       if (curType === "php") {
@@ -1452,7 +1468,9 @@ PAGES.websites = {
         var dbname = qs("#w-db-name", m.el).value.trim();
         if (!inst || qs("#w-db-inst", m.el).disabled) { toast("没有可用的数据库实例", "error"); return; }
         if (!dbname) { toast("请填写数据库名", "error"); return; }
-        body.db_instance = inst; body.db_name = dbname; body.db_account = {};
+        body.db_instance = inst;
+        body.db_name = dbname;
+        body.db_account = { user: qs("#w-db-user", m.el).value.trim(), password: qs("#w-db-password", m.el).value };
       }
       if (qs("#w-ftp", m.el).checked) {
         body.ftp_account = {
@@ -1905,7 +1923,9 @@ PAGES.websites = {
           '<div class="help">填写服务器上已存在的绝对路径，文件会留在原位置。</div></div>' +
           (data.has_run_dir
             ? '<div class="form-item"><label for="ws-run-dir">运行目录</label>' +
-              '<input class="input mono" id="ws-run-dir" value="' + esc(data.run_dir) + '" placeholder="例如 public">' +
+              '<input class="input mono" id="ws-run-dir" list="ws-run-dirs" value="' + esc(data.run_dir) + '" placeholder="例如 public">' +
+              '<datalist id="ws-run-dirs"><option value="/">站点根目录</option>' +
+              (data.run_dirs || []).map(dir => '<option value="' + esc(dir) + '"></option>').join("") + '</datalist>' +
               '<div class="help">填写相对于网站目录的子目录。留空直接使用网站目录。此设置仅作用于主站。</div></div>' +
               '<p class="help">当前运行路径 <code>' + esc(data.document_root) + '</code></p>'
             : '<p class="help">反向代理的网站目录用于证书验证，页面内容由上游服务提供。</p>') +
@@ -2128,9 +2148,12 @@ PAGES.websites = {
         try { upstreamsText = (await api("/websites/" + s.id + "/upstreams")).content || ""; } catch (e) {}
       }
       if (cur !== "base" || !body.isConnected) return;
+      const domainsText = s.type !== "proxy" && s.domain_bindings?.length ?
+        s.domain_bindings.map(binding => binding.name + (binding.port === s.port ? "" : ":" + binding.port)).join("\n") :
+        s.domain.split(/\s+/).join("\n");
       body.innerHTML = '<div class="form-item"><label>域名(每行一个)</label>' +
-        '<textarea class="textarea mono" id="ws-domains" rows="3">' + esc(s.domain.split(" ").join("\n")) + "</textarea>" +
-        '<div class="help">修改后自动重载 Nginx 生效;请确保域名已解析到本服务器</div></div>' +
+        '<textarea class="textarea mono" id="ws-domains" rows="3">' + esc(domainsText) + "</textarea>" +
+        '<div class="help">' + (s.type === "proxy" ? "请确保域名已解析到本服务器。" : "可填 example.com:8080，未写端口时使用本站监听端口。") + '</div></div>' +
         '<div class="form-item"><label>转换站点类型</label><select class="select" id="ws-type" style="max-width:320px">' +
           ["static", "php", "proxy"].map(function(t) {
             var names = { static: "静态站点", php: "PHP 站点", proxy: "反向代理" };
@@ -2223,25 +2246,16 @@ PAGES.websites = {
           return;
         }
         try {
-          await api("/websites/" + s.id + "/domains", { method: "POST", body: { domain: domains } });
-          if (s.type !== "php") {
-            await api("/websites/" + s.id, { method: "PUT", body: {
-              proxy_to: s.type === "proxy" ? qs("#ws-proxy", body).value.trim() : (s.proxy_to || ""),
-              proxy_host: s.type === "proxy" && qs("#ws-proxy-host", body) ? qs("#ws-proxy-host", body).value.trim() : (s.proxy_host || ""),
-              port: Number(qs("#ws-port", body).value) || 80,
-              remark: qs("#ws-remark", body).value.trim(),
-            }});
-          } else {
-            // PHP 站点:提交所选 PHP 版本(端口/备注/Host 随同保存)
-            var pk = document.getElementById("ws-php-key");
-            await api("/websites/" + s.id, { method: "PUT", body: {
-              proxy_to: s.proxy_to || "",
-              proxy_host: qs("#ws-proxy-host", body) ? qs("#ws-proxy-host", body).value.trim() : (s.proxy_host || ""),
-              port: Number(qs("#ws-port", body).value) || 80,
-              remark: qs("#ws-remark", body) ? qs("#ws-remark", body).value.trim() : (s.remark || ""),
-              php_key: pk ? pk.value : (s.php_key || "php"),
-            }});
-          }
+          const php = qs("#ws-php-key", body);
+          const host = qs("#ws-proxy-host", body);
+          await api("/websites/" + s.id, { method: "PUT", body: {
+            domain: domains,
+            proxy_to: s.type === "proxy" ? qs("#ws-proxy", body).value.trim() : (s.proxy_to || ""),
+            proxy_host: host ? host.value.trim() : (s.proxy_host || ""),
+            port: Number(qs("#ws-port", body).value) || 80,
+            remark: qs("#ws-remark", body).value.trim(),
+            php_key: s.type === "php" ? (php?.value || s.php_key || "php") : "",
+          }});
           if (s.type === "proxy") {
             await api("/websites/" + s.id + "/upstreams", { method: "POST", body: { content: qs("#ws-upstreams", body) ? qs("#ws-upstreams", body).value : "" } });
           }
@@ -6471,6 +6485,10 @@ PAGES.cron = {
         '<option value="hour">每小时</option><option value="minute">每 N 分钟</option><option value="custom">自定义(cron)</option></select></div>' +
         '<div id="cr-cyc-fields" style="margin-bottom:12px"></div>' +
         '<div id="cr-shell">' +
+        '<div class="form-row2"><div class="form-item"><label for="cr-run-user">运行用户</label>' +
+        '<select class="select" id="cr-run-user"><option value="">面板运行用户</option></select></div>' +
+        '<div class="form-item"><label for="cr-work-dir">工作目录</label><input class="input mono" id="cr-work-dir" value="' +
+        esc(job.work_dir || "") + '" placeholder="留空使用面板工作目录"></div></div>' +
         '<div class="form-item required"><label>脚本命令</label><textarea class="textarea mono" id="cr-cmd" rows="4">' + esc(job.command || "") + "</textarea></div></div>" +
         '<div id="cr-backup" style="display:none">' +
         '<div class="form-item required"><label>备份源目录</label><input class="input mono" id="cr-src" value="' + esc(job.backup_src || "") + '"></div>' +
@@ -6502,6 +6520,15 @@ PAGES.cron = {
       footer: '<button class="btn btn-plain" data-act="no">取 消</button><button class="btn btn-primary" data-act="yes">' + (isEdit ? "保存修改" : "创 建") + "</button>",
     });
     qs("#cr-type", m.el).value = job.type || "shell";
+    if (!website && (!isEdit || job.type === "shell")) {
+      const runUser = qs("#cr-run-user", m.el);
+      if (job.run_user) runUser.add(new Option(job.run_user, job.run_user, true, true));
+      api("/tools/supervisor/users").then(users => {
+        for (const user of users || []) {
+          if (user !== job.run_user) runUser.add(new Option(user, user));
+        }
+      }).catch(() => {});
+    }
     const siteSelect = qs("#cr-website", m.el);
     if (website) siteSelect.replaceChildren(new Option(website.alias, website.id));
     else api("/websites").then(sites => {
@@ -6600,6 +6627,8 @@ PAGES.cron = {
         type: t,
         spec: scheduleBuild(),
         command: qs("#cr-cmd", m.el) ? qs("#cr-cmd", m.el).value : "",
+        run_user: t === "shell" ? qs("#cr-run-user", m.el).value : "",
+        work_dir: t === "shell" ? qs("#cr-work-dir", m.el).value.trim() : "",
         backup_src: qs("#cr-src", m.el) ? qs("#cr-src", m.el).value.trim() : "",
         backup_dir: qs("#cr-dir", m.el) ? qs("#cr-dir", m.el).value.trim() : "",
         site_id: t === "sitebackup" ? siteSelect.value : "",
@@ -6658,94 +6687,135 @@ PAGES.cron = {
 PAGES.terminal = {
   title: "终端",
   ws: null,
-  _onResize: null,
+  terminal: null,
+  resizeObserver: null,
+  renderer: null,
   _revision: 0,
+  async loadRenderer() {
+    if (!this.renderer) {
+      const assets = [
+        ["Terminal", "/static/xterm/xterm.js?v=6.0.0"],
+        ["FitAddon", "/static/xterm/addon-fit.js?v=0.11.0"],
+      ];
+      this.renderer = Promise.all(assets.map(([name, url]) => {
+        if (window[name]) return Promise.resolve();
+        return new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = url;
+          script.onload = resolve;
+          script.onerror = () => { script.remove(); reject(new Error("终端资源加载失败")); };
+          document.head.append(script);
+        });
+      })).catch(error => {
+        this.renderer = null;
+        throw error;
+      });
+    }
+    await this.renderer;
+  },
   async render(el) {
     el.innerHTML = "";
     const params = new URLSearchParams(location.hash.split("?")[1]);
     const site = params.get("site");
     const container = site ? "" : (params.get("container") || "").replace(/[^a-z0-9_-]/gi, "");
+    const directory = site || container ? "" : params.get("path") || "";
     const endpoint = site ? "/websites/" + encodeURIComponent(site) + "/terminal" : "/terminal";
-    var pageTitle = site ? "站点终端" : container ? "容器终端 · " + container : "Web 终端";
+    const pageTitle = site ? "站点终端" : container ? "容器终端 · " + container : "服务器终端";
     var page = document.createElement("div");
     page.className = "term-page page-fade";
-    page.innerHTML = '<div class="term-header"><div class="left">' + I("terminal") + ' <b id="t-title">' + esc(pageTitle) + '</b><span class="term-status off" id="t-status">连接中...</span></div><div style="display:flex;gap:10px;align-items:center"><button class="btn btn-sm btn-plain" id="t-reconnect">重连</button><button class="btn btn-sm btn-plain" id="t-clear">清屏</button></div></div><div class="term-body" id="t-body"><pre class="term-out" id="t-out"></pre></div><div class="term-input-hint" id="t-hint">' + (container ? "输入 exit 退出容器" : "Ctrl+C 中断 · Ctrl+D 退出 · Tab 补全") + '</div>' +
-      (site || container ? "" : '<div style="padding:5px 14px;font-size:11.5px;color:var(--danger);background:color-mix(in srgb, var(--danger) 7%, transparent)">这是 root 权限终端:修改用户名 / SSH 配置 / 防火墙等误操作可能导致服务器失联,请谨慎执行</div>');
+    page.innerHTML = '<div class="term-header"><div class="left">' + I("terminal") + ' <b id="t-title">' + esc(pageTitle) +
+      '</b><span class="term-status off" id="t-status">正在加载终端…</span></div><div style="display:flex;gap:10px;align-items:center">' +
+      '<button class="btn btn-sm btn-plain" id="t-reconnect">重连</button><button class="btn btn-sm btn-plain" id="t-clear">清屏</button>' +
+      '</div></div><div class="term-body" id="t-body"></div><div class="term-input-hint" id="t-hint" hidden></div>';
     el.appendChild(page);
-    var out = qs("#t-out", page), status = qs("#t-status", page), body = qs("#t-body", page);
-    var send = function(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); }.bind(this);
-    var write = function(s2) { out.textContent += s2; body.scrollTop = body.scrollHeight; };
+    const status = qs("#t-status", page), body = qs("#t-body", page), hint = qs("#t-hint", page);
+    try {
+      await this.loadRenderer();
+    } catch (error) {
+      status.textContent = error.message;
+      qs("#t-reconnect", page).onclick = () => this.render(el);
+      return;
+    }
+    if (!page.isConnected) return;
+    const terminal = new window.Terminal({
+      cursorBlink: true, fontSize: 14, scrollback: 5000,
+      fontFamily: 'ui-monospace, "Cascadia Mono", Consolas, monospace',
+      theme: { background: "#0d1117", foreground: "#d8e2ec", cursor: "#d8e2ec" },
+    });
+    const fit = new window.FitAddon.FitAddon();
+    terminal.loadAddon(fit);
+    terminal.open(body);
+    this.terminal = terminal;
+    const send = obj => { if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(obj)); };
     function sendText(value) {
       const bytes = new TextEncoder().encode(value);
       for (let i = 0; i < bytes.length; i += 8192) {
         send({ t: "i", d: btoa(String.fromCharCode(...bytes.subarray(i, i + 8192))) });
       }
     }
-    var self = this;
-    var sendResize = function() { send({ t: "resize", cols: Math.max(40, Math.floor(body.clientWidth / 8.1)), rows: Math.max(10, Math.floor(body.clientHeight / 20.25)) }); };
-    var connect = async function() {
-      const revision = ++self._revision;
-      if (self.ws) self.ws.close();
-      self.ws = null;
+    const sendResize = () => send({ t: "resize", cols: terminal.cols, rows: terminal.rows });
+    terminal.onData(sendText);
+    terminal.onBinary(data => send({ t: "i", d: btoa(data) }));
+    terminal.onResize(sendResize);
+    const connect = async () => {
+      const revision = ++this._revision;
+      this.ws?.close();
+      this.ws = null;
       status.textContent = "连接中..."; status.className = "term-status off";
       try {
-        const d = await api(endpoint + "/ticket", { method: "POST", body: {} });
-        if (revision !== self._revision || !page.isConnected) return;
-        if (site) {
-          qs("#t-title", page).textContent = "站点终端 · " + d.alias;
-          qs("#t-hint", page).textContent = d.runtime.user + " · " + d.runtime.directory + " · " + d.runtime.php;
-        }
+        const pathQuery = directory ? "?path=" + encodeURIComponent(directory) : "";
+        const d = await api(endpoint + "/ticket" + pathQuery, { method: "POST", body: {} });
+        if (revision !== this._revision || !page.isConnected) return;
+        if (site) qs("#t-title", page).textContent = "站点终端 · " + d.alias;
+        const details = site ? [d.runtime.user, d.runtime.directory, d.runtime.php] :
+          [container ? "" : d.user, d.directory];
+        hint.textContent = details.filter(Boolean).join(" · ");
+        hint.hidden = !hint.textContent;
         const protocol = location.protocol === "https:" ? "wss://" : "ws://";
         const query = new URLSearchParams({ ticket: d.ticket });
         if (container) query.set("container", container);
+        if (directory) query.set("path", directory);
         const ws = new WebSocket(protocol + location.host + "/api/v1" + endpoint + "?" + query);
-        const decoder = new TextDecoder("utf-8");
-        self.ws = ws;
-        ws.onopen = function() { if (self.ws === ws) { status.textContent = "已连接"; status.className = "term-status on"; sendResize(); page.focus(); } };
-        ws.onmessage = function(ev) {
-          if (self.ws !== ws) return;
+        this.ws = ws;
+        ws.onopen = () => {
+          if (this.ws !== ws) return;
+          status.textContent = "已连接";
+          status.className = "term-status on";
+          terminal.reset();
+          fit.fit();
+          sendResize();
+          terminal.focus();
+        };
+        ws.onmessage = ev => {
+          if (this.ws !== ws) return;
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.t === "o") write(decoder.decode(Uint8Array.from(atob(msg.d), ch => ch.charCodeAt(0)), { stream: true }));
+            if (msg.t === "o") terminal.write(Uint8Array.from(atob(msg.d), ch => ch.charCodeAt(0)));
           } catch (e) {}
         };
-        ws.onclose = function() { if (self.ws === ws) { status.textContent = "已断开"; status.className = "term-status off"; } };
+        ws.onclose = () => {
+          if (this.ws !== ws) return;
+          status.textContent = "已断开";
+          status.className = "term-status off";
+        };
       } catch (e) {
-        if (revision === self._revision) status.textContent = e.message;
+        if (revision === this._revision) status.textContent = e.message;
       }
     };
-    page.tabIndex = -1; page.style.outline = "none";
-    page.addEventListener("click", function() { page.focus(); });
-    page.addEventListener("keydown", function(ev) {
-      if (!self.ws || self.ws.readyState !== 1) return;
-      var data = null;
-      if (ev.key === "Enter") data = "\r";
-      else if (ev.key === "Backspace") data = "\x7f";
-      else if (ev.key === "Tab") { ev.preventDefault(); data = "\t"; }
-      else if (ev.ctrlKey && ev.key === "c") data = "\x03";
-      else if (ev.ctrlKey && ev.key === "d") data = "\x04";
-      else if (ev.key === "ArrowUp") data = "\x1b[A";
-      else if (ev.key === "ArrowDown") data = "\x1b[B";
-      else if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.length === 1) data = ev.key;
-      if (data !== null) { ev.preventDefault(); sendText(data); }
-    });
-    page.addEventListener("paste", function(ev) {
-      if (!self.ws || self.ws.readyState !== 1 || !ev.clipboardData) return;
-      ev.preventDefault();
-      sendText(ev.clipboardData.getData("text/plain").replace(/\r\n/g, "\n"));
-    });
-    this._onResize = debounce(sendResize, 200);
-    window.addEventListener("resize", this._onResize);
+    this.resizeObserver = new ResizeObserver(() => fit.fit());
+    this.resizeObserver.observe(body);
     qs("#t-reconnect", page).onclick = connect;
-    qs("#t-clear", page).onclick = function() { out.textContent = ""; };
+    qs("#t-clear", page).onclick = () => { terminal.clear(); terminal.focus(); };
     connect();
-    setTimeout(function() { page.focus(); }, 120);
   },
   cleanup: function() {
     this._revision++;
     try { if (this.ws) this.ws.close(); } catch (e) {}
     this.ws = null;
-    if (this._onResize) { window.removeEventListener("resize", this._onResize); this._onResize = null; }
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.terminal?.dispose();
+    this.terminal = null;
   },
 };
 
@@ -8545,6 +8615,7 @@ PAGES.files = {
     }
     if (version !== this.loadVersion || !root.isConnected) return;
     if (data && data.path) this.cwd = data.path;
+    if (!this.searchMode) this.siteProject = data.project || null;
     const project = this.projectForPath(this.cwd);
 
     /* ----- 工具栏 ----- */
@@ -8558,6 +8629,7 @@ PAGES.files = {
           '<button class="btn btn-sm btn-plain" id="fm-newdir">' + I("folder") + " 新建目录</button>" +
           '<button class="btn btn-sm btn-plain" id="fm-upload" title="也可直接把文件拖入下方列表上传">' + I("upload") + " 上传</button>" +
           '<button class="btn btn-sm btn-plain" id="fm-dir-permissions">' + I("key") + " 当前目录权限</button>" +
+          '<a class="btn btn-sm btn-plain" href="#/terminal?path=' + encodeURIComponent(this.cwd) + '" target="_blank" rel="noopener" title="在当前目录打开服务器终端">' + I("terminal") + " 终端</a>" +
           '<button class="btn btn-sm btn-plain" id="fm-remote">' + I("download") + " 远程下载</button>" +
           '<button class="btn btn-sm btn-plain" id="fm-trash">' + I("trash") + " 回收站</button>") +
       '<span class="fm-sep"></span>' +
@@ -9102,20 +9174,27 @@ PAGES.files = {
       content.innerHTML = title + '<p class="help">如需修改链接目标，请在文件管理器中选择目标文件。</p>';
       return;
     }
-    const choices = (names, selected) => '<option value="">保持当前</option>' +
-      Array.from(new Set([...(names || []), selected].filter(Boolean))).map(name => '<option value="' + esc(name) + '">' + esc(name) + '</option>').join("");
+    const project = this.projectForPath(paths[0]);
+    const siteAccount = options.ownership_supported && project?.user && paths.every(path => this.projectForPath(path)?.id === project.id) ? project : null;
+    const choices = (names, currentName, siteName) => '<option value="">保持当前</option>' +
+      Array.from(new Set([...(names || []), currentName, siteName].filter(Boolean))).map(name => '<option value="' + esc(name) + '">' + esc(name) + '</option>').join("");
     const bits = [["所有者", 6], ["用户组", 3], ["其他用户", 0]].map(([label, shift]) =>
       '<tr><th scope="row">' + label + '</th>' + [["读取", 4], ["写入", 2], ["执行", 1]].map(([kind, bit]) =>
         '<td><input type="checkbox" data-perm-bit="' + (bit << shift) + '" aria-label="' + label + kind + '"></td>').join("") + '</tr>').join("");
     content.innerHTML = title + '<div class="table-wrap"><table class="table"><thead><tr><th scope="col">权限</th><th scope="col">读取</th><th scope="col">写入</th><th scope="col">执行</th></tr></thead><tbody>' + bits + '</tbody></table></div>' +
       '<div class="form-item"><label for="fm-access-mode">权限</label><input class="input mono" id="fm-access-mode" maxlength="128" placeholder="' +
       (options.ownership_supported ? '留空保留，可填 755 或 g+w' : '如 755') + '"></div>' +
-      (options.ownership_supported ? '<div class="form-row2"><div class="form-item"><label for="fm-access-owner">所有者</label><select class="select" id="fm-access-owner">' + choices(options.users, current.owner) + '</select></div>' +
-        '<div class="form-item"><label for="fm-access-group">用户组</label><select class="select" id="fm-access-group">' + choices(options.groups, current.group) + '</select></div></div>' : '') +
+      (options.ownership_supported ? '<div class="form-row2"><div class="form-item"><label for="fm-access-owner">所有者</label><select class="select" id="fm-access-owner">' + choices(options.users, current.owner, siteAccount?.user) + '</select></div>' +
+        '<div class="form-item"><label for="fm-access-group">用户组</label><select class="select" id="fm-access-group">' + choices(options.groups, current.group, siteAccount?.group) + '</select></div></div>' : '') +
+      (siteAccount ? '<button type="button" class="btn btn-xs btn-plain" id="fm-access-site-user">使用网站运行账号</button>' : '') +
       (options.ownership_supported && (!single || options.is_dir) ? '<label class="radio-line" style="margin-top:10px"><input type="checkbox" id="fm-access-recursive"> 应用到子目录和文件</label>' : '') +
       '<div id="fm-access-result" class="help" aria-live="polite" style="margin-top:10px"></div>';
     const mode = qs("#fm-access-mode", content), checks = qsa("[data-perm-bit]", content);
     const owner = qs("#fm-access-owner", content), group = qs("#fm-access-group", content);
+    if (siteAccount) qs("#fm-access-site-user", content).onclick = () => {
+      owner.value = siteAccount.user;
+      if (siteAccount.group) group.value = siteAccount.group;
+    };
     const recursive = qs("#fm-access-recursive", content), result = qs("#fm-access-result", content);
     const modePattern = /^[0-7]{1,4}$/;
     const syncChecks = () => {

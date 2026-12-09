@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"net/http"
+	"os/user"
 
 	"kunpanel/internal/taskx"
 	"kunpanel/internal/websites"
@@ -13,12 +14,26 @@ func (s *Server) handleSiteProject(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	owner, err := websites.ProjectFileUser(site)
+	details, err := siteProjectDetails(site)
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	OK(w, map[string]string{"root": site.Root, "alias": site.Alias, "user": owner})
+	OK(w, details)
+}
+
+func siteProjectDetails(site websites.Site) (map[string]string, error) {
+	owner, err := websites.ProjectFileUser(site)
+	if err != nil {
+		return nil, err
+	}
+	details := map[string]string{"id": site.ID, "root": site.Root, "alias": site.Alias, "user": owner}
+	if account, err := user.Lookup(owner); err == nil {
+		if group, err := user.LookupGroupId(account.Gid); err == nil {
+			details["group"] = group.Name
+		}
+	}
+	return details, nil
 }
 
 func (s *Server) handleSiteProjectGit(w http.ResponseWriter, r *http.Request) {

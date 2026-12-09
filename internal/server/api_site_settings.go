@@ -86,7 +86,8 @@ func (s *Server) handleSiteDirectory(w http.ResponseWriter, r *http.Request) {
 	}
 	var synced int
 	if req.SyncFTP {
-		synced, err = nativeftp.RebindSiteAccounts(site.ID, settings.Root)
+		owner, _ := websites.ProjectFileUser(site)
+		synced, err = nativeftp.RebindSiteAccounts(site.ID, settings.Root, owner)
 		if err != nil {
 			var previous *bool
 			if req.PHPBasedir != nil {

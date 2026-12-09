@@ -59,6 +59,7 @@ server {
 }
 `
 	updated := strings.ReplaceAll(generated, "listen 82;", "listen 81;")
+	updated = strings.Replace(updated, "listen 81;", "listen 81;\n    listen 8081;", 1)
 	updated = strings.Replace(updated, "example.test www.example.test", "example.net www.example.net", 1)
 	updated = strings.ReplaceAll(updated, "/logs/example.", "/logs/example-net.")
 	updated = strings.ReplaceAll(updated, "8.4.sock", "8.5.sock")
@@ -76,6 +77,13 @@ server {
 	}
 	if strings.Count(got, "listen 81;") != 2 || strings.Count(got, "8.5.sock") != 2 {
 		t.Fatalf("subdomain was not updated:\n%s", got)
+	}
+	if !strings.Contains(got, "listen 81;\n    listen 8081;") {
+		t.Fatalf("missing additional HTTP listener:\n%s", got)
+	}
+	withoutExtra, err := ApplySiteSettings(got, updated, strings.Replace(updated, "    listen 8081;\n", "", 1))
+	if err != nil || strings.Contains(withoutExtra, "listen 8081;") || !strings.Contains(withoutExtra, "alias /data/custom/;") {
+		t.Fatalf("could not remove the additional listener while preserving custom settings: %v\n%s", err, withoutExtra)
 	}
 	conflict := strings.Replace(active, "8.4.sock", "handwritten.sock", 1)
 	if _, err := ApplySiteSettings(conflict, generated, updated); err == nil || !strings.Contains(err.Error(), "fastcgi_pass") {
