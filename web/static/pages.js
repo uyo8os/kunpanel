@@ -6322,7 +6322,7 @@ PAGES.databases = {
         var r = await api("/db/select", { method: "POST", body: { key: key, database: db, sql: sql } });
         var cols = r.columns || [], rows = r.rows || [];
         if (!cols.length) { box.innerHTML = '<div class="help">执行成功(无返回数据)</div>'; return; }
-        var html = '<div class="table-wrap"><table class="table"><thead><tr>';
+        var html = '<div class="table-wrap" tabindex="0" role="region" aria-label="SQL 查询结果"><table class="table"><thead><tr>';
         cols.forEach(function(c) { html += "<th>" + esc(c) + "</th>"; });
         html += "</tr></thead><tbody>";
         rows.forEach(function(row) {

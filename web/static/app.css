@@ -1274,9 +1274,9 @@ button.hub-tab:hover { background-color: var(--primary-light); }
 .fm-dropzone-inner { text-align: center; color: var(--primary); font-weight: 600; font-size: 15px; }
 .fm-dropzone-inner svg { width: 42px; height: 42px; margin-bottom: 8px; }
 
-/* 数据库页:表列表(长表名省略号,超多表时面板内部滚动) */
-.db-mgr-grid { grid-template-columns: 250px 1fr; }
-@media (max-width: 1200px) { .db-mgr-grid { grid-template-columns: 1fr; } }
+/* 数据库工具布局与表列表 */
+.db-mgr-grid { grid-template-columns: 250px minmax(0, 1fr); }
+@media (max-width: 1200px) { .db-mgr-grid { grid-template-columns: minmax(0, 1fr); } }
 .db-tbl-panel { min-width: 0; }
 .db-tbl-list { max-height: 430px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .db-tbl-item {
