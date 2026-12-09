@@ -35,7 +35,6 @@ func openProjectFiles(site Site) (*siteProjectFiles, error) {
 		return nil, err
 	}
 	rootSite := site
-	rootSite.DeployProfile = ""
 	if err := setSiteDirectory(&rootSite, site.Root, ""); err != nil {
 		return nil, err
 	}

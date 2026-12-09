@@ -104,8 +104,7 @@ type siteAddReq struct {
 		Name     string `json:"name"`
 		Password string `json:"password"`
 	} `json:"ftp_account"`
-	PhpKey        string `json:"php_key"` // PHP 站点:选择 PHP 实例(多版本)
-	DeployProfile string `json:"deploy_profile"`
+	PhpKey string `json:"php_key"` // PHP 站点:选择 PHP 实例(多版本)
 }
 
 func (s *Server) handleSiteAdd(w http.ResponseWriter, r *http.Request) {
@@ -116,7 +115,7 @@ func (s *Server) handleSiteAdd(w http.ResponseWriter, r *http.Request) {
 	}
 	var database *websites.SiteDatabase
 	if req.DbAccount != nil && req.DbInstance != "" && req.DbName != "" {
-		spec, err := siteDatabaseSpec(req.DbInstance, req.DbName, req.DeployProfile)
+		spec, err := siteDatabaseSpec(req.DbInstance, req.DbName)
 		if err != nil {
 			Fail(w, http.StatusBadRequest, err.Error())
 			return
@@ -126,7 +125,7 @@ func (s *Server) handleSiteAdd(w http.ResponseWriter, r *http.Request) {
 	site, err := websites.Create(websites.CreateOpts{
 		Domain: req.Domain, SiteType: req.Type, ProxyTo: req.ProxyTo,
 		ProxyHost: req.ProxyHost, RootDir: req.RootDir, Remark: req.Remark, Port: req.Port, PhpKey: req.PhpKey,
-		DeployProfile: req.DeployProfile, Database: database,
+		Database: database,
 	})
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
@@ -238,20 +237,9 @@ func (s *Server) handleSiteToggle(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if req.Enabled {
-		unlock := lockAppOp("site-db:" + id)
-		defer unlock()
-		site, err := websites.GetSite(id)
-		if err != nil {
-			Fail(w, http.StatusNotFound, err.Error())
-			return
-		}
-		if site.DeploymentPending && site.Database != nil {
-			if _, err := siteDatabaseConnection(site); err != nil {
-				Fail(w, http.StatusConflict, "请先在站点设置中完成数据库创建: "+err.Error())
-				return
-			}
-		}
+	if _, err := websites.GetSite(id); err != nil {
+		Fail(w, http.StatusNotFound, err.Error())
+		return
 	}
 	if err := websites.Toggle(id, req.Enabled); err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())

@@ -166,7 +166,6 @@ PAGES.tools = {
           fields.command.value = preset.value === "horizon" ? "exec php artisan horizon" : "exec php artisan queue:work";
           fields.process_count.value = 1;
         };
-        if (preset && site.deploy_profile === "v2board") { preset.value = "horizon"; preset.onchange(); }
         return;
       }
       try {
@@ -521,9 +520,7 @@ PAGES.websites = {
               if (!r.root) return "-";
               return '<span class="mono ellipsis root-link" data-root="' + esc(r.id) + '" title="点击打开文件管理">' + esc(r.root) + "</span>";
             } },
-          { title: "状态", width: "110px", render: (r) => r.deployment_pending && r.type === "php"
-            ? '<button type="button" class="btn btn-xs btn-plain" data-deploy="' + esc(r.id) + '">待部署</button>'
-            : '<span class="switch ' + (r.enabled ? "on" : "") + '" data-id="' + r.id + '"></span>' },
+          { title: "状态", width: "110px", render: (r) => '<span class="switch ' + (r.enabled ? "on" : "") + '" data-id="' + r.id + '"></span>' },
           { title: "HTTPS", width: "110px", render: (r) => {
               if (!r.ssl_cert_id) return '<span class="tag tag-info">未启用</span>';
               const c = certMap[r.ssl_cert_id];
@@ -671,7 +668,6 @@ PAGES.websites = {
     }));
     qsa("[data-ssl]", el).forEach((b) => (b.onclick = () => this.sslDialog(site(b.dataset.ssl), el)));
     qsa("[data-edit]", el).forEach((b) => (b.onclick = () => this.settingsDialog(site(b.dataset.edit), el)));
-    qsa("[data-deploy]", el).forEach((b) => (b.onclick = () => this.settingsDialog(site(b.dataset.deploy), el, "deployment")));
     qsa("[data-backup]", el).forEach((b) => (b.onclick = () => this.siteBackupDialog(site(b.dataset.backup))));
     qsa("[data-visit]", el).forEach((b) => (b.onclick = () => {
       const s = site(b.dataset.visit);
@@ -1339,15 +1335,14 @@ PAGES.websites = {
     async function refreshPHP() {
       const seq = ++phpDetectSeq;
       const sel = qs("#w-php-key", dyn), box = qs("#w-php-status", dyn);
-      const profile = qs("#w-profile", dyn);
-      if (!sel || !box || !profile) return;
+      if (!sel || !box) return;
       const selected = sel.value;
       sel.disabled = true;
       box.textContent = "正在检测 PHP 运行时…";
       try {
         const insts = await api("/apps/instances");
         if (seq !== phpDetectSeq || !wizardOpen()) return;
-        const phps = (insts || []).filter(x => /^php[0-9]*$/.test(x.key) && (!profile.value || x.install_mode === "native"));
+        const phps = (insts || []).filter(x => /^php[0-9]*$/.test(x.key));
         const php = phps.filter(x => x.status === "running");
         const stopped = phps.find(x => x.status === "exited");
         sel.innerHTML = php.length ? php.map(function(x) {
@@ -1382,14 +1377,7 @@ PAGES.websites = {
       } else if (t === "php") {
         dyn.innerHTML = '<div class="form-item"><label>PHP 版本</label><select class="select" id="w-php-key" style="max-width:320px"></select>' +
           '<div id="w-php-status" class="help" style="margin-top:6px" aria-live="polite"></div></div>' +
-          '<div class="form-item"><label for="w-profile">部署预设</label><select class="select" id="w-profile">' +
-          '<option value="">普通 PHP</option><option value="laravel">Laravel</option><option value="v2board">V2Board</option></select>' +
-          '<div class="help">Laravel 和 V2Board 使用 public 作为运行目录，并内置伪静态规则。项目准备好后再发布。</div></div>' +
           '<div class="form-item"><label>根目录</label><input class="input mono" id="w-root" placeholder="留空自动生成,可自定义绝对路径"></div>';
-        qs("#w-profile", dyn).onchange = function() {
-          refreshPHP();
-          if (qs("#w-db-sw", m.el).checked) refreshDatabases();
-        };
         refreshPHP();
       } else {
         dyn.innerHTML = '<div class="form-item required"><label>目标 URL</label><input class="input mono" id="w-proxy" placeholder="如: http://127.0.0.1:3000">' +
@@ -1411,8 +1399,7 @@ PAGES.websites = {
       try {
         const list = await api("/db/instances");
         if (!sel.isConnected) return;
-        const profile = qs("#w-profile", dyn)?.value;
-        const running = (list || []).filter(x => x.running && (profile !== "v2board" || (x.type === "mysql" && x.native)));
+        const running = (list || []).filter(x => x.running);
         sel.innerHTML = running.length ? running.map(x => '<option value="' + esc(x.key) + '">' + esc(x.name || x.key) + '</option>').join("") :
           '<option value="">无可用数据库实例</option>';
         if (running.some(x => x.key === selected)) sel.value = selected;
@@ -1458,7 +1445,6 @@ PAGES.websites = {
       if (curType === "php") {
         var pk = qs("#w-php-key", m.el);
         if (pk && pk.value) body.php_key = pk.value;
-        body.deploy_profile = qs("#w-profile", m.el).value;
       }
       // 可选数据库
       if (qs("#w-db-sw", m.el).checked) {
@@ -1477,11 +1463,10 @@ PAGES.websites = {
       this.disabled = true;
       try {
         var d = await api("/websites", { method: "POST", timeout: 0, body: body });
-        toast(d.site.deployment_pending ? "网站已创建，等待部署" : "网站创建成功");
+        toast("网站创建成功");
         m.close();
         self.render(el);
         if (body.db_account || body.ftp_account) self.siteCreationResult(d, el, !!body.db_account, !!body.ftp_account);
-        else if (d.site.deployment_pending) self.settingsDialog(d.site, el, "deployment");
         else if (d.site.database) self.settingsDialog(d.site, el, "database");
       } catch (e) { toast(e.message, "error", 5000); this.disabled = false; }
     };
@@ -1497,12 +1482,11 @@ PAGES.websites = {
       title: "网站已创建 · " + site.alias, width: 550,
       body: (databaseRequested ? row("database", "数据库", result.db_connection?.database, result.db_error || (!result.db_connection && "数据库账号尚未创建")) : "") +
         (ftpRequested ? row("ftp", "FTP 账号", result.ftp_account, result.ftp_error || (!result.ftp_account && "FTP 账号尚未创建")) : ""),
-      footer: '<button class="btn btn-plain" data-act="close">关闭</button><button class="btn btn-primary" data-act="settings">' +
-        (site.deployment_pending ? '继续部署' : '网站设置') + '</button>',
+      footer: '<button class="btn btn-plain" data-act="close">关闭</button><button class="btn btn-primary" data-act="settings">网站设置</button>',
     });
     const settings = (tab) => { m.close(); this.settingsDialog(site, el, tab); };
     qs('[data-act="close"]', m.el).onclick = m.close;
-    qs('[data-act="settings"]', m.el).onclick = () => settings(site.deployment_pending ? "deployment" : "base");
+    qs('[data-act="settings"]', m.el).onclick = () => settings("base");
     if (databaseRequested) qs('[data-resource="database"]', m.el).onclick = () => {
       if (result.db_connection) PAGES.databases.connectionDialog(result.db_connection, true);
       else settings("database");
@@ -1658,7 +1642,6 @@ PAGES.websites = {
       title: "网站设置 · " + s.alias, width: 880,
       body: '<div class="hub-tabs" style="margin-bottom:14px">' +
         '<div class="hub-tab" data-t="base">基本</div>' +
-        (s.type === "php" && s.deploy_profile ? '<div class="hub-tab" data-t="deployment">部署</div>' : '') +
         '<div class="hub-tab" data-t="directory">网站目录</div>' +
         '<div class="hub-tab" data-t="database">数据库</div>' +
         '<div class="hub-tab" data-t="ftp">FTP</div>' +
@@ -1738,7 +1721,6 @@ PAGES.websites = {
     }
     function render() {
       if (cur === "base") return renderBase();
-      if (cur === "deployment") return renderDeployment();
       if (cur === "database") return renderDatabase();
       if (cur === "ftp") return renderFTP();
       if (cur === "queues") return PAGES.tools.renderGuardPanel(body, s);
@@ -1774,10 +1756,7 @@ PAGES.websites = {
       const submit = qs("[data-import-submit]", layer.el);
       const status = qs("[data-import-status]", layer.el);
       qs("[data-import-close]", layer.el).onclick = layer.close;
-      const complete = () => {
-        toast("项目已导入网站目录");
-        if (body.isConnected && cur === "deployment") renderDeployment();
-      };
+      const complete = () => toast("项目已导入网站目录");
       form.onsubmit = async event => {
         event.preventDefault();
         if (submit.disabled) return;
@@ -1805,65 +1784,6 @@ PAGES.websites = {
           submit.disabled = false;
         }
       };
-    }
-    async function renderDeployment() {
-      body.innerHTML = '<div class="settings-section"><div class="settings-section-title">发布检查</div>' +
-        '<p class="help">运行目录 <code>' + esc(s.run_dir || "public") + '</code></p>' +
-        '<div id="ws-deploy-checks" class="help" aria-live="polite">正在检查…</div>' +
-        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
-        '<a class="btn btn-sm btn-plain" id="ws-deploy-files" href="' + esc(websiteFilesLink(s, s.root)) + '">打开文件管理</a>' +
-        terminalLink +
-        (nativeSite ? importButtons : '') +
-        '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-repair">修复应用目录属主</button>' +
-        '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-db">数据库</button>' +
-        '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-check">重新检查</button>' +
-        '<button type="button" class="btn btn-sm btn-primary" id="ws-deploy-enable" disabled>启用网站</button></div></div>';
-      const box = qs("#ws-deploy-checks", body);
-      wireProjectImport();
-      const enable = qs("#ws-deploy-enable", body);
-      if (s.enabled) enable.hidden = true;
-      qs("#ws-deploy-files", body).onclick = m.close;
-      const repair = qs("#ws-deploy-repair", body);
-      repair.onclick = () => repairSitePermissions(repair);
-      qs("#ws-deploy-db", body).onclick = () => qs('[data-t="database"]', m.el).click();
-      qs("#ws-deploy-check", body).onclick = renderDeployment;
-      try {
-        const [checks, database] = await Promise.all([api(siteBase + "/deployment", { timeout: 45000 }), api(siteBase + "/database")]);
-        if (!box.isConnected) return;
-        const results = [checks.files_error || "项目入口已就绪", checks.runtime_error || "Nginx 和 PHP-FPM 已就绪"];
-        if (database.database) results.push(database.ready ? "站点数据库已创建" : (database.error || "请在数据库页完成建库"));
-        box.innerHTML = results.map(x => '<div>' + esc(x) + '</div>').join("");
-        enable.disabled = s.enabled || !!checks.files_error || !!checks.runtime_error || (database.database && !database.ready);
-      } catch (e) {
-        if (box.isConnected) box.textContent = e.message;
-      }
-      enable.onclick = async function() {
-        enable.disabled = true;
-        try {
-          await api(siteBase + "/toggle", { method: "POST", timeout: 0, body: { enabled: true } });
-          s.enabled = true;
-          s.deployment_pending = false;
-          toast("网站已启用");
-          await self.render(el);
-          if (box.isConnected) renderDeployment();
-        } catch (e) {
-          toast(e.message, "error", 8000);
-          if (box.isConnected) renderDeployment();
-        }
-      };
-    }
-    async function repairSitePermissions(button) {
-      if (!(await confirmDlg("将站点内的 storage、bootstrap/cache、config 和 public/theme 交给 PHP 运行用户。只处理已存在的目录。", { danger: false }))) return;
-      button.disabled = true;
-      try {
-        const result = await api(siteBase + "/deployment/permissions", { method: "POST", timeout: 0, body: {} });
-        const dirs = result.directories || [];
-        toast(dirs.length ? "已处理 " + dirs.join("、") : "站点内没有这些目录");
-      } catch (e) {
-        toast(e.message, "error", 8000);
-      } finally {
-        button.disabled = false;
-      }
     }
     async function renderFTP() {
       body.innerHTML = '<div class="help" aria-live="polite">正在读取 FTP 账号…</div>';
@@ -1903,7 +1823,7 @@ PAGES.websites = {
           qs("#ws-db-backup", body).onclick = () => PAGES.databases.backupDialog(database.instance, database.name);
           return;
         }
-        const available = (instances || []).filter(item => item.running && (s.deploy_profile !== "v2board" || (item.type === "mysql" && item.native)));
+        const available = (instances || []).filter(item => item.running);
         state.innerHTML = '<form class="settings-section" id="ws-db-form">' +
           '<div class="form-item"><label for="ws-db-mode">数据库来源</label><select class="select" id="ws-db-mode"><option value="new">创建数据库</option><option value="existing">关联已有数据库</option></select></div>' +
           '<div class="form-item"><label for="ws-db-instance">数据库实例</label><select class="select" id="ws-db-instance" required>' +
@@ -2000,8 +1920,7 @@ PAGES.websites = {
               '<div style="display:flex;gap:8px"><input class="input mono" id="ws-php-login" readonly value="' + esc(data.php_login) + '">' +
               '<button class="btn btn-plain" type="button" id="ws-php-copy">复制命令</button></div>' +
               '<p class="help">运行用户 <code>' + esc(data.php_user) + '</code> · PHP CLI <code style="overflow-wrap:anywhere">' + esc(data.php_cli) + '</code></p>' +
-              '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">' + terminalLink +
-              '<button class="btn btn-sm btn-plain" type="button" id="ws-repair-owner">修复应用目录属主</button></div></div>'
+              '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">' + terminalLink + '</div></div>'
             : '')
         : '<div class="form-item"><label for="ws-index">首页文件</label>' +
           '<textarea class="textarea mono" id="ws-index" rows="5" spellcheck="false">' +
@@ -2015,8 +1934,6 @@ PAGES.websites = {
         '</div></form>';
       if (isDirectory) wireProjectImport();
       var form = qs("#ws-options", body);
-      var repairOwner = qs("#ws-repair-owner", form);
-      if (repairOwner) repairOwner.onclick = () => repairSitePermissions(repairOwner);
       var copyPHPLogin = qs("#ws-php-copy", form);
       if (copyPHPLogin) {
         copyPHPLogin.onclick = async function() {
@@ -8527,6 +8444,7 @@ PAGES.files = {
   searchMode: "",
   searchQ: "",
   siteProject: null,
+  loadVersion: 0,
   projectForPath(path) {
     const project = this.siteProject;
     if (!project) return null;
@@ -8543,7 +8461,43 @@ PAGES.files = {
     if (this.siteProject) query.set("site", this.siteProject.id);
     history.replaceState(null, "", "#/files?" + query);
   },
+  openDirectory(el, path) {
+    this.cwd = path;
+    this.searchMode = "";
+    this.searchQ = "";
+    this.sel = {};
+    this.syncFileLocation(path);
+    return this.load(el);
+  },
+  navigation() {
+    return '<button class="btn btn-sm btn-plain" id="fm-home" aria-label="根目录" title="回到根目录">' + I("home") + '</button>' +
+      '<input class="fm-path-input mono" id="fm-path-input" aria-label="目录路径" value="' + esc(this.cwd || "/") + '" spellcheck="false" title="编辑路径后按回车跳转">' +
+      '<button class="btn btn-sm btn-plain" id="fm-up" aria-label="上级目录" title="上级目录">' + I("chevronLeft") + '</button>' +
+      '<button class="btn btn-sm btn-plain" id="fm-refresh" aria-label="刷新" title="刷新">' + I("refresh") + '</button>';
+  },
+  bindNavigation(el, parent, retry) {
+    const go = path => this.openDirectory(el, path);
+    qs("#fm-home", el).onclick = () => go("/");
+    qs("#fm-path-input", el).onkeydown = function(event) {
+      if (event.key === "Enter") go(this.value.trim() || "/");
+    };
+    qs("#fm-up", el).onclick = () => {
+      const path = this.cwd || "/";
+      const windows = /^[a-z]:[\\/]/i.test(path);
+      const fallback = windows ? path.replace(/[\\/]+$/, "").replace(/[\\/][^\\/]*$/, "") : path.replace(/\/+$/, "").replace(/\/[^/]*$/, "");
+      const target = parent || (windows && /^[a-z]:$/i.test(fallback) ? fallback + "\\" : fallback) || "/";
+      go(target);
+    };
+    qs("#fm-refresh", el).onclick = retry;
+  },
+  directoryError(el, root, title, error, retry) {
+    root.innerHTML = '<div class="fm-toolbar">' + this.navigation() + '</div>' + emptyState("warn", title, error.message) +
+      '<div style="text-align:center;padding-bottom:16px"><button class="btn btn-sm btn-plain" id="fm-retry">' + I("refresh") + ' 重试</button></div>';
+    this.bindNavigation(el, null, retry);
+    qs("#fm-retry", root).onclick = retry;
+  },
   async render(el) {
+    const version = ++this.loadVersion;
     const route = location.hash;
     const params = new URLSearchParams(route.split("?")[1]);
     const path = params.get("path"), id = params.get("site");
@@ -8552,14 +8506,17 @@ PAGES.files = {
     el.innerHTML = '<div class="card fm-card"><div id="fm-root">' + skeletonTable(9, 5) + "</div>" +
       '<div class="fm-dropzone" id="fm-dropzone"><div class="fm-dropzone-inner">' + I("upload") +
       '<div>松开鼠标,上传到当前目录</div><div class="help" style="margin-top:4px;font-weight:400">支持多选文件,文件夹请先打包</div></div></div></div>';
+    const root = qs("#fm-root", el);
     if (id) {
       try {
         const context = await api("/websites/" + encodeURIComponent(id) + "/project");
-        if (location.hash !== route) return;
+        if (version !== this.loadVersion || !root.isConnected || location.hash !== route) return;
         this.siteProject = { id, ...context };
         if (!path || !this.projectForPath(path)) this.cwd = context.root;
       } catch (e) {
-        if (location.hash === route) qs("#fm-root", el).innerHTML = emptyState("warn", "读取站点文件权限失败", e.message);
+        if (version === this.loadVersion && root.isConnected && location.hash === route) {
+          this.directoryError(el, root, "读取站点文件权限失败", e, () => this.render(el));
+        }
         return;
       }
     }
@@ -8568,7 +8525,7 @@ PAGES.files = {
   async load(el) {
     var root = qs("#fm-root", el);
     if (!root) return;
-    var self = this;
+    const version = ++this.loadVersion;
     var data;
     try {
       if (this.searchMode === "name") {
@@ -8581,28 +8538,26 @@ PAGES.files = {
         data = await api("/files?path=" + encodeURIComponent(this.cwd));
       }
     } catch (e) {
-      root.innerHTML = emptyState("warn", "加载失败", e.message) +
-        '<div style="text-align:center;padding-bottom:16px"><button class="btn btn-plain btn-sm" id="fm-retry">' + I("refresh") + " 重试</button></div>";
-      var rb = qs("#fm-retry", root);
-      if (rb) rb.onclick = function() { self.load(el); };
+      if (version === this.loadVersion && root.isConnected) {
+        this.directoryError(el, root, "加载失败", e, () => this.load(el));
+      }
       return;
     }
+    if (version !== this.loadVersion || !root.isConnected) return;
     if (data && data.path) this.cwd = data.path;
     const project = this.projectForPath(this.cwd);
 
     /* ----- 工具栏 ----- */
     var inSearch = this.searchMode !== "";
     var html = (project ? '<p class="help" style="margin-bottom:10px">' + esc(project.alias) + ' · 新建、上传和解压使用 <code>' + esc(project.user) + '</code></p>' : '') + '<div class="fm-toolbar">' +
-      '<button class="btn btn-sm btn-plain" id="fm-home" title="回到根目录">' + I("home") + "</button>" +
-      '<input class="fm-path-input mono" id="fm-path-input" value="' + esc(self.cwd || "/") + '" spellcheck="false" title="可直接编辑路径后回车跳转">' +
-      '<button class="btn btn-sm btn-plain" id="fm-up" title="上级目录">' + I("chevronLeft") + "</button>" +
-      '<button class="btn btn-sm btn-plain" id="fm-refresh" title="刷新">' + I("refresh") + "</button>" +
+      this.navigation() +
       '<span class="fm-sep"></span>' +
       (inSearch
         ? '<button class="btn btn-sm btn-plain" id="fm-exit-search">' + I("close") + " 退出搜索</button>"
         : '<button class="btn btn-sm btn-plain" id="fm-newfile">' + I("file") + " 新建文件</button>" +
           '<button class="btn btn-sm btn-plain" id="fm-newdir">' + I("folder") + " 新建目录</button>" +
           '<button class="btn btn-sm btn-plain" id="fm-upload" title="也可直接把文件拖入下方列表上传">' + I("upload") + " 上传</button>" +
+          '<button class="btn btn-sm btn-plain" id="fm-dir-permissions">' + I("key") + " 当前目录权限</button>" +
           '<button class="btn btn-sm btn-plain" id="fm-remote">' + I("download") + " 远程下载</button>" +
           '<button class="btn btn-sm btn-plain" id="fm-trash">' + I("trash") + " 回收站</button>") +
       '<span class="fm-sep"></span>' +
@@ -8654,7 +8609,7 @@ PAGES.files = {
           '<button class="btn btn-xs btn-danger-plain" data-fmb="delete">' + I("trash") + " 删除</button>" +
           '<button class="btn btn-xs btn-plain" data-fmb="cancel">取消选择</button></div></div>';
       }
-      var cols = '<tr><th style="width:36px"><input type="checkbox" id="fm-selall"></th><th>名称</th><th style="width:100px">大小</th><th style="width:110px">权限</th><th style="width:150px">修改时间</th><th style="width:280px">操作</th></tr>';
+      var cols = '<tr><th style="width:36px"><input type="checkbox" id="fm-selall"></th><th>名称</th><th style="width:100px">大小</th><th style="width:170px">权限 / 所有者</th><th style="width:150px">修改时间</th><th style="width:280px">操作</th></tr>';
       html += '<div class="table-wrap"><table class="table fm-table"><thead>' + cols + "</thead><tbody>";
       if (data.parent && data.parent !== this.cwd) {
         html += '<tr class="fm-parent"><td></td><td colspan="5">' + I("chevronLeft", "fm-ico") +
@@ -8667,7 +8622,7 @@ PAGES.files = {
       entries.forEach(function(e) {
         var isSel = !!self2.sel[e.path];
         var isOpen = '<button class="btn btn-xs btn-plain" data-fm-open="' + esc(e.path) + '" data-dir="' + (e.is_dir ? 1 : 0) + '">' + (e.is_dir ? "打开" : "编辑") + "</button>";
-        var more = '<button class="btn btn-xs btn-plain" data-fm-more="' + esc(e.path) + '" data-name="' + esc(e.name) + '" data-dir="' + (e.is_dir ? 1 : 0) + '" data-mode="' + esc((e.mode || "").split(".")[0].slice(1)) + '">更多</button>';
+        var more = '<button class="btn btn-xs btn-plain" data-fm-more="' + esc(e.path) + '" data-name="' + esc(e.name) + '" data-dir="' + (e.is_dir ? 1 : 0) + '">更多</button>';
         var ops;
         if (e.is_dir) {
           ops = isOpen + '<button class="btn btn-xs btn-plain" data-fm-zipdir="' + esc(e.path) + '">压缩</button>' + more;
@@ -8682,7 +8637,9 @@ PAGES.files = {
           "<td>" + fmIcon(e) + ' <a href="javascript:void(0)" class="fm-name" data-fm-open="' + esc(e.path) + '" data-dir="' + (e.is_dir ? 1 : 0) + '" data-name="' + esc(e.name) + '">' + esc(e.name) + "</a>" +
           (e.symlink ? ' <span class="fm-symlink" title="' + esc(e.symlink) + '">→ ' + esc(e.symlink) + "</span>" : "") + "</td>" +
           '<td class="fm-size">' + (e.is_dir ? "—" : fmtBytes(e.size)) + "</td>" +
-          '<td class="mono fm-perm">' + esc(e.mode || "") + "</td>" +
+          '<td class="mono fm-perm"><button type="button" class="btn btn-xs btn-plain mono" data-fm-permissions="' + esc(e.path) + '" title="' +
+          esc(e.group ? "用户组 " + e.group : "查看或设置权限") + '">' + esc(e.permissions || e.mode || "—") +
+          (e.owner ? ' / ' + esc(e.owner) : '') + '</button></td>' +
           '<td class="fm-size">' + fmTimeShort(e.mod_time) + "</td>" +
           "<td><div class=\"fm-ops\">" + ops + "</div></td></tr>";
       });
@@ -8697,10 +8654,7 @@ PAGES.files = {
     var refresh = function() { self.load(el); };
     var go = function(path, isDir) {
       if (isDir) {
-        self.cwd = path;
-        self.searchMode = ""; self.searchQ = ""; self.sel = {};
-        self.syncFileLocation(path);
-        refresh();
+        self.openDirectory(el, path);
       } else {
         // 图片直接预览,其余走编辑器
         if (/\.(png|jpe?g|gif|webp|svg|ico|bmp)$/i.test(path)) { self.imagePreview(path); return; }
@@ -8710,28 +8664,17 @@ PAGES.files = {
     qsa("[data-fm-open]", el).forEach(function(a) {
       a.onclick = function() { go(a.getAttribute("data-fm-open"), a.getAttribute("data-dir") === "1"); };
     });
-    var homeBtn = qs("#fm-home", el);
-    if (homeBtn) homeBtn.onclick = function() { go("/", true); };
-    var pathInput = qs("#fm-path-input", el);
-    if (pathInput) pathInput.onkeydown = function(e) {
-      if (e.key === "Enter") {
-        var p = this.value.trim() || "/";
-        go(p, true);
-      }
-    };
+    this.bindNavigation(el, data.parent, refresh);
+    const directoryPermissions = qs("#fm-dir-permissions", el);
+    if (directoryPermissions) directoryPermissions.onclick = () => self.permissionsDialog([self.cwd], el);
+    qsa("[data-fm-permissions]", el).forEach(button => {
+      button.onclick = () => self.permissionsDialog([button.dataset.fmPermissions], el);
+    });
     qsa(".fm-quick-item", el).forEach(function(q2) {
       q2.onclick = function() {
         go(q2.getAttribute("data-q"), true);
       };
     });
-    var up = qs("#fm-up", el);
-    if (up) up.onclick = function() {
-      var parent = (data && data.parent) || self.cwd.replace(/\/[^/]*\/?$/, "") || "/";
-      if (parent === self.cwd) parent = "/";
-      go(parent, true);
-    };
-    var rf = qs("#fm-refresh", el);
-    if (rf) rf.onclick = refresh;
     // 新建
     var nf = qs("#fm-newfile", el);
     if (nf) nf.onclick = async function() {
@@ -8865,14 +8808,6 @@ PAGES.files = {
         try { await api("/files/rename", { method: "POST", body: { old_path: p, new_path: self.cwd + "/" + r.name } }); toast("已重命名"); refresh(); }
         catch (e) { toast(e.message, "error"); }
       };
-      var doChmod = async function(p, cur) {
-        var r = await promptDlg("修改权限", [{ key: "mode", label: "权限(八进制,如 644 / 755)", required: true, value: cur }]);
-        if (!r) return;
-        var v = parseInt(r.mode, 8);
-        if (isNaN(v) || v <= 0) { toast("权限格式错误", "error"); return; }
-        try { await api("/files/chmod", { method: "POST", body: { path: p, mode: v } }); toast("权限已修改"); refresh(); }
-        catch (e) { toast(e.message, "error"); }
-      };
       var doDel = async function(p, name) {
         if (!(await confirmDlg("删除 <b>" + esc(name) + "</b>?<br><span style='font-size:12px;color:var(--text-3)'>将移入回收站,可随时恢复</span>", { danger: true }))) return;
         try {
@@ -8915,7 +8850,6 @@ PAGES.files = {
       var openMoreMenu = function(btn) {
         closeMoreMenu();
         var p = btn.getAttribute("data-fm-more"), name = btn.getAttribute("data-name"), isDir = btn.getAttribute("data-dir") === "1";
-        var cur = btn.getAttribute("data-mode") || "";
         var menu = document.createElement("div");
         menu.id = "fm-more-menu";
         menu.className = "fm-more-menu";
@@ -8935,7 +8869,7 @@ PAGES.files = {
         menu.style.top = top + "px";
         menu.classList.add("show");
         menu.querySelector('[data-act="rename"]').onclick = function() { closeMoreMenu(); doRename(p, name); };
-        menu.querySelector('[data-act="chmod"]').onclick = function() { closeMoreMenu(); doChmod(p, cur); };
+        menu.querySelector('[data-act="chmod"]').onclick = function() { closeMoreMenu(); self.permissionsDialog([p], el); };
         menu.querySelector('[data-act="zip"]').onclick = function() { closeMoreMenu(); doZip(p); };
         menu.querySelector('[data-act="del"]').onclick = function() { closeMoreMenu(); doDel(p, name); };
         setTimeout(function() { document.addEventListener("click", onDocClickMore); }, 0);
@@ -9139,17 +9073,90 @@ PAGES.files = {
       toast(op === "copy" ? "批量复制完成" : "批量移动完成");
       this.sel = {}; refresh();
     } else if (op === "chmod") {
-      var r3 = await promptDlg("批量修改权限(" + paths.length + " 项)", [{ key: "mode", label: "权限(八进制,如 644 / 755)", required: true }]);
-      if (!r3) return;
-      var v = parseInt(r3.mode, 8);
-      if (isNaN(v) || v <= 0) { toast("权限格式错误", "error"); return; }
-      for (var k = 0; k < paths.length; k++) {
-        try { await api("/files/chmod", { method: "POST", body: { path: paths[k], mode: v } }); }
-        catch (e) { toast(paths[k] + ": " + e.message, "error"); }
-      }
-      toast("权限已批量修改");
-      refresh();
+      this.permissionsDialog(paths, el);
     }
+  },
+  async permissionsDialog(paths, el) {
+    const single = paths.length === 1;
+    const m = modal({
+      title: single ? "权限与所有者 · " + (basename(paths[0]) || paths[0]) : "批量设置权限与所有者",
+      width: 640,
+      body: '<div id="fm-access-content" aria-live="polite">正在读取文件属性…</div>',
+      footer: '<button class="btn btn-plain" data-act="close">关闭</button><button class="btn btn-primary" data-act="apply" disabled>应用</button>',
+    });
+    const content = qs("#fm-access-content", m.el), apply = qs('[data-act="apply"]', m.el);
+    qs('[data-act="close"]', m.el).onclick = m.close;
+    let options;
+    try {
+      options = await api("/files/permissions" + (single ? "?path=" + encodeURIComponent(paths[0]) : ""));
+    } catch (e) {
+      if (content.isConnected) content.innerHTML = emptyState("warn", "读取文件属性失败", e.message);
+      return;
+    }
+    if (!content.isConnected) return;
+    const current = options.current || {};
+    const title = single ? '<p class="mono" style="overflow-wrap:anywhere">' + esc(paths[0]) + '</p>' +
+      '<p class="help">当前权限 ' + esc(current.permissions || "—") + (options.ownership_supported ?
+        ' · 所有者 ' + esc(current.owner || "—") + ' · 用户组 ' + esc(current.group || "—") : '') + '</p>' : '<p>已选择 ' + paths.length + ' 项</p>';
+    if (options.is_link) {
+      content.innerHTML = title + '<p class="help">如需修改链接目标，请在文件管理器中选择目标文件。</p>';
+      return;
+    }
+    const choices = (names, selected) => '<option value="">保持当前</option>' +
+      Array.from(new Set([...(names || []), selected].filter(Boolean))).map(name => '<option value="' + esc(name) + '">' + esc(name) + '</option>').join("");
+    const bits = [["所有者", 6], ["用户组", 3], ["其他用户", 0]].map(([label, shift]) =>
+      '<tr><th scope="row">' + label + '</th>' + [["读取", 4], ["写入", 2], ["执行", 1]].map(([kind, bit]) =>
+        '<td><input type="checkbox" data-perm-bit="' + (bit << shift) + '" aria-label="' + label + kind + '"></td>').join("") + '</tr>').join("");
+    content.innerHTML = title + '<div class="table-wrap"><table class="table"><thead><tr><th scope="col">权限</th><th scope="col">读取</th><th scope="col">写入</th><th scope="col">执行</th></tr></thead><tbody>' + bits + '</tbody></table></div>' +
+      '<div class="form-item"><label for="fm-access-mode">权限</label><input class="input mono" id="fm-access-mode" maxlength="128" placeholder="' +
+      (options.ownership_supported ? '留空保留，可填 755 或 g+w' : '如 755') + '"></div>' +
+      (options.ownership_supported ? '<div class="form-row2"><div class="form-item"><label for="fm-access-owner">所有者</label><select class="select" id="fm-access-owner">' + choices(options.users, current.owner) + '</select></div>' +
+        '<div class="form-item"><label for="fm-access-group">用户组</label><select class="select" id="fm-access-group">' + choices(options.groups, current.group) + '</select></div></div>' : '') +
+      (options.ownership_supported && (!single || options.is_dir) ? '<label class="radio-line" style="margin-top:10px"><input type="checkbox" id="fm-access-recursive"> 应用到子目录和文件</label>' : '') +
+      '<div id="fm-access-result" class="help" aria-live="polite" style="margin-top:10px"></div>';
+    const mode = qs("#fm-access-mode", content), checks = qsa("[data-perm-bit]", content);
+    const owner = qs("#fm-access-owner", content), group = qs("#fm-access-group", content);
+    const recursive = qs("#fm-access-recursive", content), result = qs("#fm-access-result", content);
+    const modePattern = /^[0-7]{1,4}$/;
+    const syncChecks = () => {
+      const value = mode.value.trim();
+      const symbolic = value && !modePattern.test(value);
+      const mask = parseInt(value || current.permissions || "0", 8) || 0;
+      for (const checkbox of checks) {
+        checkbox.disabled = !!symbolic;
+        checkbox.checked = !symbolic && !!(mask & Number(checkbox.dataset.permBit));
+      }
+    };
+    mode.oninput = syncChecks;
+    for (const checkbox of checks) checkbox.onchange = () => {
+      const original = parseInt(mode.value || current.permissions || "0", 8) || 0;
+      let mask = original & 0o7000;
+      for (const input of checks) if (input.checked) mask |= Number(input.dataset.permBit);
+      mode.value = mask.toString(8).padStart(3, "0");
+    };
+    syncChecks();
+    apply.disabled = false;
+    apply.onclick = async () => {
+      const body = { paths, mode: mode.value.trim(), owner: owner?.value || "", group: group?.value || "", recursive: !!recursive?.checked };
+      if (!body.mode && !body.owner && !body.group) { toast("请选择要修改的权限、所有者或用户组", "info"); return; }
+      apply.disabled = true;
+      try {
+        if (body.recursive && !(await confirmDlg("将设置应用到所选目录及其中的文件。递归处理会跳过链接和下级挂载点。", { danger: true }))) return;
+        result.textContent = "正在应用设置…";
+        const data = await api("/files/permissions", { method: "POST", body, timeout: 0 });
+        if (el.isConnected) this.load(el);
+        const summary = "已修改 " + data.updated + " 项" + (data.skipped ? "，跳过 " + data.skipped + " 项" : "") + (data.failed ? "，失败 " + data.failed + " 项" : "");
+        if (data.skipped || data.failed) {
+          result.textContent = [summary, ...(data.problems || [])].join("\n");
+          result.style.whiteSpace = "pre-wrap";
+        } else {
+          m.close();
+          toast(data.updated ? summary : "所选项目已符合设置");
+        }
+      } catch (e) { result.textContent = e.message; }
+      finally { apply.disabled = false; }
+    };
+    mode.onkeydown = event => { if (event.key === "Enter") apply.click(); };
   },
   /* 图片预览(lightbox) */
   async imagePreview(path) {

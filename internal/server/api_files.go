@@ -38,6 +38,11 @@ func (s *Server) handleFileList(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		path = homeDirForUI()
 	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	entries, _, err := filemgr.List(path)
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
@@ -311,6 +316,30 @@ func (s *Server) handleFileChmod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	OK(w, nil)
+}
+
+func (s *Server) handleFilePermissionOptions(w http.ResponseWriter, r *http.Request) {
+	options, err := filemgr.PermissionOptions(r.URL.Query().Get("path"))
+	if err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	OK(w, options)
+}
+
+func (s *Server) handleFilePermissions(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var request filemgr.FilePermissionChange
+	if err := readJSON(r, &request); err != nil {
+		Fail(w, http.StatusBadRequest, "文件权限参数无效")
+		return
+	}
+	result, err := filemgr.ChangePermissions(r.Context(), request)
+	if err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	OK(w, result)
 }
 
 func (s *Server) handleFileCompress(w http.ResponseWriter, r *http.Request) {

@@ -24,6 +24,7 @@ type Entry struct {
 	Mode    string    `json:"mode"`
 	ModTime time.Time `json:"mod_time"`
 	Symlink string    `json:"symlink,omitempty"`
+	FileAccess
 }
 
 // List 列出目录内容,目录优先、按名称排序
@@ -40,18 +41,20 @@ func List(dir string) ([]Entry, int64, error) {
 		return nil, 0, err
 	}
 	var out []Entry
+	owners := newOwnershipLookup()
 	for _, e := range ents {
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
 		entry := Entry{
-			Name:    e.Name(),
-			Path:    filepath.Join(dir, e.Name()),
-			IsDir:   e.IsDir() || info.Mode()&os.ModeSymlink != 0 && info.IsDir(),
-			Size:    info.Size(),
-			Mode:    info.Mode().Perm().String(),
-			ModTime: info.ModTime(),
+			Name:       e.Name(),
+			Path:       filepath.Join(dir, e.Name()),
+			IsDir:      e.IsDir() || info.Mode()&os.ModeSymlink != 0 && info.IsDir(),
+			Size:       info.Size(),
+			Mode:       info.Mode().Perm().String(),
+			ModTime:    info.ModTime(),
+			FileAccess: owners.access(info),
 		}
 		if lt, err := os.Readlink(entry.Path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			entry.Symlink = lt

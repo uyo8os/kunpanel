@@ -88,16 +88,14 @@ type Site struct {
 	// 流量限制(KB/s,0 = 不限速)
 	RateLimit int `json:"rate_limit,omitempty"`
 	// 反向代理负载均衡后端(非空时替代 ProxyTo,加权轮询)
-	Upstreams         []Upstream    `json:"upstreams,omitempty"`
-	CreatedAt         string        `json:"created_at"`
-	Remark            string        `json:"remark"`
-	PhpKey            string        `json:"php_key,omitempty"`  // 使用的 PHP 实例键(php/php82...;空=默认)
-	PHPMode           string        `json:"php_mode,omitempty"` // native 表示连接面板管理的原生 PHP-FPM
-	PHPOpenBasedir    bool          `json:"php_open_basedir,omitempty"`
-	FpmPass           string        `json:"fpm_pass,omitempty"` // phpfpm 站点:fastcgi 上游(unix:... 或 host:port)
-	DeployProfile     string        `json:"deploy_profile,omitempty"`
-	DeploymentPending bool          `json:"deployment_pending,omitempty"`
-	Database          *SiteDatabase `json:"database,omitempty"`
+	Upstreams      []Upstream    `json:"upstreams,omitempty"`
+	CreatedAt      string        `json:"created_at"`
+	Remark         string        `json:"remark"`
+	PhpKey         string        `json:"php_key,omitempty"`  // 使用的 PHP 实例键(php/php82...;空=默认)
+	PHPMode        string        `json:"php_mode,omitempty"` // native 表示连接面板管理的原生 PHP-FPM
+	PHPOpenBasedir bool          `json:"php_open_basedir,omitempty"`
+	FpmPass        string        `json:"fpm_pass,omitempty"` // phpfpm 站点:fastcgi 上游(unix:... 或 host:port)
+	Database       *SiteDatabase `json:"database,omitempty"`
 	// 子域名绑定:子域名指向站点下的子目录(如 m.example.com → example.com/m)
 	Subs []SiteSub `json:"subs,omitempty"`
 }
@@ -301,17 +299,16 @@ func List() ([]Site, error) {
 
 // CreateOpts 创建站点参数
 type CreateOpts struct {
-	Domain        string
-	SiteType      string // static / php / phpfpm / proxy
-	ProxyTo       string // proxy 类型必填
-	ProxyHost     string // 可选:发往上游的 Host 头(空 = $http_host)
-	RootDir       string // 可选:自定义根目录(默认自动生成)
-	Remark        string
-	Port          int
-	PhpKey        string // php 类型:PHP 实例键(php/php82...;空=默认)
-	FpmPass       string // phpfpm 类型:fastcgi 上游(如 172.17.0.1:9072)
-	DeployProfile string
-	Database      *SiteDatabase
+	Domain    string
+	SiteType  string // static / php / phpfpm / proxy
+	ProxyTo   string // proxy 类型必填
+	ProxyHost string // 可选:发往上游的 Host 头(空 = $http_host)
+	RootDir   string // 可选:自定义根目录(默认自动生成)
+	Remark    string
+	Port      int
+	PhpKey    string // php 类型:PHP 实例键(php/php82...;空=默认)
+	FpmPass   string // phpfpm 类型:fastcgi 上游(如 172.17.0.1:9072)
+	Database  *SiteDatabase
 }
 
 // Add 新建站点(兼容旧签名)
@@ -336,14 +333,6 @@ func Create(o CreateOpts) (*Site, error) {
 	}
 	if o.SiteType == "proxy" && strings.TrimSpace(o.ProxyTo) == "" {
 		return nil, fmt.Errorf("代理目标不能为空")
-	}
-	profile := strings.ToLower(strings.TrimSpace(o.DeployProfile))
-	preset, err := deploymentRewrite(profile)
-	if err != nil {
-		return nil, err
-	}
-	if profile != "" && o.SiteType != "php" {
-		return nil, fmt.Errorf("此部署预设需要 PHP 站点")
 	}
 	if o.Port <= 0 {
 		o.Port = 80
@@ -382,12 +371,7 @@ func Create(o CreateOpts) (*Site, error) {
 		ID: id, Domain: domain, Alias: strings.Fields(domain)[0], Type: o.SiteType,
 		Port: o.Port, Enabled: true,
 		CreatedAt: time.Now().Format("2006-01-02 15:04:05"), Remark: o.Remark,
-		Root:          filepath.Join(webroot, dirBase),
-		DeployProfile: profile, DeploymentPending: profile != "", Database: o.Database,
-	}
-	if s.DeploymentPending {
-		s.Enabled = false
-		s.RunDir = "public"
+		Root: filepath.Join(webroot, dirBase), Database: o.Database,
 	}
 	if o.SiteType == "php" {
 		// PHP 站点:全部请求转发到所选 PHP 运行时实例,容器内按站点目录区分;
@@ -414,9 +398,6 @@ func Create(o CreateOpts) (*Site, error) {
 		// 根目录已最终确定:上游路径=容器内站点子目录(目录名)
 		if err := bindSitePHP(s, s.PhpKey); err != nil {
 			return nil, err
-		}
-		if s.DeploymentPending && s.PHPMode != "native" {
-			return nil, fmt.Errorf("此部署预设需要面板原生 PHP-FPM")
 		}
 	}
 	if o.SiteType != "proxy" {
@@ -446,7 +427,7 @@ func Create(o CreateOpts) (*Site, error) {
 		// 挂载变更可能重建了容器(容器 ID 变化),主动失效快照缓存
 		dockerx.InvalidateDockerCache()
 		index := filepath.Join(s.Root, "index.html")
-		if !s.DeploymentPending && !fileExists(index) {
+		if !fileExists(index) {
 			_ = util.AtomicWrite(index, []byte(fmt.Sprintf(`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>%s</title></head>
 <body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:90vh">
@@ -456,7 +437,7 @@ func Create(o CreateOpts) (*Site, error) {
 		}
 		// PHP 站点默认文件加 index.php(php:apache 容器 DirectoryIndex 默认
 		// index.php 优先,phpfpm 的 index 指令也以 index.php 打头,见 writeConf)
-		if !s.DeploymentPending && (o.SiteType == "php" || o.SiteType == "phpfpm") {
+		if o.SiteType == "php" || o.SiteType == "phpfpm" {
 			phpIdx := filepath.Join(s.Root, "index.php")
 			if !fileExists(phpIdx) {
 				_ = util.AtomicWrite(phpIdx, []byte(fmt.Sprintf(`<?php
@@ -469,24 +450,10 @@ echo '</body></html>';
 			}
 		}
 	}
-	if s.DeploymentPending {
-		if err := os.MkdirAll(rewriteDir(), 0o755); err != nil {
-			return nil, err
-		}
-		if err := util.AtomicWriteString(RewritePath(id), preset, 0o644); err != nil {
-			return nil, err
-		}
-	}
 	list = append(list, *s)
 	if err := save(); err != nil {
 		list = list[:len(list)-1]
-		if s.DeploymentPending {
-			_ = os.Remove(RewritePath(id))
-		}
 		return nil, err
-	}
-	if s.DeploymentPending {
-		return s, nil
 	}
 	if err := writeConf(s); err != nil {
 		if s.PHPMode == "native" {
@@ -613,14 +580,6 @@ func Toggle(id string, enabled bool) error {
 		if old.Enabled == enabled {
 			return nil
 		}
-		if enabled && old.Type == "php" && old.DeployProfile != "" {
-			if err := validateDeploymentFiles(old); err != nil {
-				return err
-			}
-			if err := validateDeploymentRuntime(old); err != nil {
-				return err
-			}
-		}
 		path := filepath.Join(confDir(), id+".conf")
 		previous, err := os.ReadFile(path)
 		if err != nil && !os.IsNotExist(err) {
@@ -638,9 +597,6 @@ func Toggle(id string, enabled bool) error {
 		}
 		next := old
 		next.Enabled = enabled
-		if enabled {
-			next.DeploymentPending = false
-		}
 		if err := writeConf(&next); err != nil {
 			return err
 		}
@@ -1097,11 +1053,6 @@ func renderSiteConf(site Site, mode ReloadMode) (string, error) {
 	// 迁移配置和伪静态都可提供站点的默认 location。
 	extra := GetSiteRawExtra(s.ID)
 	rewrite, _ := GetRewrite(s.ID)
-	if s.Type != "php" && s.DeployProfile != "" {
-		if preset, _ := deploymentRewrite(s.DeployProfile); rewrite == preset {
-			rewrite = ""
-		}
-	}
 	extraHasRoot := nativenginx.HasRootLocation(extra) || nativenginx.HasRootLocation(rewrite)
 
 	b.WriteString(fmt.Sprintf("# 由坤面板生成,请勿手动修改站点 ID: %s\n", s.ID))

@@ -201,9 +201,6 @@ func setSiteDirectory(s *Site, root, runDir string) error {
 			runDir = ""
 		}
 	}
-	if s.Type == "php" && s.DeployProfile != "" && runDir == "" {
-		return fmt.Errorf("此 PHP 项目需要独立的公开运行目录，例如 public")
-	}
 	document := filepath.Join(root, runDir)
 	live, err := existingSiteDir(document)
 	if err != nil {

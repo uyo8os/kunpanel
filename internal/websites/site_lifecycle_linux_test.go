@@ -4,13 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"kunpanel/internal/appstore"
 )
 
-func TestCreateDeploymentDraft(t *testing.T) {
+func TestCreateAndToggleNativePHPSite(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("native site ownership requires root")
 	}
@@ -31,34 +30,55 @@ func TestCreateDeploymentDraft(t *testing.T) {
 	t.Cleanup(func() { list = oldList })
 	InvalidateNginxCache()
 	t.Cleanup(InvalidateNginxCache)
-	writeDeploymentFixture(t, dir, strings.TrimPrefix(ManagedNginxBinary(), dir+string(filepath.Separator)))
+	binary := ManagedNginxBinary()
+	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := appstore.RegisterNativePHP("8.5", "8.5.13"); err != nil {
 		t.Fatal(err)
 	}
-	database := SiteDatabase{Instance: "mysql", Name: "v2board"}
-	site, err := Create(CreateOpts{Domain: "deploy.test", SiteType: "php", PhpKey: "php85", DeployProfile: "v2board", Database: &database})
+	database := SiteDatabase{Instance: "mysql", Name: "project"}
+	site, err := Create(CreateOpts{Domain: "php.test", SiteType: "php", PhpKey: "php85", Database: &database})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if site.Enabled || !site.DeploymentPending || site.RunDir != "public" {
-		t.Fatalf("unexpected draft: %+v", site)
+	if !site.Enabled || site.PHPMode != "native" || site.RunDir != "" {
+		t.Fatalf("unexpected PHP site: %+v", site)
 	}
 	if got, err := GetSite(site.ID); err != nil || got.Database == nil || *got.Database != database {
 		t.Fatalf("missing database reference after reload: %+v, %v", got, err)
 	}
 	for _, path := range []string{filepath.Join(confDir(), site.ID+".conf"), filepath.Join(site.Root, "index.php"), filepath.Join(site.Root, "index.html")} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("draft should not create %s: %v", path, err)
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("missing %s: %v", path, err)
 		}
 	}
-	if rewrite, err := GetRewrite(site.ID); err != nil || rewrite != v2boardRewrite {
-		t.Fatalf("rewrite preset missing: %v", err)
+	if rewrite, err := GetRewrite(site.ID); err != nil || rewrite != "" {
+		t.Fatalf("unexpected generated rewrite %q: %v", rewrite, err)
 	}
-	if err := Toggle(site.ID, true); err == nil || !strings.Contains(err.Error(), "public") {
-		t.Fatalf("enabled an unfinished deployment: %v", err)
+	webDir := filepath.Join(site.Root, "web")
+	if err := os.Mkdir(webDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := GetSite(site.ID); err != nil || got.Enabled || !got.DeploymentPending {
-		t.Fatalf("failed publish mutated the draft: %+v, %v", got, err)
+	settings, err := UpdateSiteDirectory(site.ID, site.Root, "web", nil)
+	if err != nil || settings.RunDir != "web" || settings.DocumentRoot != webDir {
+		t.Fatalf("ordinary site directory was not saved: %+v, %v", settings, err)
+	}
+	const rewrite = "location / { try_files $uri $uri/ /index.php$is_args$query_string; }"
+	if err := SetRewrite(site.ID, rewrite); err != nil {
+		t.Fatal(err)
+	}
+	if err := Toggle(site.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Toggle(site.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if config, err := GetSiteConf(site.ID); err != nil || !strings.Contains(config, rewrite) {
+		t.Fatalf("custom rewrite missing from enabled site: %v", err)
 	}
 }
 
@@ -107,40 +127,5 @@ func TestToggleRestoresSiteOnNginxFailure(t *testing.T) {
 	}
 	if site, err := GetSite("site_test"); err != nil || !site.Enabled {
 		t.Fatalf("failed toggle changed site state: %+v, %v", site, err)
-	}
-}
-
-func TestDeploymentOwnershipDoesNotFollowLinks(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("chown requires root")
-	}
-	root, outside := t.TempDir(), t.TempDir()
-	writeDeploymentFixture(t, root, "storage/file")
-	writeDeploymentFixture(t, outside, "private")
-	if err := os.Symlink(outside, filepath.Join(root, "config")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(outside, "private"), filepath.Join(root, "storage", "link")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(filepath.Join(outside, "private"), filepath.Join(root, "storage", "hardlink")); err != nil {
-		t.Fatal(err)
-	}
-	worker, err := nativePHPWorkerIdentity("nobody")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dirs, err := repairDeploymentPermissions(root, "nobody")
-	if err != nil || len(dirs) != 1 || dirs[0] != "storage" {
-		t.Fatalf("repaired %v, err=%v", dirs, err)
-	}
-	for path, expectedUID := range map[string]int{filepath.Join(root, "storage", "file"): worker.uid, filepath.Join(outside, "private"): 0} {
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if int(info.Sys().(*syscall.Stat_t).Uid) != expectedUID || info.Mode().Perm() != 0o644 {
-			t.Errorf("unexpected owner or mode for %s: %v", path, info)
-		}
 	}
 }
