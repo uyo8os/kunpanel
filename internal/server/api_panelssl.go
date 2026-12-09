@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -72,6 +73,10 @@ func (s *Server) handlePanelSSLGet(w http.ResponseWriter, r *http.Request) {
 
 // handlePanelSSLSave 保存证书/开关;变更后需重启面板生效
 func (s *Server) handlePanelSSLSave(w http.ResponseWriter, r *http.Request) {
+	savePanelSSL(w, r, schedulePanelSSLRestart)
+}
+
+func savePanelSSL(w http.ResponseWriter, r *http.Request, restart func()) {
 	var req struct {
 		Enabled  bool   `json:"enabled"`
 		Cert     string `json:"cert"`
@@ -115,28 +120,43 @@ func (s *Server) handlePanelSSLSave(w http.ResponseWriter, r *http.Request) {
 		websites.ClearPanelLEMeta() // 手动上传的证书不再由自动续期管理
 	}
 	if req.Enabled {
-		if _, err := os.Stat(panelSSLCert()); err != nil {
-			Fail(w, http.StatusBadRequest, "尚未配置证书,请先上传或生成自签证书")
+		if _, err := tls.LoadX509KeyPair(panelSSLCert(), panelSSLKey()); err != nil {
+			Fail(w, http.StatusBadRequest, "无法加载面板证书与私钥: "+err.Error())
 			return
 		}
 	}
-	var sslOn bool
-	stateChanged := false
-	_ = config.M.Update(func(c *config.Config) {
-		if c.SSL != req.Enabled {
-			c.SSL = req.Enabled
-			stateChanged = true
-		}
-		sslOn = c.SSL
-	})
-	if stateChanged {
-		// 让响应先到达浏览器,再自动重启面板使 HTTPS 生效
-		go func() {
-			time.Sleep(1500 * time.Millisecond)
-			_, _ = util.RunWithTimeout(30*time.Second, "systemctl", "restart", "kunpanel")
-		}()
+	wasEnabled := config.M.Get().SSL
+	if err := setPanelSSLMode(req.Enabled); err != nil {
+		Fail(w, http.StatusInternalServerError, "保存面板 HTTPS 设置失败: "+err.Error())
+		return
 	}
-	OK(w, map[string]any{"enabled": sslOn, "need_restart": stateChanged})
+	// 同一 HTTPS 监听仍持有启动时加载的证书，保存后也须重载已存的证书。
+	needRestart := wasEnabled || req.Enabled
+	if needRestart {
+		restart()
+	}
+	OK(w, map[string]any{"enabled": req.Enabled, "need_restart": needRestart})
+}
+
+func setPanelSSLMode(enabled bool) error {
+	before := config.M.Get().SSL
+	if before == enabled {
+		return nil
+	}
+	if err := config.M.Update(func(c *config.Config) { c.SSL = enabled }); err != nil {
+		_ = config.M.Update(func(c *config.Config) { c.SSL = before })
+		return err
+	}
+	return nil
+}
+
+func schedulePanelSSLRestart() {
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		if _, err := util.RunWithTimeout(30*time.Second, "systemctl", "restart", "kunpanel"); err != nil {
+			log.Printf("重启面板应用 HTTPS 设置失败: %v", err)
+		}
+	}()
 }
 
 // handlePanelSSLSelfSign 为面板生成自签证书(本机 IP/主机名)
@@ -191,11 +211,10 @@ func (s *Server) handlePanelSSLIssueLE(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		// 部署生效:启用面板 SSL 并重启加载
-		_ = config.M.Update(func(c *config.Config) { c.SSL = true })
-		go func() {
-			time.Sleep(1500 * time.Millisecond)
-			_, _ = util.RunWithTimeout(30*time.Second, "systemctl", "restart", "kunpanel")
-		}()
+		if err := setPanelSSLMode(true); err != nil {
+			return fmt.Errorf("证书已保存，启用面板 HTTPS 失败: %w", err)
+		}
+		schedulePanelSSLRestart()
 		return nil
 	})
 	if err != nil {

@@ -671,7 +671,10 @@ PAGES.websites = {
     qsa("[data-backup]", el).forEach((b) => (b.onclick = () => this.siteBackupDialog(site(b.dataset.backup))));
     qsa("[data-visit]", el).forEach((b) => (b.onclick = () => {
       const s = site(b.dataset.visit);
-      window.open("http://" + s.domain.split(" ")[0] + (s.port !== 80 ? ":" + s.port : ""), "_blank");
+      let host = s.domain.trim().split(/\s+/)[0];
+      if (host.includes(":") && !host.startsWith("[")) host = "[" + host + "]";
+      const address = s.ssl_cert_id ? "https://" + host : "http://" + host + (s.port !== 80 ? ":" + s.port : "");
+      window.open(address, "_blank", "noopener");
     }));
     qs("#btn-add-site", el).onclick = () => this.addDialog(el);
     qs("#site-logs", el).onclick = () => this.logsDialog();
@@ -7823,9 +7826,30 @@ PAGES.settings = {
       };
       // 面板 HTTPS
       var st = window.__psSSL || {};
+      function reopenPanelSSL(enabled, domain) {
+        const target = new URL(location.href);
+        const currentDefaultPort = target.protocol === "https:" ? 443 : 80;
+        const port = target.port || (Number(s.port) === currentDefaultPort ? String(s.port) : "");
+        target.protocol = enabled ? "https:" : "http:";
+        target.port = port;
+        if (domain && domain !== target.hostname) {
+          target.hostname = domain;
+          target.pathname = s.entrance && s.entrance !== "-" ? "/" + s.entrance : "/";
+        }
+        setTimeout(function() {
+          if (target.href === location.href) location.reload();
+          else location.assign(target.href);
+        }, 2500);
+      }
       // 已启用且有证书时锁死复选框(防止误触关闭把自己锁在外面),改用显式关闭按钮;
       // 已启用但证书缺失(异常态)时不禁用——允许取消勾选并保存以清除启用状态
       var sslCheckbox = body.querySelector("#ps-ssl-on");
+      var sslSave = qs("#ps-ssl-save", body);
+      function updateSSLSaveLabel() {
+        sslSave.textContent = sslCheckbox.checked || st.enabled ? "保存并重启面板" : "保存证书";
+      }
+      sslCheckbox.onchange = updateSSLSaveLabel;
+      updateSSLSaveLabel();
       if (st.enabled && st.hasCert && sslCheckbox) {
         sslCheckbox.disabled = true;
         var closeSslBtn = document.createElement("button");
@@ -7836,10 +7860,7 @@ PAGES.settings = {
           try {
             await api("/panel/ssl", { method: "POST", body: { enabled: false, cert: "", key: "" } });
             toast("已关闭,面板正在重启,稍后请用 http:// 访问...", "info", 6000);
-            setTimeout(function() {
-              location.href = location.href.replace(/^https:/, "http:");
-              location.reload();
-            }, 2500);
+            reopenPanelSSL(false);
           } catch (e) { toast(e.message, "error", 8000); }
         };
         sslCheckbox.parentNode.appendChild(closeSslBtn);
@@ -7889,9 +7910,9 @@ PAGES.settings = {
             : d.days <= 15 ? '<span class="tag tag-warning">剩 ' + d.days + " 天</span>"
             : '<span class="tag tag-success">剩 ' + d.days + " 天</span>";
           var doms = (d.domains || []).slice(0, 3).map(esc).join(" / ");
-          box.innerHTML = '当前证书:<span class="tag tag-info">' + esc(d.category || "证书") + "</span> " +
+          box.innerHTML = '面板证书 <span class="tag tag-info">' + esc(d.category || "证书") + "</span> " +
             '<span class="mono">' + doms + "</span> · 到期 " + esc(d.expire || "-") + " " + due +
-            (d.enabled ? ' · <b>使用中</b><span class="help" style="margin:0 0 0 6px">关闭开关并保存将回退 HTTP</span>' : ' · <span class="help" style="margin:0">已保存未启用</span>');
+            (d.enabled ? ' · <b>HTTPS 已启用</b>' : ' · <span class="help" style="margin:0">已保存。勾选「启用面板 HTTPS 访问」后保存即可启用。</span>');
         } catch (e) {
           box.textContent = "证书信息读取失败: " + e.message;
         }
@@ -7956,10 +7977,7 @@ PAGES.settings = {
             taskModal(r.task_id, function(status) {
               if (status === "success") {
                 toast("证书已签发并部署,正在以 HTTPS 重启...", "success", 6000);
-                setTimeout(function() {
-                  location.href = "https://" + domain + ":" + location.port;
-                  location.reload();
-                }, 2500);
+                reopenPanelSSL(true, domain);
               }
             });
           } catch (e) { toast(e.message, "error", 8000); }
@@ -7974,6 +7992,7 @@ PAGES.settings = {
           window.__psSSL.hasCert = true;
           var cb = body.querySelector("#ps-ssl-on");
           if (cb && !sslState.enabled) cb.checked = true;
+          updateSSLSaveLabel();
           this.textContent = "重新生成自签证书";
           this.disabled = false;
           var box = body.querySelector("#ps-ssl-status");
@@ -7990,10 +8009,7 @@ PAGES.settings = {
               try {
                 await api("/panel/ssl", { method: "POST", body: { enabled: true, cert: "", key: "" } });
                 toast("保存成功,面板正在重启,即将跳转 https ...", "info", 5000);
-                setTimeout(function() {
-                  location.href = location.href.replace(/^http:/, "https:");
-                  location.reload();
-                }, 2500);
+                reopenPanelSSL(true);
               } catch (e) { toast(e.message, "error", 8000); }
             };
             this.parentNode.appendChild(eb);
@@ -8001,7 +8017,7 @@ PAGES.settings = {
           toast("自签证书已生成");
         } catch (e) { toast(e.message, "error", 6000); this.disabled = false; }
       };
-      qs("#ps-ssl-save", body).onclick = async function() {
+      sslSave.onclick = async function() {
         const on = sslCheckbox ? sslCheckbox.checked : qs("#ps-ssl-on", body).checked;
         const cert = qs("#ps-cert", body).value.trim();
         const key = qs("#ps-key", body).value.trim();
@@ -8015,16 +8031,20 @@ PAGES.settings = {
         } else if (st.enabled) {
           if (!(await confirmDlg("确定关闭面板 HTTPS 吗?面板重启后将回退 <b>HTTP</b>,请改用 <b>http://</b> 访问面板", { danger: true }))) return;
         }
+        sslSave.disabled = true;
         try {
-          await api("/panel/ssl", { method: "POST", body: { enabled: on, cert: cert, key: key, cert_path: certPath, key_path: keyPath } });
-          toast("保存成功,面板正在重启...", "info", 5000);
-          setTimeout(function() {
-            location.href = on
-              ? location.href.replace(/^http:/, "https:")
-              : location.href.replace(/^https:/, "http:");
-            location.reload();
-          }, 2500);
-        } catch (e) { toast(e.message, "error", 8000); }
+          const result = await api("/panel/ssl", { method: "POST", body: { enabled: on, cert: cert, key: key, cert_path: certPath, key_path: keyPath } });
+          if (result.need_restart) {
+            toast("设置已保存，面板正在重启", "info", 5000);
+            reopenPanelSSL(result.enabled);
+          } else {
+            toast("证书已保存");
+            self.render(el);
+          }
+        } catch (e) {
+          toast(e.message, "error", 8000);
+          sslSave.disabled = false;
+        }
       };
       qs("#sec-checkup", body).onclick = function() { self.checkupDialog(); };
     }
