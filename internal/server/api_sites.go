@@ -1,11 +1,16 @@
 package server
 
 import (
+	"crypto/rand"
+	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"kunpanel/internal/appstore"
 	"kunpanel/internal/dbmgr"
+	"kunpanel/internal/nativeftp"
 	"kunpanel/internal/websites"
 )
 
@@ -85,18 +90,22 @@ func (s *Server) handleSiteSetType(w http.ResponseWriter, r *http.Request) {
 }
 
 type siteAddReq struct {
-	Domain        string                `json:"domain"`
-	Type          string                `json:"type"`
-	ProxyTo       string                `json:"proxy_to"`
-	ProxyHost     string                `json:"proxy_host"` // 发往上游的 Host 头(空 = $http_host)
-	Port          int                   `json:"port"`
-	Remark        string                `json:"remark"`
-	RootDir       string                `json:"root_dir"`
-	DbInstance    string                `json:"db_instance"`
-	DbName        string                `json:"db_name"`
-	DbAccount     *dbmgr.AccountOptions `json:"db_account"`
-	PhpKey        string                `json:"php_key"` // PHP 站点:选择 PHP 实例(多版本)
-	DeployProfile string                `json:"deploy_profile"`
+	Domain     string                `json:"domain"`
+	Type       string                `json:"type"`
+	ProxyTo    string                `json:"proxy_to"`
+	ProxyHost  string                `json:"proxy_host"` // 发往上游的 Host 头(空 = $http_host)
+	Port       int                   `json:"port"`
+	Remark     string                `json:"remark"`
+	RootDir    string                `json:"root_dir"`
+	DbInstance string                `json:"db_instance"`
+	DbName     string                `json:"db_name"`
+	DbAccount  *dbmgr.AccountOptions `json:"db_account"`
+	FTPAccount *struct {
+		Name     string `json:"name"`
+		Password string `json:"password"`
+	} `json:"ftp_account"`
+	PhpKey        string `json:"php_key"` // PHP 站点:选择 PHP 实例(多版本)
+	DeployProfile string `json:"deploy_profile"`
 }
 
 func (s *Server) handleSiteAdd(w http.ResponseWriter, r *http.Request) {
@@ -151,8 +160,70 @@ func (s *Server) handleSiteAdd(w http.ResponseWriter, r *http.Request) {
 			dbErr = err.Error()
 		}
 	}
+	var ftpName, ftpErr string
+	if req.FTPAccount != nil {
+		name := strings.TrimSpace(req.FTPAccount.Name)
+		if name == "" {
+			name = "ftp_" + strings.TrimPrefix(site.ID, "site_")
+		}
+		password := req.FTPAccount.Password
+		if password == "" {
+			password = rand.Text() + "a1!"
+		}
+		if err := createSiteFTP(site.ID, name, password); err != nil {
+			ftpErr = err.Error()
+		} else {
+			ftpName = name
+		}
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	OK(w, map[string]any{"site": site, "db_error": dbErr, "db_connection": connection})
+	OK(w, map[string]any{"site": site, "db_error": dbErr, "db_connection": connection,
+		"ftp_error": ftpErr, "ftp_account": ftpName})
+}
+
+func createSiteFTP(id, name, password string) error {
+	unlock := lockAppOp(appstore.NativeFTPKey)
+	defer unlock()
+	if !appstore.HasNativeFTP() {
+		return fmt.Errorf("请先在应用商店安装 Pure-FTPd")
+	}
+	site, err := websites.GetSite(id)
+	if err != nil {
+		return err
+	}
+	return nativeftp.ChangeAccount("add", name, password, site.ID, site.Root, true)
+}
+
+func (s *Server) handleSiteResources(w http.ResponseWriter, r *http.Request) {
+	site, err := websites.GetSite(r.PathValue("id"))
+	if err != nil {
+		Fail(w, http.StatusNotFound, err.Error())
+		return
+	}
+	unlockFTP := lockAppOp(appstore.NativeFTPKey)
+	defer unlockFTP()
+	ftpInstalled := appstore.HasNativeFTP()
+	result := map[string]any{"ftp_installed": ftpInstalled}
+	if _, err := siteDatabaseConnection(site); err == nil {
+		result["database"] = site.Database
+	} else if site.Database != nil && !errors.Is(err, dbmgr.ErrNoConnection) {
+		result["database_warning"] = err.Error()
+	}
+	var accounts []nativeftp.Account
+	if ftpInstalled {
+		all, err := nativeftp.Accounts()
+		if err != nil {
+			result["ftp_warning"] = err.Error()
+		}
+		for _, account := range all {
+			if account.SiteID == site.ID {
+				accounts = append(accounts, account)
+			}
+		}
+	}
+	result["ftp_accounts"] = accounts
+	w.Header().Set("Cache-Control", "no-store")
+	OK(w, result)
 }
 
 func (s *Server) handleSiteToggle(w http.ResponseWriter, r *http.Request) {
@@ -196,21 +267,51 @@ func (s *Server) handleSiteDelete(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "非法站点 ID")
 		return
 	}
-	// 可选 body:{remove_files:true} 同步删除站点根目录(默认保留)
-	removeFiles := false
+	var req struct {
+		RemoveFiles bool                   `json:"remove_files"`
+		Database    *websites.SiteDatabase `json:"remove_database"`
+		FTPAccounts []string               `json:"remove_ftp_accounts"`
+	}
 	if r.ContentLength != 0 && r.Body != nil {
-		var req struct {
-			RemoveFiles bool `json:"remove_files"`
-		}
-		if err := readJSON(r, &req); err == nil {
-			removeFiles = req.RemoveFiles
+		if err := readJSON(r, &req); err != nil {
+			Fail(w, http.StatusBadRequest, "参数错误")
+			return
 		}
 	}
-	if err := websites.Delete(id, removeFiles); err != nil {
-		Fail(w, http.StatusBadRequest, err.Error())
+	unlock := lockAppOp("site-db:" + id)
+	defer unlock()
+	site, err := websites.GetSite(id)
+	if err != nil {
+		Fail(w, http.StatusNotFound, err.Error())
 		return
 	}
-	OK(w, nil)
+	if req.Database != nil && (site.Database == nil || *req.Database != *site.Database) {
+		Fail(w, http.StatusConflict, "网站关联的数据库已改变，请重新确认")
+		return
+	}
+	if len(req.FTPAccounts) > 0 {
+		unlockFTP := lockAppOp(appstore.NativeFTPKey)
+		defer unlockFTP()
+	}
+	var warnings []string
+	if err := websites.Delete(id, req.RemoveFiles); err != nil {
+		if _, lookupErr := websites.GetSite(id); lookupErr == nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		warnings = append(warnings, err.Error())
+	}
+	if site.Database != nil {
+		if err := dbmgr.ReleaseSiteDatabase(site.Database.Instance, site.Database.Name, id, req.Database != nil); err != nil {
+			warnings = append(warnings, "数据库处理失败："+err.Error())
+		}
+	}
+	if len(req.FTPAccounts) > 0 {
+		if err := nativeftp.RemoveSiteAccounts(id, req.FTPAccounts); err != nil {
+			warnings = append(warnings, "FTP 账号删除失败："+err.Error())
+		}
+	}
+	OK(w, map[string]any{"warnings": warnings})
 }
 
 // handleSiteBatchDelete 批量删除站点

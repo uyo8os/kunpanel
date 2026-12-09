@@ -594,25 +594,42 @@ PAGES.websites = {
         } catch (e) { toast(e.message, "error", 6000); }
       };
     };
-    qsa("[data-del]", el).forEach((b) => (b.onclick = () => {
+    qsa("[data-del]", el).forEach((b) => (b.onclick = async () => {
       const st = site(b.dataset.del);
       const m = modal({
         title: "删除网站 · " + (st.domain || "").split(" ")[0], width: 480,
         body: '<div style="line-height:1.7">确定删除网站 <b>' + esc(st.domain) + "</b> 吗?</div>" +
           '<label class="radio-line" style="color:var(--danger);margin-top:10px"><input type="checkbox" id="ws-del-files"> 同时删除网站根目录(<span class="mono">' + esc(st.root || "-") + '</span>,<b>不可恢复</b>)</label>' +
-          '<div class="help" style="margin-top:6px">不勾选时根目录数据保留,可稍后在文件管理中手动清理</div>',
-        footer: '<button class="btn btn-plain" data-act="no">取 消</button><button class="btn btn-danger-plain" data-act="yes">确认删除</button>',
+          '<div id="ws-del-resources" class="help" aria-live="polite">正在读取关联资源…</div>',
+        footer: '<button class="btn btn-plain" data-act="no">取 消</button><button class="btn btn-danger-plain" data-act="yes" disabled>确认删除</button>',
       });
       qs('[data-act="no"]', m.el).onclick = m.close;
-      qs('[data-act="yes"]', m.el).onclick = async () => {
-        const removeFiles = qs("#ws-del-files", m.el).checked;
+      const confirm = qs('[data-act="yes"]', m.el), resources = qs("#ws-del-resources", m.el);
+      const path = "/websites/" + encodeURIComponent(st.id);
+      let info = {};
+      confirm.onclick = async () => {
+        confirm.disabled = true;
+        const body = { remove_files: qs("#ws-del-files", m.el).checked };
+        if (qs("#ws-del-db", resources)?.checked) body.remove_database = info.database;
+        body.remove_ftp_accounts = qsa("[data-delete-ftp]:checked", resources).map(input => input.dataset.deleteFtp);
         try {
-          await api("/websites/" + st.id, { method: "DELETE", body: { remove_files: removeFiles } });
-          toast(removeFiles ? "已删除(含根目录)" : "已删除(根目录数据保留)");
+          const result = await api(path, { method: "DELETE", body, timeout: 0 });
           m.close();
           this.render(el);
-        } catch (e) { toast(e.message, "error", 6000); }
+          if (result?.warnings?.length) {
+            modal({title: "网站已删除，部分清理未完成", body: result.warnings.map(message => '<p>' + esc(message) + '</p>').join("")});
+          } else toast("网站已删除");
+        } catch (e) { toast(e.message, "error", 6000); confirm.disabled = false; }
       };
+      try {
+        info = await api(path + "/resources");
+        if (!resources.isConnected) return;
+        resources.innerHTML = (info.database ? '<label class="radio-line" style="color:var(--danger);margin-top:8px"><input type="checkbox" id="ws-del-db"> 同时删除数据库 ' + esc(info.database.name) + '</label>' : "") +
+          (info.ftp_accounts || []).map(account => '<label class="radio-line" style="color:var(--danger);margin-top:8px"><input type="checkbox" data-delete-ftp="' + esc(account.name) + '"> 同时删除 FTP 账号 ' + esc(account.name) + '</label>').join("") +
+          '<p>勾选的资源会随网站删除。备份会保留。</p>' +
+          [info.database_warning, info.ftp_warning].filter(Boolean).map(message => '<p>' + esc(message) + '</p>').join("");
+      } catch (e) { resources.textContent = "读取关联资源失败，将保留数据库和 FTP 账号。" + e.message; }
+      if (confirm.isConnected) confirm.disabled = false;
     }));
     qsa("[data-files]", el).forEach((b) => (b.onclick = function() {
       var st = site(b.dataset.files);
@@ -626,7 +643,7 @@ PAGES.websites = {
     qsa("[data-ssl]", el).forEach((b) => (b.onclick = () => this.sslDialog(site(b.dataset.ssl), el)));
     qsa("[data-edit]", el).forEach((b) => (b.onclick = () => this.settingsDialog(site(b.dataset.edit), el)));
     qsa("[data-deploy]", el).forEach((b) => (b.onclick = () => this.settingsDialog(site(b.dataset.deploy), el, "deployment")));
-    qsa("[data-backup]", el).forEach((b) => (b.onclick = () => this.siteBackupDialog(site(b.dataset.backup), el)));
+    qsa("[data-backup]", el).forEach((b) => (b.onclick = () => this.siteBackupDialog(site(b.dataset.backup))));
     qsa("[data-visit]", el).forEach((b) => (b.onclick = () => {
       const s = site(b.dataset.visit);
       window.open("http://" + s.domain.split(" ")[0] + (s.port !== 80 ? ":" + s.port : ""), "_blank");
@@ -1242,14 +1259,18 @@ PAGES.websites = {
         '<div class="wz-sec"><span class="ws-n">3</span>站点配置</div>' +
         '<div id="w-dyn"></div>' +
         '<div class="wz-sec"><span class="ws-n">4</span>可选项</div>' +
-        '<div class="wz-db-card"><div class="wz-db-head" id="w-db-head"><span class="qi-icon" style="color:#60a5fa">' + I("database") + '</span>' +
-        '<div><b>同时创建数据库</b><span class="wz-db-sub">创建数据库和专用应用账号</span></div>' +
-        '<span class="switch" id="w-db-sw"></span></div>' +
+        '<div class="wz-db-card"><label class="radio-line"><input type="checkbox" id="w-db-sw" aria-controls="w-db-fields"> 同时创建数据库</label>' +
         '<div id="w-db-fields" style="display:none;margin-top:12px">' +
         '<div class="form-item"><label>数据库实例</label><select class="select" id="w-db-inst"></select></div>' +
         '<div id="w-db-status" class="help" aria-live="polite"></div>' +
         '<div class="form-item"><label>数据库名</label><input class="input mono" id="w-db-name" placeholder="小写字母/数字/下划线"></div>' +
         '<div class="help">面板生成密码，网站创建后会显示连接信息。</div></div></div>' +
+        '<div class="wz-db-card" style="margin-top:10px"><label class="radio-line">' +
+        '<input type="checkbox" id="w-ftp" aria-controls="w-ftp-fields"> 同时创建 FTP 账号</label>' +
+        '<div id="w-ftp-fields" hidden><div class="form-item"><label for="w-ftp-name">FTP 用户名</label>' +
+        '<input class="input mono" id="w-ftp-name" maxlength="32" placeholder="留空自动生成"></div>' +
+        '<div class="form-item"><label for="w-ftp-password">FTP 密码</label><input class="input" type="password" id="w-ftp-password" autocomplete="new-password" maxlength="128" placeholder="留空自动生成"></div>' +
+        '<div class="help" id="w-ftp-status">账号只能访问网站目录，需要先安装 Pure-FTPd。</div></div></div>' +
         '<div class="form-item" style="margin-top:14px"><label>备注</label><input class="input" id="w-remark" placeholder="站点用途说明(可选)"></div>',
       footer: '<button class="btn btn-plain" data-act="no">取 消</button><button class="btn btn-primary" data-act="yes">' + I("plus") + ' 创 建</button>',
     });
@@ -1338,7 +1359,7 @@ PAGES.websites = {
           '<div class="form-item"><label>根目录</label><input class="input mono" id="w-root" placeholder="留空自动生成,可自定义绝对路径"></div>';
         qs("#w-profile", dyn).onchange = function() {
           refreshPHP();
-          if (qs("#w-db-sw", m.el).classList.contains("on")) refreshDatabases();
+          if (qs("#w-db-sw", m.el).checked) refreshDatabases();
         };
         refreshPHP();
       } else {
@@ -1347,7 +1368,7 @@ PAGES.websites = {
           '<div class="form-item"><label>发送域名 Host</label><input class="input mono" id="w-proxy-host" placeholder="$http_host(默认;可写域名如 api.example.com 或 $host)">' +
           '<div class="help">转发给上游的 Host 请求头;留空使用访客原始域名。上游按域名区分站点时需在此指定</div></div>';
       }
-      if (qs("#w-db-sw", m.el).classList.contains("on")) refreshDatabases();
+      if (qs("#w-db-sw", m.el).checked) refreshDatabases();
     }
     qsa(".wz-type-card", m.el).forEach(function(c) { c.onclick = function() { renderDyn(c.getAttribute("data-t")); }; });
     renderDyn("static");
@@ -1374,12 +1395,19 @@ PAGES.websites = {
         });
       } catch (e) { if (box.isConnected) box.textContent = e.message; }
     }
-    // 数据库可选(滑块开关)
-    qs("#w-db-sw", m.el).onclick = function() {
-      this.classList.toggle("on");
-      var on = this.classList.contains("on");
-      qs("#w-db-fields", m.el).style.display = on ? "" : "none";
-      if (on) refreshDatabases();
+    qs("#w-db-sw", m.el).onchange = function() {
+      qs("#w-db-fields", m.el).style.display = this.checked ? "" : "none";
+      if (this.checked) refreshDatabases();
+    };
+    qs("#w-ftp", m.el).onchange = async function() {
+      qs("#w-ftp-fields", m.el).hidden = !this.checked;
+      if (!this.checked) return;
+      const status = qs("#w-ftp-status", m.el);
+      try {
+        const instances = await api("/apps/instances");
+        status.innerHTML = (instances || []).some(instance => PAGES.apps.isNativeFTP(instance)) ?
+          '账号只能访问网站目录。' : '请先在 <a href="#/apps" target="_blank" rel="noopener">应用商店</a> 安装 Pure-FTPd，或建站后再创建 FTP 账号。';
+      } catch (e) { status.textContent = e.message; }
     };
     qs('[data-act="no"]', m.el).onclick = m.close;
     qs('[data-act="yes"]', m.el).onclick = async function() {
@@ -1404,33 +1432,69 @@ PAGES.websites = {
         body.deploy_profile = qs("#w-profile", m.el).value;
       }
       // 可选数据库
-      if (qs("#w-db-sw", m.el).classList.contains("on")) {
+      if (qs("#w-db-sw", m.el).checked) {
         var inst = qs("#w-db-inst", m.el).value;
         var dbname = qs("#w-db-name", m.el).value.trim();
         if (!inst || qs("#w-db-inst", m.el).disabled) { toast("没有可用的数据库实例", "error"); return; }
         if (!dbname) { toast("请填写数据库名", "error"); return; }
         body.db_instance = inst; body.db_name = dbname; body.db_account = {};
       }
+      if (qs("#w-ftp", m.el).checked) {
+        body.ftp_account = {
+          name: qs("#w-ftp-name", m.el).value.trim(),
+          password: qs("#w-ftp-password", m.el).value,
+        };
+      }
       this.disabled = true;
       try {
         var d = await api("/websites", { method: "POST", timeout: 0, body: body });
         toast(d.site.deployment_pending ? "网站已创建，等待部署" : "网站创建成功");
-        if (d.db_error) toast("站点已创建,但数据库创建失败: " + d.db_error, "error", 6000);
         m.close();
         self.render(el);
-        if (d.site.deployment_pending) self.settingsDialog(d.site, el, "deployment");
+        if (body.db_account || body.ftp_account) self.siteCreationResult(d, el, !!body.db_account, !!body.ftp_account);
+        else if (d.site.deployment_pending) self.settingsDialog(d.site, el, "deployment");
         else if (d.site.database) self.settingsDialog(d.site, el, "database");
-        else if (d.db_connection) PAGES.databases.connectionDialog(d.db_connection);
       } catch (e) { toast(e.message, "error", 5000); this.disabled = false; }
+    };
+  },
+  siteCreationResult(result, el, databaseRequested, ftpRequested) {
+    const site = result.site;
+    function row(key, label, name, error) {
+      return '<div class="settings-section"><div class="settings-section-title">' + label + '</div>' +
+        (error ? '<p class="help">' + esc(error) + '</p>' : '<p class="mono">' + esc(name) + '</p>') +
+        '<button class="btn btn-sm btn-plain" data-resource="' + key + '">' + (error ? '前往设置' : '查看连接信息') + '</button></div>';
+    }
+    const m = modal({
+      title: "网站已创建 · " + site.alias, width: 550,
+      body: (databaseRequested ? row("database", "数据库", result.db_connection?.database, result.db_error || (!result.db_connection && "数据库账号尚未创建")) : "") +
+        (ftpRequested ? row("ftp", "FTP 账号", result.ftp_account, result.ftp_error || (!result.ftp_account && "FTP 账号尚未创建")) : ""),
+      footer: '<button class="btn btn-plain" data-act="close">关闭</button><button class="btn btn-primary" data-act="settings">' +
+        (site.deployment_pending ? '继续部署' : '网站设置') + '</button>',
+    });
+    const settings = (tab) => { m.close(); this.settingsDialog(site, el, tab); };
+    qs('[data-act="close"]', m.el).onclick = m.close;
+    qs('[data-act="settings"]', m.el).onclick = () => settings(site.deployment_pending ? "deployment" : "base");
+    if (databaseRequested) qs('[data-resource="database"]', m.el).onclick = () => {
+      if (result.db_connection) PAGES.databases.connectionDialog(result.db_connection, true);
+      else settings("database");
+    };
+    if (ftpRequested) qs('[data-resource="ftp"]', m.el).onclick = async (event) => {
+      if (!result.ftp_account) { settings("ftp"); return; }
+      const button = event.currentTarget;
+      try {
+        const data = await api("/apps/instances/pure-ftpd-native/runtime");
+        const account = data.accounts.find(a => a.name === result.ftp_account && a.site_id === site.id);
+        if (!account) throw new Error("FTP 账号已更改，请在网站设置中检查");
+        if (button.isConnected) PAGES.apps.ftpConnectionDialog(data, account);
+      } catch (e) { toast(e.message, "error"); }
     };
   },
   /* 网站设置(宝塔式页签) */
   /* 站点备份管理:留存/下载/恢复/上传 */
-  async siteBackupDialog(s, el) {
-    var self = this;
-    var m = modal({
+  siteBackupDialog(s, layered = false) {
+    var m = (layered ? openLayer : modal)({
       title: "站点备份 · " + s.alias, width: 700,
-      body: '<div class="settings-section"><div class="settings-section-title">立即备份</div>' +
+      body: '<div id="sb-database"></div><div class="settings-section"><div class="settings-section-title">网站文件</div>' +
         '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
         '<button class="btn btn-primary btn-sm" id="sb-create">' + I("archive") + ' 备份到服务端</button>' +
         '<button class="btn btn-plain btn-sm" id="sb-dl-now">' + I("download") + ' 打包并下载到本地</button>' +
@@ -1442,6 +1506,13 @@ PAGES.websites = {
     });
     qs('[data-act="close"]', m.el).onclick = m.close;
     const token = encodeURIComponent(localStorage.getItem(TOKEN_KEY));
+    const databaseBox = qs("#sb-database", m.el);
+    api("/websites/" + encodeURIComponent(s.id) + "/database").then(info => {
+      if (!databaseBox.isConnected || !info.ready) return;
+      databaseBox.innerHTML = '<div class="settings-section"><div class="settings-section-title">关联数据库 · ' + esc(info.database.name) + '</div>' +
+        '<button class="btn btn-sm btn-plain">数据库备份</button></div>';
+      qs("button", databaseBox).onclick = () => PAGES.databases.backupDialog(info.database.instance, info.database.name);
+    }).catch(e => { if (databaseBox.isConnected) databaseBox.textContent = e.message; });
 
     async function load() {
       const box = qs("#sb-list", m.el);
@@ -1475,8 +1546,9 @@ PAGES.websites = {
 
     qs("#sb-create", m.el).onclick = async function() {
       this.disabled = true; this.textContent = "备份中...";
-      try { await api("/websites/" + s.id + "/backups", { method: "POST", body: {} }); toast("备份完成"); load(); }
-      catch (e) { toast(e.message, "error", 6000); this.disabled = false; this.textContent = "备份到服务端"; }
+      try { await api("/websites/" + s.id + "/backups", { method: "POST", body: {}, timeout: 0 }); toast("备份完成"); load(); }
+      catch (e) { toast(e.message, "error", 6000); }
+      finally { this.disabled = false; this.textContent = "备份到服务端"; }
     };
     qs("#sb-dl-now", m.el).onclick = function() {
       window.open("/api/v1/websites/" + s.id + "/backup?token=" + token, "_blank");
@@ -1510,6 +1582,7 @@ PAGES.websites = {
         (s.type === "php" && s.deploy_profile ? '<div class="hub-tab" data-t="deployment">部署</div>' : '') +
         '<div class="hub-tab" data-t="directory">网站目录</div>' +
         '<div class="hub-tab" data-t="database">数据库</div>' +
+        '<div class="hub-tab" data-t="ftp">FTP</div>' +
         (nativeSite ? '<div class="hub-tab" data-t="queues">队列守护</div>' : '') +
         '<div class="hub-tab" data-t="index">默认文档</div>' +
         '<div class="hub-tab" data-t="conf">配置文件</div>' +
@@ -1519,10 +1592,11 @@ PAGES.websites = {
         '<div class="hub-tab" data-t="subs">子域名</div>' +
         '<div class="hub-tab" data-t="logs">网站日志</div></div>' +
         '<div id="ws-body"></div>',
-      footer: '<button class="btn btn-plain" data-act="close">关 闭</button>',
+      footer: '<button class="btn btn-plain" data-act="backup">站点备份</button><button class="btn btn-plain" data-act="close">关 闭</button>',
       onClose: function() { if (directoryChanged) self.render(el); },
     });
     qs('[data-act="close"]', m.el).onclick = m.close;
+    qs('[data-act="backup"]', m.el).onclick = () => self.siteBackupDialog(s, true);
     var body = qs("#ws-body", m.el);
     var cur = initialTab;
     qsa(".hub-tab", m.el).forEach(function(t) {
@@ -1587,6 +1661,7 @@ PAGES.websites = {
       if (cur === "base") return renderBase();
       if (cur === "deployment") return renderDeployment();
       if (cur === "database") return renderDatabase();
+      if (cur === "ftp") return renderFTP();
       if (cur === "queues") return PAGES.tools.renderGuardPanel(body, s);
       if (cur === "directory" || cur === "index") return loadSiteOptions(cur);
       if (cur === "logs") return renderSiteLogs();
@@ -1711,6 +1786,26 @@ PAGES.websites = {
         button.disabled = false;
       }
     }
+    async function renderFTP() {
+      body.innerHTML = '<div class="help" aria-live="polite">正在读取 FTP 账号…</div>';
+      const state = body.firstElementChild;
+      try {
+        const info = await api(siteBase + "/resources");
+        if (!state.isConnected) return;
+        if (!info.ftp_installed) {
+          state.innerHTML = '请先在 <a href="#/apps">应用商店</a> 安装 Pure-FTPd。';
+          qs("a", state).onclick = m.close;
+          return;
+        }
+        const accounts = info.ftp_accounts || [];
+        state.innerHTML = '<div class="settings-section"><div class="settings-section-title">站点 FTP 账号</div><p>' +
+          esc(info.ftp_warning || (accounts.length ? accounts.map(a => a.name).join("、") : "暂无账号")) + '</p>' +
+          '<button class="btn btn-sm btn-primary">管理 FTP 账号</button></div>';
+        qs("button", state).onclick = () => PAGES.apps.nativeFTPManagerDialog({key:"pure-ftpd-native"}, el, s, () => {
+          if (state.isConnected) renderFTP();
+        });
+      } catch (e) { if (state.isConnected) state.textContent = e.message; }
+    }
     async function renderDatabase() {
       body.innerHTML = '<div class="help" id="ws-db-state" aria-live="polite">正在读取数据库…</div>';
       const state = qs("#ws-db-state", body);
@@ -1720,35 +1815,69 @@ PAGES.websites = {
         const database = info.database || {};
         if (info.ready) {
           state.innerHTML = '<div class="settings-section"><div class="settings-section-title">' + esc(database.name) + '</div>' +
-            '<button type="button" class="btn btn-sm btn-primary" id="ws-db-connection">查看连接信息</button></div>';
+            '<div class="ops"><button type="button" class="btn btn-sm btn-primary" id="ws-db-connection">查看连接信息</button>' +
+            '<button type="button" class="btn btn-sm btn-plain" id="ws-db-backup">数据库备份</button></div></div>';
           qs("#ws-db-connection", body).onclick = async function() {
             try { PAGES.databases.connectionDialog(await api(siteBase + "/database?reveal=1"), true); }
             catch (e) { toast(e.message, "error"); }
           };
+          qs("#ws-db-backup", body).onclick = () => PAGES.databases.backupDialog(database.instance, database.name);
           return;
         }
         const available = (instances || []).filter(item => item.running && (s.deploy_profile !== "v2board" || (item.type === "mysql" && item.native)));
         state.innerHTML = '<form class="settings-section" id="ws-db-form">' +
+          '<div class="form-item"><label for="ws-db-mode">数据库来源</label><select class="select" id="ws-db-mode"><option value="new">创建数据库</option><option value="existing">关联已有数据库</option></select></div>' +
           '<div class="form-item"><label for="ws-db-instance">数据库实例</label><select class="select" id="ws-db-instance" required>' +
           (available.length ? available.map(item => '<option value="' + esc(item.key) + '">' + esc(item.name || item.key) + '</option>').join("") :
             '<option value="">没有运行中的数据库</option>') + '</select></div>' +
           '<div class="form-item"><label for="ws-db-name">数据库名</label><input id="ws-db-name" class="input mono" maxlength="64" required value="' + esc(database.name || "") + '"></div>' +
+          '<div class="form-item" hidden><label for="ws-db-existing">选择数据库</label><select class="select" id="ws-db-existing" required disabled></select></div>' +
+          '<div class="form-item"><label for="ws-db-user">应用用户名</label><input id="ws-db-user" class="input mono" maxlength="32" placeholder="留空时根据数据库名生成"></div>' +
           '<p class="help" id="ws-db-error">' + esc(info.error || (database.name ? "该站点还未创建数据库，可以在此重试。" : "创建数据库时会同时生成应用账号和密码。")) + '</p>' +
           '<button class="btn btn-sm btn-primary" type="submit"' + (available.length ? "" : " disabled") + '>创建数据库</button></form>';
         const form = qs("#ws-db-form", body);
-        const instance = qs("#ws-db-instance", form);
+        const instance = qs("#ws-db-instance", form), mode = qs("#ws-db-mode", form);
+        const name = qs("#ws-db-name", form), existing = qs("#ws-db-existing", form);
+        const button = qs('[type="submit"]', form), status = qs("#ws-db-error", form);
+        let request = 0;
         if (available.some(item => item.key === database.instance)) instance.value = database.instance;
+        async function updateMode() {
+          const current = ++request, attach = mode.value === "existing";
+          name.disabled = name.parentElement.hidden = attach;
+          existing.parentElement.hidden = !attach;
+          existing.disabled = true;
+          button.disabled = !instance.value || attach;
+          button.textContent = attach ? "关联数据库" : "创建数据库";
+          status.textContent = attach ? "面板会沿用已有应用账号，或为该库创建专用账号。" : "创建数据库时会同时生成应用账号和密码。";
+          if (!attach || !instance.value) return;
+          existing.innerHTML = '<option value="">读取数据库…</option>';
+          try {
+            const databases = await api("/db/" + encodeURIComponent(instance.value) + "/databases");
+            if (request !== current || !state.isConnected) return;
+            const names = (databases || []).filter(db => !PAGES.databases.SYSTEM_DBS.includes(db));
+            existing.innerHTML = '';
+            for (const db of names) existing.add(new Option(db, db));
+            if (names.includes(database.name)) existing.value = database.name;
+            if (!names.length) existing.add(new Option("没有可用的数据库", ""));
+            existing.disabled = button.disabled = !names.length;
+          } catch (e) { if (request === current && state.isConnected) status.textContent = e.message; }
+        }
+        mode.onchange = instance.onchange = updateMode;
         form.onsubmit = async function(event) {
           event.preventDefault();
-          const button = qs('[type="submit"]', form);
+          const attach = mode.value === "existing";
           button.disabled = true;
+          mode.disabled = instance.disabled = true;
           try {
-            await api(siteBase + "/database", { method: "POST", timeout: 0, body: { instance: instance.value, name: qs("#ws-db-name", form).value.trim() } });
-            toast("站点数据库已创建");
+            await api(siteBase + "/database", { method: "POST", timeout: 0, body: {
+              instance: instance.value, name: attach ? existing.value : name.value.trim(),
+              existing: attach, username: qs("#ws-db-user", form).value.trim(),
+            } });
+            toast(attach ? "数据库已关联" : "站点数据库已创建");
             if (state.isConnected) renderDatabase();
           } catch (e) {
-            if (state.isConnected) qs("#ws-db-error", form).textContent = e.message;
-            button.disabled = false;
+            if (state.isConnected) status.textContent = e.message;
+            button.disabled = mode.disabled = instance.disabled = false;
           }
         };
       } catch (e) {
@@ -4214,18 +4343,37 @@ PAGES.apps = {
     };
     load();
   },
-  nativeFTPManagerDialog(instance, pageEl) {
+  ftpConnectionDialog(data, account) {
+    const details = "FTP 显式 TLS\n主机 " + location.hostname + "\n端口 " + data.settings.port +
+      (account ? "\n用户名 " + account.name : "") +
+      (data.fingerprint ? "\n证书 SHA-256 " + data.fingerprint.match(/.{1,2}/g).join(":") : "") +
+      (data.tls_public_key_pin ? "\nFTPS 公钥指纹 " + data.tls_public_key_pin : "");
+    let hidePassword;
+    const layer = openLayer({
+      title:"连接信息", width:560, body:'<pre class="am-raw">' + esc(details) + '</pre>' +
+        (account ? currentPasswordField() : ""),
+      footer:'<button class="btn btn-plain" data-act="close">关闭</button>',
+      onClose:function() { if (hidePassword) hidePassword(); }
+    });
+    if (account) {
+      hidePassword = bindCurrentPassword(qs("[data-current-password]", layer.el), function() {
+        return api("/apps/instances/pure-ftpd-native/runtime/account-password", {method:"POST", body:{name:account.name}});
+      }, "此账号仅保存了密码哈希，请在「编辑」中设置新密码。");
+    }
+    qs('[data-act="close"]', layer.el).onclick = layer.close;
+  },
+  nativeFTPManagerDialog(instance, pageEl, site, onClose) {
     var self = this, appURL = "/apps/instances/" + encodeURIComponent(instance.key);
     var runtimeURL = appURL + "/runtime";
     var tabs = {service:"服务", accounts:"用户管理", ports:"端口配置", config:"配置文件", logs:"日志管理"};
     var seq = 0;
-    var m = modal({
-      title:"应用管理 · Pure-FTPd", width:850,
-      body:'<div class="hub-tabs">' + Object.keys(tabs).map(function(key) {
+    var m = (site ? openLayer : modal)({
+      title:site ? "FTP 账号 · " + site.alias : "应用管理 · Pure-FTPd", width:850,
+      body:(site ? '' : '<div class="hub-tabs">' + Object.keys(tabs).map(function(key) {
         return '<button type="button" class="hub-tab" data-ftp-tab="' + key + '">' + tabs[key] + '</button>';
-      }).join("") + '</div><div id="ftp-view"></div>',
+      }).join("") + '</div>') + '<div id="ftp-view"></div>',
       footer:'<button class="btn btn-plain" data-act="close">关闭</button>',
-      onClose:function() { seq++; }
+      onClose:function() { seq++; if (onClose) onClose(); }
     });
     var view = qs("#ftp-view", m.el);
     qs('[data-act="close"]', m.el).onclick = m.close;
@@ -4235,25 +4383,6 @@ PAGES.apps = {
     function info(label, value) {
       return '<div class="am-info-row"><div class="am-info-label">' + label +
         '</div><div class="am-info-val mono">' + esc(value || "—") + '</div></div>';
-    }
-    function connection(data, account) {
-      var text = "FTP 显式 TLS\n主机 " + location.hostname + "\n端口 " + data.settings.port +
-        (account ? "\n用户名 " + account.name : "") +
-        (data.fingerprint ? "\n证书 SHA-256 " + data.fingerprint.match(/.{1,2}/g).join(":") : "") +
-        (data.tls_public_key_pin ? "\nFTPS 公钥指纹 " + data.tls_public_key_pin : "");
-      var hidePassword;
-      var layer = openLayer({
-        title:"连接信息", width:560, body:'<pre class="am-raw">' + esc(text) + '</pre>' +
-          (account ? currentPasswordField() : ""),
-        footer:'<button class="btn btn-plain" data-act="close">关闭</button>',
-        onClose:function() { if (hidePassword) hidePassword(); }
-      });
-      if (account) {
-        hidePassword = bindCurrentPassword(qs("[data-current-password]", layer.el), function() {
-          return api(runtimeURL + "/account-password", {method:"POST", body:{name:account.name}});
-        }, "此账号仅保存了密码哈希，请在「编辑」中设置新密码。");
-      }
-      qs('[data-act="close"]', layer.el).onclick = layer.close;
     }
     async function run(button, path, data, tab, id, message) {
       if (id !== seq) return false;
@@ -4284,7 +4413,7 @@ PAGES.apps = {
           if (await run(button, appURL + "/" + action, {}, "service", id)) self.render(pageEl);
         };
       });
-      qs("#ftp-connect", view).onclick = function() { connection(data); };
+      qs("#ftp-connect", view).onclick = function() { self.ftpConnectionDialog(data); };
       qs("#ftp-upgrade", view).onclick = function() { m.close(); self.installNativeFTPDialog(pageEl, instance); };
     }
     async function accountDialog(account, id) {
@@ -4308,6 +4437,11 @@ PAGES.apps = {
         var values = {name:form.elements.username.value.trim(), password:form.elements.password.value, site_id:form.elements.site.value};
         if (await run(button, runtimeURL + (account ? "/account-edit" : "/account-add"), values, "accounts", id, "FTP 账号已保存")) layer.close();
       };
+      if (site) {
+        form.elements.site.replaceChildren(new Option((site.alias || site.domain) + " · " + site.root, site.id));
+        button.disabled = false;
+        return;
+      }
       try {
         var sites = await api("/websites");
         sites.forEach(function(site) {
@@ -4321,11 +4455,12 @@ PAGES.apps = {
       } catch (e) { qs("#ftp-home-help", layer.el).textContent = e.message; }
     }
     function accounts(data, id) {
+      var accounts = (data.accounts || []).filter(a => !site || a.site_id === site.id);
       view.innerHTML = '<div class="store-toolbar" style="margin-bottom:12px"><button class="btn btn-primary" id="ftp-add">添加 FTP 账号</button>' +
         '<input class="input" id="ftp-search" aria-label="搜索 FTP 用户名" placeholder="搜索用户名"></div><div id="ftp-account-list"></div>';
       var list = qs("#ftp-account-list", view), filter = qs("#ftp-search", view);
       function rows() {
-        var visible = data.accounts.filter(function(a) { return a.name.toLowerCase().includes(filter.value.trim().toLowerCase()); });
+        var visible = accounts.filter(function(a) { return a.name.toLowerCase().includes(filter.value.trim().toLowerCase()); });
         list.innerHTML = visible.length ? '<div class="table-wrap"><table class="table"><thead><tr><th>用户名</th><th>状态</th><th>根目录</th><th>操作</th></tr></thead><tbody>' +
           visible.map(function(a, i) {
             return '<tr><td class="mono">' + esc(a.name) + '</td><td>' + stateTag(a.enabled,"已启用","已停用") + '</td>' +
@@ -4334,12 +4469,12 @@ PAGES.apps = {
                 return '<button class="btn btn-xs ' + (pair[0] === "delete" ? "btn-danger-plain" : "btn-plain") +
                   '" data-ftp-row="' + i + '" data-op="' + pair[0] + '">' + pair[1] + '</button>';
               }).join("") + '</div></td></tr>';
-          }).join("") + '</tbody></table></div>' : '<p class="help">' + (data.accounts.length ? "没有匹配的账号" : "暂无 FTP 账号") + '</p>';
+          }).join("") + '</tbody></table></div>' : '<p class="help">' + (accounts.length ? "没有匹配的账号" : "暂无 FTP 账号") + '</p>';
         qsa("[data-ftp-home]", list).forEach(function(link) { link.onclick = m.close; });
         qsa("[data-ftp-row]", list).forEach(function(button) {
           button.onclick = async function() {
             var a = visible[Number(button.dataset.ftpRow)], action = button.dataset.op;
-            if (action === "connect") return connection(data, a);
+            if (action === "connect") return self.ftpConnectionDialog(data, a);
             if (action === "edit") return accountDialog(a, id);
             if (action === "delete" && !(await confirmDlg("删除 FTP 账号 <b>" + esc(a.name) + "</b>？目录和文件会保留。", {danger:true}))) return;
             run(button, runtimeURL + "/account-" + action, {name:a.name, enabled:!a.enabled}, "accounts", id,
@@ -4416,7 +4551,7 @@ PAGES.apps = {
     qsa("[data-ftp-tab]", m.el).forEach(function(button) {
       button.onclick = function() { show(button.dataset.ftpTab); };
     });
-    show("service");
+    show(site ? "accounts" : "service");
   },
   nativeRedisManagerDialog(instance, pageEl) {
     var self = this, url = "/apps/instances/" + encodeURIComponent(instance.key) + "/runtime";
@@ -5925,8 +6060,8 @@ PAGES.databases = {
       });
     } catch (e) { toast(e.message, "error"); }
   },
-  importDialog(key, db) {
-    var m = modal({
+  importDialog(key, db, layered = false) {
+    var m = (layered ? openLayer : modal)({
       title: "导入 SQL · " + db, width: 520,
       body: '<div class="form-item"><label for="db-import-file">备份文件（.sql 或 .sql.gz）</label><input class="input" id="db-import-file" type="file" accept=".sql,.sql.gz,.gz"></div>' +
         '<div class="help">将对当前数据库执行备份中的 SQL，文件中的语句可能覆盖已有数据。</div>',
@@ -5951,7 +6086,6 @@ PAGES.databases = {
     };
   },
   async manager(el, view) {
-    var self = this;
     var key = this.tab.key;
     var db = this.tab.database;
     if (!el) return;
@@ -5962,20 +6096,19 @@ PAGES.databases = {
 
     el.innerHTML = '<div class="card page-fade"><div class="card-title"><span>当前管理: <b class="mono">' + esc(db) + '</b><span class="tag tag-info" style="margin-left:8px">' + esc(key) + "</span></span></div>" + skeletonTable(3, 3, 140) + "</div>";
 
-    var backup = view === "backup";
-    var tables = [];
-    if (!backup) {
-      try { tables = (await api("/db/" + key + "/tables?db=" + encodeURIComponent(db))) || []; }
-      catch (e) { tables = []; }
+    if (view === "backup") {
+      this.renderBackupPanel(el, key, db);
+      el.scrollIntoView({block: "nearest"});
+      return;
     }
+    var tables = [];
+    try { tables = (await api("/db/" + key + "/tables?db=" + encodeURIComponent(db))) || []; }
+    catch (e) { tables = []; }
     if (!el.isConnected || this.tab.key !== key || this.tab.database !== db || this.tab.view !== view) return;
 
     var displayName = esc(db);
     el.innerHTML = `
-      ${backup ? `<div class="card page-fade" id="db-backup-panel">
-        <div class="card-title"><span>${displayName} · 备份</span><span class="title-actions"><button class="btn btn-sm btn-primary" id="db-backup">${I("download")} 立即备份</button><button class="btn btn-sm btn-plain" id="db-import">${I("upload")} 导入 SQL</button></span></div>
-        <div id="db-bak-list"></div>
-      </div>` : `<div class="grid-2 db-mgr-grid">
+      <div class="grid-2 db-mgr-grid">
         <div class="card page-fade db-tbl-panel" style="padding:14px">
           <div class="card-title" style="font-size:13px;margin-bottom:10px">表列表${tables.length ? ' (' + tables.length + ")" : ""}</div>
           ${tables.length ? '<div class="db-tbl-list">' + tables.map(function(t) { return '<div class="db-tbl-item" data-tbl="' + esc(t) + '" title="' + esc(t) + '">' + I("database", "db-tbl-ico") + '<span class="mono">' + esc(t) + "</span></div>"; }).join("") + "</div>" : '<div style="font-size:12px;color:var(--text-3)">无表</div>'}
@@ -5992,7 +6125,7 @@ PAGES.databases = {
             <div id="db-result" style="margin-top:14px"></div>
           </div>
         </div>
-      </div>`}`;
+      </div>`;
     el.scrollIntoView({block: "nearest"});
 
     // 点击表名自动 SELECT
@@ -6036,12 +6169,27 @@ PAGES.databases = {
       }
     };
 
-    if (!backup) return;
+  },
+  backupDialog(key, db) {
+    const m = openLayer({
+      title: "数据库备份 · " + db, width: 760, body: '<div data-db-backup></div>',
+      footer: '<button class="btn btn-plain" data-act="close">关闭</button>',
+    });
+    qs('[data-act="close"]', m.el).onclick = m.close;
+    this.renderBackupPanel(qs("[data-db-backup]", m.el), key, db, true);
+  },
+  renderBackupPanel(el, key, db, layered = false) {
+    var self = this;
+    var base = "/db/" + encodeURIComponent(key) + "/backups";
+    el.innerHTML = `<div class="card page-fade" id="db-backup-panel">
+      <div class="card-title"><span>${esc(db)} · 备份</span><span class="title-actions"><button class="btn btn-sm btn-primary" id="db-backup">${I("download")} 立即备份</button><button class="btn btn-sm btn-plain" id="db-import">${I("upload")} 导入 SQL</button></span></div>
+      <div id="db-bak-list"></div>
+    </div>`;
     var loadBackups = async function() {
       var listEl = qs("#db-bak-list", el);
       if (!listEl) return;
       try {
-        var list = (await api("/db/" + key + "/backups?database=" + encodeURIComponent(db))) || [];
+        var list = (await api(base + "?database=" + encodeURIComponent(db))) || [];
         listEl.innerHTML = tableHTML([
           { title: "文件", render: function(r) { return '<span class="mono">' + esc(r.file) + "</span>"; } },
           { title: "大小", width: "100px", render: function(r) { return fmtBytes(r.size); } },
@@ -6053,13 +6201,13 @@ PAGES.databases = {
         ], list, "暂无备份", "archive");
         qsa("[data-dl]", listEl).forEach(function(b) {
           b.onclick = function() {
-            window.open("/api/v1/db/" + key + "/backups/download?token=" + encodeURIComponent(localStorage.getItem(TOKEN_KEY)) + "&file=" + encodeURIComponent(b.dataset.dl), "_blank");
+            window.open("/api/v1" + base + "/download?token=" + encodeURIComponent(localStorage.getItem(TOKEN_KEY)) + "&file=" + encodeURIComponent(b.dataset.dl), "_blank");
           };
         });
         qsa("[data-del]", listEl).forEach(function(b) {
           b.onclick = async function() {
             if (!(await confirmDlg("确定删除该备份吗?"))) return;
-            try { await api("/db/" + key + "/backups/" + b.dataset.del, { method: "DELETE" }); toast("已删除"); loadBackups(); }
+            try { await api(base + "/" + encodeURIComponent(b.dataset.del), { method: "DELETE" }); toast("已删除"); loadBackups(); }
             catch (e) { toast(e.message, "error"); }
           };
         });
@@ -6068,21 +6216,23 @@ PAGES.databases = {
             if (!(await confirmDlg("用备份 <b>" + esc(b.dataset.restore) + "</b> 恢复到当前库?<br><span style='font-size:12px;color:var(--text-3)'>将执行 SQL 导入,同名表数据会被覆盖</span>", { danger: true }))) return;
             try {
               var d = await api("/db/import-backup", { method: "POST", body: { key: key, database: db, file: b.dataset.restore } });
-              taskModal(d.id, function() { toast("恢复完成"); });
+              taskModal(d.id, function(status) { if (status === "success") toast("恢复完成"); });
             } catch (e) { toast(e.message, "error", 6000); }
           };
         });
       } catch (e) { listEl.innerHTML = emptyState("warn", "加载失败", e.message); }
     };
     loadBackups();
-    qs("#db-import", el).onclick = function() { self.importDialog(key, db); };
+    qs("#db-import", el).onclick = function() { self.importDialog(key, db, layered); };
     qs("#db-backup", el).onclick = async function() {
+      this.disabled = true;
       toast("正在备份(大库可能需要数分钟)...", "info", 5000);
       try {
-        await api("/db/backup", { method: "POST", body: { key: key, database: db } });
+        await api("/db/backup", { method: "POST", body: { key: key, database: db }, timeout: 0 });
         toast("备份完成");
         loadBackups();
       } catch (e) { toast(e.message, "error", 5000); }
+      finally { this.disabled = false; }
     };
   },
 };

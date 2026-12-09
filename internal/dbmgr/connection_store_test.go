@@ -56,6 +56,27 @@ func TestConnectionStoreProtectsPasswords(t *testing.T) {
 	if _, err := ProvisionConnection(inst.Key, record.Database, AccountOptions{SiteID: "site_other"}, true); err == nil {
 		t.Fatal("another site was allowed to take over the connection")
 	}
+	if err := ReleaseSiteDatabase(inst.Key, record.Database, "site_other", true); err == nil {
+		t.Fatal("another site was allowed to delete the database")
+	}
+	if err := ReleaseSiteDatabase(inst.Key, record.Database, "site_other", false); err != nil {
+		t.Fatal(err)
+	}
+	stillOwned, err := GetConnection(inst.Key, record.Database)
+	if err != nil || stillOwned.SiteID != record.SiteID {
+		t.Fatalf("unrelated site changed the database association: %v", err)
+	}
+	if err := ReleaseSiteDatabase(inst.Key, record.Database, record.SiteID, false); err != nil {
+		t.Fatal(err)
+	}
+	retained, err := GetConnection(inst.Key, record.Database)
+	if err != nil || retained.SiteID != "" || retained.Password != record.Password {
+		t.Fatalf("retaining the database lost its connection info: %v", err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	data[len(data)-1] ^= 1
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)

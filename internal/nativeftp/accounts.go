@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +54,21 @@ func Accounts() ([]Account, error) {
 		out = append(out, a.Account)
 	}
 	return out, err
+}
+
+// RemoveSiteAccounts deletes only the selected accounts still linked to the site.
+func RemoveSiteAccounts(siteID string, names []string) error {
+	stored, err := records()
+	if err != nil {
+		return err
+	}
+	kept := slices.DeleteFunc(stored, func(a accountRecord) bool {
+		return a.SiteID == siteID && slices.Contains(names, a.Name)
+	})
+	if len(stored)-len(kept) != len(names) {
+		return fmt.Errorf("所选 FTP 账号已改变，请在应用商店检查账号")
+	}
+	return publishAccounts(purePW(), kept)
 }
 
 func publishAccounts(pw string, accounts []accountRecord) error {

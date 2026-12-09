@@ -1387,13 +1387,6 @@ button.hub-tab:hover { background-color: var(--primary-light); }
 .wz-domain-row { display: grid; grid-template-columns: 1fr 120px; gap: 10px; }
 @media (max-width: 640px) { .wz-types { grid-template-columns: 1fr; } .wz-domain-row { grid-template-columns: 1fr; } }
 .wz-db-card { border: 1px solid var(--border-light); border-radius: 12px; background: var(--bg-2); padding: 13px 15px; }
-.wz-db-head { display: flex; align-items: center; gap: 11px; cursor: pointer; user-select: none; }
-.wz-db-head .qi-icon { display: flex; }
-.wz-db-head .qi-icon svg { width: 20px; height: 20px; }
-.wz-db-head > div:nth-child(2) { flex: 1; min-width: 0; }
-.wz-db-head b { font-size: 13.5px; display: block; }
-.wz-db-head .wz-db-sub { font-size: 11.5px; color: var(--text-3); display: block; }
-.wz-db-head .switch { margin-left: auto; flex: none; }
 
 /* ================= WAF 界面布局呼吸感优化 ================= */
 #waf-body { padding-top: 8px; }

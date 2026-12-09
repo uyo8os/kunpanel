@@ -104,7 +104,11 @@ func (s *Server) handleSiteDatabase(w http.ResponseWriter, r *http.Request) {
 		OK(w, result)
 		return
 	}
-	var req websites.SiteDatabase
+	var req struct {
+		websites.SiteDatabase
+		Existing bool   `json:"existing"`
+		Username string `json:"username"`
+	}
 	if err := readJSON(r, &req); err != nil {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
@@ -126,12 +130,36 @@ func (s *Server) handleSiteDatabase(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "未安装所选数据库实例")
 		return
 	}
+	options := dbmgr.AccountOptions{SiteID: site.ID, User: req.Username}
+	if req.Existing {
+		// Older site deletions can leave a retained database linked to a missing site.
+		if previous, err := dbmgr.GetConnection(database.Instance, database.Name); err == nil && previous.SiteID != "" && previous.SiteID != site.ID {
+			if _, err := websites.GetSite(previous.SiteID); err != nil {
+				if err := dbmgr.ReleaseSiteDatabase(database.Instance, database.Name, previous.SiteID, false); err != nil {
+					Fail(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+			}
+		}
+		c, err := dbmgr.ProvisionConnection(database.Instance, database.Name, options, false)
+		if err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := websites.SetSiteDatabase(site.ID, database); err != nil {
+			rollbackErr := dbmgr.ReleaseSiteDatabase(database.Instance, database.Name, site.ID, false)
+			Fail(w, http.StatusInternalServerError, errors.Join(err, rollbackErr).Error())
+			return
+		}
+		OK(w, c)
+		return
+	}
 	if err := websites.SetSiteDatabase(site.ID, database); err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	site.Database = &database
-	c, err = provisionSiteDatabase(site, dbmgr.AccountOptions{})
+	c, err = provisionSiteDatabase(site, options)
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return

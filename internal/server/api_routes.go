@@ -140,6 +140,7 @@ func (s *Server) registerAPI() {
 	m.Handle("GET /api/v1/websites/{id}/deployment", wrap(http.HandlerFunc(s.handleSiteDeployment)))
 	m.Handle("POST /api/v1/websites/{id}/deployment/permissions", wrap(http.HandlerFunc(s.handleSiteDeploymentPermissions)))
 	m.Handle("GET /api/v1/websites/{id}/database", wrap(http.HandlerFunc(s.handleSiteDatabase)))
+	m.Handle("GET /api/v1/websites/{id}/resources", wrap(http.HandlerFunc(s.handleSiteResources)))
 	m.Handle("POST /api/v1/websites/{id}/database", wrap(http.HandlerFunc(s.handleSiteDatabase)))
 	m.Handle("POST /api/v1/websites/{id}/terminal/ticket", wrap(http.HandlerFunc(s.handleSiteTerminalTicket)))
 	m.Handle("GET /api/v1/websites/{id}/terminal", http.HandlerFunc(s.handleSiteTerminal))

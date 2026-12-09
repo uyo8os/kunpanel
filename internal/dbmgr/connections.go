@@ -237,6 +237,28 @@ func ProvisionConnection(key, database string, options AccountOptions, createDB 
 		if options.SiteID != "" && record.SiteID == options.SiteID {
 			return record.connection(port, true), nil
 		}
+		if !createDB && options.SiteID != "" && record.SiteID == "" {
+			dbs, err := Databases(key)
+			if err != nil {
+				return Connection{}, err
+			}
+			if !slices.Contains(dbs, database) {
+				return Connection{}, fmt.Errorf("找不到要关联的数据库")
+			}
+			aead, err := connectionCipher(false)
+			if err != nil {
+				return Connection{}, err
+			}
+			record.SiteID = options.SiteID
+			records[id] = record
+			if err := saveConnections(aead, records); err != nil {
+				return Connection{}, err
+			}
+			return record.connection(port, true), nil
+		}
+		if options.SiteID != "" && record.SiteID != "" {
+			return Connection{}, fmt.Errorf("数据库已关联其他网站")
+		}
 		return Connection{}, fmt.Errorf("该库已有应用账号，请在连接信息中查看或修改密码")
 	}
 	aead, err := connectionCipher(true)
@@ -385,6 +407,45 @@ func UpdateApplicationUser(key, username, host, password string) error {
 func RemoveApplicationEntity(key, database, username, host string) error {
 	connectionMu.Lock()
 	defer connectionMu.Unlock()
+	return removeApplicationEntity(key, database, username, host)
+}
+
+// ReleaseSiteDatabase changes only a connection still owned by the specified site.
+func ReleaseSiteDatabase(key, database, siteID string, drop bool) error {
+	connectionMu.Lock()
+	defer connectionMu.Unlock()
+	inst, exists := appstore.InstanceRecord(key)
+	if !exists {
+		if drop {
+			return ErrNoConnection
+		}
+		return nil
+	}
+	records, err := readConnections()
+	if err != nil {
+		return err
+	}
+	id := recordKey(inst, database)
+	record, ok := records[id]
+	if !ok || record.SiteID != siteID {
+		if drop {
+			return fmt.Errorf("数据库已不再关联此网站")
+		}
+		return nil
+	}
+	if drop {
+		return removeApplicationEntity(key, database, "", "")
+	}
+	aead, err := connectionCipher(false)
+	if err != nil {
+		return err
+	}
+	record.SiteID = ""
+	records[id] = record
+	return saveConnections(aead, records)
+}
+
+func removeApplicationEntity(key, database, username, host string) error {
 	op := func() error { return DropDatabase(key, database) }
 	if username != "" {
 		if host == "" {

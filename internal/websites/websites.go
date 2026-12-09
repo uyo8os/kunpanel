@@ -716,8 +716,10 @@ func Delete(id string, removeFiles bool) error {
 		mu.Unlock()
 		return err
 	}
+	orig := list
 	list = kept
-	if err := save(); err != nil {
+	if err := saveChecked(true); err != nil {
+		list = orig
 		mu.Unlock()
 		return err
 	}
