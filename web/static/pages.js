@@ -2025,9 +2025,9 @@ PAGES.websites = {
       body.innerHTML = '<div id="ws-subs"><div class="boot-loading" style="height:80px"><div class="spinner"></div></div></div>';
       api("/websites/" + s.id + "/subs").then(function(subs) {
         var list = subs || [];
-        var html = '<div class="alert alert-info" style="margin-bottom:12px"><span class="alert-ico">' + I("info") + "</span>" +
-          "把其它子域名绑定到本站点的子目录:例如站点 example.com,绑定 <b>m.example.com → m</b> 后,访问 m.example.com 即打开 example.com/m 的内容。<br>" +
-          "请先把子域名解析到本服务器;如需独立证书,可单独为其创建站点。</div>" +
+        var html = '<div class="alert alert-info site-subdomain-tip"><span class="alert-ico">' + I("info") + "</span>" +
+          "<div><p>将子域名绑定到当前站点的子目录。例如，设置 <strong>m.example.com → m</strong> 后，访问 m.example.com 即可打开 example.com/m 的内容。</p>" +
+          "<p>请先把子域名解析到本服务器。如需独立证书，可为该子域名单独创建站点。</p></div></div>" +
           '<div id="subs-list"></div>' +
           '<div class="settings-section"><div class="settings-section-title">添加绑定</div>' +
           '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">' +

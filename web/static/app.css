@@ -433,6 +433,9 @@ html[data-theme="dark"] .tag-info { background: rgba(148,163,184,.12); color: #9
 .alert-ico svg { width: 16px; height: 16px; }
 .alert-warning { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
 .alert-info { background: var(--info-bg); color: var(--info); border: 1px solid #c7d2fe; }
+.site-subdomain-tip { align-items: flex-start; margin-bottom: 12px; overflow-wrap: anywhere; }
+.site-subdomain-tip .alert-ico { margin-top: 2px; }
+.site-subdomain-tip p + p { margin-top: 4px; }
 html[data-theme="dark"] .alert-warning { background: rgba(245,158,11,.08); border-color: rgba(245,158,11,.25); color: #fbbf24; }
 html[data-theme="dark"] .alert-info { background: rgba(99,102,241,.08); border-color: rgba(99,102,241,.25); color: #a5b4fc; }
 
