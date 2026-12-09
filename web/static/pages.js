@@ -460,6 +460,12 @@ PAGES.dashboard = {
 };
 
 /* ================= 网站 ================= */
+function websiteFilesLink(site, path) {
+  const params = new URLSearchParams({ path });
+  if (site.type === "php" && site.php_mode === "native") params.set("site", site.id);
+  return "#/files?" + params;
+}
+
 PAGES.websites = {
   title: "网站",
   async render(el) {
@@ -511,7 +517,7 @@ PAGES.websites = {
               // 反代站显示上游;静态/PHP 站显示根目录路径,点击直达文件管理器该目录
               if (r.type === "proxy") return '<span class="mono ellipsis" title="' + esc(r.proxy_to || "") + '">' + esc(r.proxy_to || "-") + "</span>";
               if (!r.root) return "-";
-              return '<span class="mono ellipsis root-link" data-root="' + esc(r.root) + '" title="点击打开文件管理">' + esc(r.root) + "</span>";
+              return '<span class="mono ellipsis root-link" data-root="' + esc(r.id) + '" title="点击打开文件管理">' + esc(r.root) + "</span>";
             } },
           { title: "状态", width: "110px", render: (r) => r.deployment_pending && r.type === "php"
             ? '<button type="button" class="btn btn-xs btn-plain" data-deploy="' + esc(r.id) + '">待部署</button>'
@@ -610,11 +616,12 @@ PAGES.websites = {
     }));
     qsa("[data-files]", el).forEach((b) => (b.onclick = function() {
       var st = site(b.dataset.files);
-      location.hash = "#/files?path=" + encodeURIComponent(st.root) + "&from=%23%2Fwebsites";
+      location.hash = websiteFilesLink(st, st.root);
     }));
     // 列表里的根目录路径:点击直达文件管理器该目录(与「文件」按钮同效)
     qsa("[data-root]", el).forEach((b) => (b.onclick = function() {
-      location.hash = "#/files?path=" + encodeURIComponent(b.getAttribute("data-root")) + "&from=%23%2Fwebsites";
+      var st = site(b.dataset.root);
+      location.hash = websiteFilesLink(st, st.root);
     }));
     qsa("[data-ssl]", el).forEach((b) => (b.onclick = () => this.sslDialog(site(b.dataset.ssl), el)));
     qsa("[data-edit]", el).forEach((b) => (b.onclick = () => this.settingsDialog(site(b.dataset.edit), el)));
@@ -1590,18 +1597,75 @@ PAGES.websites = {
       renderAuth();
     }
     const siteBase = "/websites/" + encodeURIComponent(s.id);
+    const importButtons = '<button type="button" class="btn btn-sm btn-plain" data-project-import="git">导入 Git 仓库</button>' +
+      '<button type="button" class="btn btn-sm btn-plain" data-project-import="archive">导入压缩包</button>';
+    function wireProjectImport() {
+      qsa("[data-project-import]", body).forEach(button => {
+        button.onclick = () => projectImportDialog(button.dataset.projectImport);
+      });
+    }
+    function projectImportDialog(kind) {
+      const git = kind === "git";
+      const layer = openLayer({
+        title: git ? "导入 Git 仓库" : "导入项目压缩包", width: 620,
+        body: '<form id="ws-project-import"><p class="help">目标目录 <code>' + esc(s.root) + '</code>。请使用空的网站根目录。</p>' +
+          (git ? '<div class="form-item required"><label for="ws-import-url">HTTPS 仓库地址</label><input class="input mono" id="ws-import-url" type="url" name="url" placeholder="https://github.com/owner/project.git" required></div>' +
+            '<div class="form-item"><label for="ws-import-ref">分支或标签</label><input class="input mono" id="ws-import-ref" name="ref" placeholder="留空使用默认分支"></div>' :
+            '<div class="form-item required"><label for="ws-import-file">项目压缩包</label><input id="ws-import-file" name="file" type="file" accept=".zip,.tar.gz,.tgz,.tar" required></div>' +
+            '<label><input type="checkbox" name="strip_outer"> 移除压缩包的单一外层目录</label><div><progress max="1" value="0" hidden></progress></div>') +
+          '<p class="help" role="status" data-import-status></p></form>',
+        footer: '<button class="btn btn-plain" type="button" data-import-close>关闭</button><button class="btn btn-primary" type="submit" form="ws-project-import" data-import-submit>开始导入</button>',
+      });
+      const form = qs("form", layer.el);
+      const submit = qs("[data-import-submit]", layer.el);
+      const status = qs("[data-import-status]", layer.el);
+      qs("[data-import-close]", layer.el).onclick = layer.close;
+      const complete = () => {
+        toast("项目已导入网站目录");
+        if (body.isConnected && cur === "deployment") renderDeployment();
+      };
+      form.onsubmit = async event => {
+        event.preventDefault();
+        if (submit.disabled) return;
+        submit.disabled = true;
+        try {
+          if (git) {
+            const result = await api(siteBase + "/project/git", { method: "POST", body: { url: form.elements.url.value.trim(), ref: form.elements.ref.value.trim() } });
+            layer.close();
+            taskModal(result.task_id, result => { if (result === "success") complete(); });
+          } else {
+            const data = new FormData(form);
+            data.set("strip_outer", form.elements.strip_outer.checked ? "1" : "0");
+            const bar = qs("progress", form);
+            bar.hidden = false;
+            status.textContent = "正在上传…";
+            await uploadForm(siteBase + "/project/archive", data, fraction => {
+              bar.value = fraction;
+              status.textContent = fraction === 1 ? "正在解包并设置文件属主…" : "上传 " + Math.round(fraction * 100) + "%";
+            }).done;
+            layer.close();
+            complete();
+          }
+        } catch (e) {
+          status.textContent = e.message;
+          submit.disabled = false;
+        }
+      };
+    }
     async function renderDeployment() {
       body.innerHTML = '<div class="settings-section"><div class="settings-section-title">发布检查</div>' +
         '<p class="help">运行目录 <code>' + esc(s.run_dir || "public") + '</code></p>' +
         '<div id="ws-deploy-checks" class="help" aria-live="polite">正在检查…</div>' +
         '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
-        '<a class="btn btn-sm btn-plain" id="ws-deploy-files" href="#/files?path=' + esc(encodeURIComponent(s.root)) + '&amp;from=%23%2Fwebsites">打开文件管理</a>' +
+        '<a class="btn btn-sm btn-plain" id="ws-deploy-files" href="' + esc(websiteFilesLink(s, s.root)) + '">打开文件管理</a>' +
         terminalLink +
+        (nativeSite ? importButtons : '') +
         '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-repair">修复应用目录属主</button>' +
         '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-db">数据库</button>' +
         '<button type="button" class="btn btn-sm btn-plain" id="ws-deploy-check">重新检查</button>' +
         '<button type="button" class="btn btn-sm btn-primary" id="ws-deploy-enable" disabled>启用网站</button></div></div>';
       const box = qs("#ws-deploy-checks", body);
+      wireProjectImport();
       const enable = qs("#ws-deploy-enable", body);
       if (s.enabled) enable.hidden = true;
       qs("#ws-deploy-files", body).onclick = m.close;
@@ -1732,9 +1796,10 @@ PAGES.websites = {
           esc(data.default_index) + '</code>。</div></div>') +
         '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
         '<button class="btn btn-primary btn-sm" type="submit">' + I("edit") + ' 保存并生效</button>' +
-        (isDirectory ? '<a class="btn btn-plain btn-sm" href="#/files?path=' +
-          esc(encodeURIComponent(data.document_root)) + '&amp;from=%23%2Fwebsites">' + I("folder") + ' 打开文件管理</a>' : '') +
+        (isDirectory ? '<a class="btn btn-plain btn-sm" href="' +
+          esc(websiteFilesLink(s, data.root)) + '">' + I("folder") + ' 打开文件管理</a>' + (nativeSite ? importButtons : '') : '') +
         '</div></form>';
+      if (isDirectory) wireProjectImport();
       var form = qs("#ws-options", body);
       var repairOwner = qs("#ws-repair-owner", form);
       if (repairOwner) repairOwner.onclick = () => repairSitePermissions(repairOwner);
@@ -8054,17 +8119,39 @@ PAGES.files = {
   sel: {},
   searchMode: "",
   searchQ: "",
+  siteProject: null,
+  projectForPath(path) {
+    const project = this.siteProject;
+    if (!project) return null;
+    const root = project.root.replace(/\/+$/, "");
+    return path === root || path.startsWith(root + "/") ? project : null;
+  },
+  syncFileLocation(path) {
+    this.siteProject = this.projectForPath(path);
+    const query = new URLSearchParams({ path });
+    if (this.siteProject) query.set("site", this.siteProject.id);
+    history.replaceState(null, "", "#/files?" + query);
+  },
   async render(el) {
-    // 支持 #/files?path=xxx(网站页跳转)
-    var qm = location.hash.indexOf("?");
-    if (qm >= 0) {
-      var usp = new URLSearchParams(location.hash.slice(qm + 1));
-      var p0 = usp.get("path");
-      if (p0) { this.cwd = p0; this.searchMode = ""; this.searchQ = ""; this.sel = {}; }
-    }
+    const route = location.hash;
+    const params = new URLSearchParams(route.split("?")[1]);
+    const path = params.get("path"), id = params.get("site");
+    this.siteProject = null;
+    if (path || id) { this.cwd = path || ""; this.searchMode = ""; this.searchQ = ""; this.sel = {}; }
     el.innerHTML = '<div class="card fm-card"><div id="fm-root">' + skeletonTable(9, 5) + "</div>" +
       '<div class="fm-dropzone" id="fm-dropzone"><div class="fm-dropzone-inner">' + I("upload") +
       '<div>松开鼠标,上传到当前目录</div><div class="help" style="margin-top:4px;font-weight:400">支持多选文件,文件夹请先打包</div></div></div></div>';
+    if (id) {
+      try {
+        const context = await api("/websites/" + encodeURIComponent(id) + "/project");
+        if (location.hash !== route) return;
+        this.siteProject = { id, ...context };
+        if (!path || !this.projectForPath(path)) this.cwd = context.root;
+      } catch (e) {
+        if (location.hash === route) qs("#fm-root", el).innerHTML = emptyState("warn", "读取站点文件权限失败", e.message);
+        return;
+      }
+    }
     await this.load(el);
   },
   async load(el) {
@@ -8090,10 +8177,11 @@ PAGES.files = {
       return;
     }
     if (data && data.path) this.cwd = data.path;
+    const project = this.projectForPath(this.cwd);
 
     /* ----- 工具栏 ----- */
     var inSearch = this.searchMode !== "";
-    var html = '<div class="fm-toolbar">' +
+    var html = (project ? '<p class="help" style="margin-bottom:10px">' + esc(project.alias) + ' · 上传与解压属主 <code>' + esc(project.user) + '</code></p>' : '') + '<div class="fm-toolbar">' +
       '<button class="btn btn-sm btn-plain" id="fm-home" title="回到根目录">' + I("home") + "</button>" +
       '<input class="fm-path-input mono" id="fm-path-input" value="' + esc(self.cwd || "/") + '" spellcheck="false" title="可直接编辑路径后回车跳转">' +
       '<button class="btn btn-sm btn-plain" id="fm-up" title="上级目录">' + I("chevronLeft") + "</button>" +
@@ -8200,7 +8288,7 @@ PAGES.files = {
       if (isDir) {
         self.cwd = path;
         self.searchMode = ""; self.searchQ = ""; self.sel = {};
-        history.replaceState(null, "", "#/files?path=" + encodeURIComponent(path));
+        self.syncFileLocation(path);
         refresh();
       } else {
         // 图片直接预览,其余走编辑器
@@ -8332,7 +8420,7 @@ PAGES.files = {
         var p = b.getAttribute("data-fm-loc");
         self.cwd = p.substring(0, p.lastIndexOf("/")) || "/";
         self.searchMode = ""; self.searchQ = "";
-        history.replaceState(null, "", "#/files?path=" + encodeURIComponent(self.cwd));
+        self.syncFileLocation(self.cwd);
         refresh();
       };
     });
@@ -8388,7 +8476,9 @@ PAGES.files = {
       var doExtract = async function(p) {
         toast("解压中...", "info");
         try {
-          var r = await api("/files/extract", { method: "POST", body: { src: p } });
+          const scope = self.projectForPath(p);
+          const endpoint = scope ? "/websites/" + encodeURIComponent(scope.id) + "/files/extract" : "/files/extract";
+          var r = await api(endpoint, { method: "POST", timeout: 0, body: { src: p } });
           toast("已解压到 " + (r.dest || "目标目录"));
           refresh();
         } catch (e) { toast(e.message, "error"); }
@@ -8459,6 +8549,8 @@ PAGES.files = {
     if (!files.length) return;
     if (this.uploadDialogOpen) { toast("请先完成当前上传", "info"); return; }
     const dir = this.cwd;
+    const project = this.projectForPath(dir);
+    const uploadEndpoint = project ? "/websites/" + encodeURIComponent(project.id) + "/files/upload" : "/files/upload";
     const entries = Array.from(files, file => ({file, state: "queued", fraction: 0}));
     const totalBytes = entries.reduce((sum, entry) => sum + entry.file.size, 0);
     const labels = {
@@ -8580,7 +8672,7 @@ PAGES.files = {
         const form = new FormData();
         form.append("path", dir);
         form.append("file", entry.file);
-        request = uploadForm("/files/upload", form, fraction => {
+        request = uploadForm(uploadEndpoint, form, fraction => {
           entry.fraction = fraction;
           if (fraction === 1) setState(entry, "saving");
           else entry.status.textContent = labels.uploading + " " + percent(fraction);

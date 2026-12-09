@@ -18,6 +18,7 @@ import (
 	"kunpanel/internal/filemgr"
 	"kunpanel/internal/taskx"
 	"kunpanel/internal/util"
+	"kunpanel/internal/websites"
 )
 
 // homeDirForUI 文件管理默认根目录
@@ -302,11 +303,21 @@ func (s *Server) handleFileExtract(w http.ResponseWriter, r *http.Request) {
 		ext := filepath.Ext(req.Src)
 		name := strings.TrimSuffix(filepath.Base(req.Src), ext)
 		if strings.HasSuffix(strings.ToLower(name), ".tar") {
-			name = strings.TrimSuffix(name, ".tar")
+			name = name[:len(name)-len(".tar")]
 		}
 		dest = filepath.Join(filepath.Dir(req.Src), name+"_extracted")
 	}
-	if err := filemgr.Extract(req.Src, dest); err != nil {
+	var err error
+	if r.PathValue("id") != "" {
+		site, ok := siteFromRequest(w, r)
+		if !ok {
+			return
+		}
+		err = websites.ExtractProjectFile(site, req.Src, dest)
+	} else {
+		err = filemgr.Extract(req.Src, dest)
+	}
+	if err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -336,11 +347,20 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 
 // handleFileUpload 上传文件(multipart,单请求上限 1GB)
 func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
+	var site *websites.Site
+	if r.PathValue("id") != "" {
+		current, ok := siteFromRequest(w, r)
+		if !ok {
+			return
+		}
+		site = &current
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1024<<20)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		Fail(w, http.StatusBadRequest, "上传解析失败(超过 1GB 上限): "+err.Error())
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	dir := r.FormValue("path")
 	if dir == "" {
 		Fail(w, http.StatusBadRequest, "缺少目标目录")
@@ -352,7 +372,7 @@ func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, fh := range files {
-		if err := saveUpload(fh, dir); err != nil {
+		if err := saveUpload(fh, dir, site); err != nil {
 			Fail(w, http.StatusInternalServerError, fmt.Sprintf("保存 %s 失败: %v", fh.Filename, err))
 			return
 		}
@@ -360,12 +380,15 @@ func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 	OK(w, map[string]int{"count": len(files)})
 }
 
-func saveUpload(fh *multipart.FileHeader, dir string) error {
+func saveUpload(fh *multipart.FileHeader, dir string, site *websites.Site) error {
 	src, err := fh.Open()
 	if err != nil {
 		return err
 	}
 	defer src.Close()
+	if site != nil {
+		return websites.UploadProjectFile(*site, dir, fh.Filename, src)
+	}
 	dst := filepath.Join(dir, filepath.Base(fh.Filename))
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {

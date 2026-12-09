@@ -250,103 +250,38 @@ func makeTarGz(dst string, sources []string) (result error) {
 
 // Extract 解压 zip / tar.gz / tar 到 dest
 func Extract(src, dest string) error {
-	lower := strings.ToLower(src)
-	if err := os.MkdirAll(dest, 0o755); err != nil {
-		return err
-	}
-	switch {
-	case strings.HasSuffix(lower, ".zip"):
-		return unzip(src, dest)
-	case strings.HasSuffix(lower, ".tar.gz"), strings.HasSuffix(lower, ".tgz"), strings.HasSuffix(lower, ".tar"):
-		return untar(src, dest)
-	default:
-		return fmt.Errorf("不支持的压缩格式,支持 zip / tar.gz / tar")
-	}
-}
-
-func unzip(src, dest string) error {
-	r, err := zip.OpenReader(src)
+	archive, err := os.Open(src)
 	if err != nil {
 		return err
 	}
-	defer r.Close()
-	for _, f := range r.File {
-		target := safeJoin(dest, f.Name)
-		if f.FileInfo().IsDir() {
-			_ = os.MkdirAll(target, 0o755)
-			continue
+	defer archive.Close()
+	info, err := archive.Stat()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return err
+	}
+	isZip := strings.EqualFold(filepath.Ext(src), ".zip")
+	return readArchive(archive, info.Size(), src, func(name string, mode os.FileMode, data io.Reader) error {
+		target := safeJoin(dest, name)
+		if mode.IsDir() {
+			return os.MkdirAll(target, 0o755)
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		rc, err := f.Open()
+		perm := mode.Perm()
+		if isZip {
+			perm = 0o644
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			rc.Close()
-			return err
-		}
-		_, err = io.Copy(out, rc)
-		rc.Close()
-		out.Close()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func untar(src, dest string) error {
-	f, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	var tr *tar.Reader
-	if strings.HasSuffix(strings.ToLower(src), ".gz") {
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return err
-		}
-		defer gz.Close()
-		tr = tar.NewReader(gz)
-	} else {
-		tr = tar.NewReader(f)
-	}
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		target := safeJoin(dest, hdr.Name)
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			_ = os.MkdirAll(target, 0o755)
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode)&0o777)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(out, tr); err != nil {
-				out.Close()
-				return err
-			}
-			out.Close()
-		case tar.TypeSymlink, tar.TypeLink:
-			// 安全:拒绝符号/硬链接条目——后续普通文件可跟随链接写出目标目录,
-			// 形成任意文件覆盖(第三轮渗透审计 P1)。网站备份不含合法链接,直接跳过。
-			continue
-		}
-	}
-	return nil
+		_, copyErr := io.Copy(out, data)
+		return errors.Join(copyErr, out.Close())
+	})
 }
 
 // safeJoin 防止压缩包路径穿越(zip slip)

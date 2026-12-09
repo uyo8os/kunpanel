@@ -27,6 +27,11 @@ func TestSiteRuntimeRoutesRequireAuthentication(t *testing.T) {
 		{"POST", site + "/queues/worker/start"},
 		{"DELETE", site + "/queues/worker"},
 		{"GET", site + "/queues/worker/logs"},
+		{"GET", site + "/project"},
+		{"POST", site + "/project/git"},
+		{"POST", site + "/project/archive"},
+		{"POST", site + "/files/upload"},
+		{"POST", site + "/files/extract"},
 	} {
 		response := httptest.NewRecorder()
 		s.mux.ServeHTTP(response, httptest.NewRequest(route.method, route.path, nil))
