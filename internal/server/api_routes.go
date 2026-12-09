@@ -62,6 +62,7 @@ func (s *Server) registerAPI() {
 	m.Handle("GET /api/v1/apps/hub-tags", wrap(http.HandlerFunc(s.handleAppHubTags)))
 	m.Handle("GET /api/v1/apps/nginx/versions", wrap(http.HandlerFunc(s.handleNativeNginxVersions)))
 	m.Handle("GET /api/v1/apps/mysql/versions", wrap(http.HandlerFunc(s.handleNativeMySQLVersions)))
+	m.Handle("GET /api/v1/apps/mysql/retained", wrap(http.HandlerFunc(s.handleNativeMySQLRetained)))
 	m.Handle("GET /api/v1/apps/postgresql/versions", wrap(http.HandlerFunc(s.handleNativePGVersions)))
 	m.Handle("GET /api/v1/apps/redis/versions", wrap(http.HandlerFunc(s.handleNativeRedisVersions)))
 	m.Handle("GET /api/v1/apps/pure-ftpd/versions", wrap(http.HandlerFunc(s.handleNativeFTPVersion)))

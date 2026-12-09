@@ -32,7 +32,11 @@ func unitPath() string       { return filepath.Join("/etc/systemd/system", Servi
 
 func Version() string {
 	target, err := os.Readlink(Prefix())
-	if err != nil || filepath.Dir(target) != filepath.Join(root(), "versions") || Branch(filepath.Base(target)) == "" {
+	if err != nil {
+		return ""
+	}
+	parent := filepath.Dir(target)
+	if (parent != "versions" && parent != filepath.Join(root(), "versions")) || Branch(filepath.Base(target)) == "" {
 		return ""
 	}
 	return filepath.Base(target)

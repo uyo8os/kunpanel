@@ -3340,7 +3340,7 @@ PAGES.apps = {
               : self.isNativeFTP(target)
               ? "卸载原生 <b>Pure-FTPd</b>？服务将停止，FTP 账号、目录和文件会保留。"
               : self.isNativeMySQL(target)
-              ? "卸载原生 <b>MySQL</b>？服务会停止，数据库文件、账号和配置会保留。"
+              ? "卸载原生 <b>MySQL</b>？服务会停止，数据库文件、账号和配置会保留。重新安装时可恢复原实例。"
               : target && target.install_mode === "native" && key === "nginx"
               ? "卸载原生 <b>Nginx</b>? 服务将停止,网站配置与数据会保留。"
               : target && target.install_mode === "native" && /^php[0-9]*$/.test(key)
@@ -5261,65 +5261,119 @@ PAGES.apps = {
     var branch = current.split(".").slice(0, 2).join(".");
     var m = (onDone ? openLayer : modal)({
       title: upgrading ? "升级原生 MySQL" : "安装原生 MySQL", width: 540,
-      body: '<div class="form-item required"><label for="native-mysql-version">官方版本</label><select class="select" id="native-mysql-version" disabled></select><div class="help" id="native-mysql-help"></div></div>' +
+      body: '<div class="form-item" id="native-mysql-mode-field" hidden><label for="native-mysql-mode">安装方式</label>' +
+        '<select class="select" id="native-mysql-mode"><option value="restore">恢复原实例</option><option value="fresh">全新安装</option></select>' +
+        '<div class="help" id="native-mysql-mode-help"></div></div>' +
+        '<div class="form-item required"><label for="native-mysql-version">官方版本</label><select class="select" id="native-mysql-version" disabled></select><div class="help" id="native-mysql-help" role="status"></div></div>' +
         (upgrading ? '<div class="help">当前版本 ' + esc(current) + '。同一分支内升级会暂时停止服务，并保留旧版数据副本。</div>' :
           '<div class="form-item required"><label for="native-mysql-port">本机端口</label><input class="input" id="native-mysql-port" type="number" min="1" max="65535" value="' + (sideBySide ? '3308' : '3306') + '"><div class="help">服务仅监听 127.0.0.1。</div></div>' +
-          '<div class="form-item required"><label for="native-mysql-password">root 密码</label><input class="input" id="native-mysql-password" type="password" autocomplete="new-password" placeholder="至少 6 位"><div class="help">恢复已保留的数据时，请使用该实例原来的密码。</div></div>' +
+          '<div class="form-item required" id="native-mysql-password-field"><label for="native-mysql-password">root 密码</label><input class="input" id="native-mysql-password" type="password" autocomplete="new-password" placeholder="至少 6 位"></div>' +
           (sideBySide ? '<div class="help">安装后可在数据库页创建目标库，再导入容器版导出的 SQL 备份。</div>' : '')),
       footer: '<button class="btn btn-plain" data-act="no">取消</button><button class="btn btn-plain" data-act="retry">刷新版本</button><button class="btn btn-primary" data-act="yes" disabled>' + (upgrading ? '开始升级' : '开始安装') + '</button>'
     });
     var select = qs("#native-mysql-version", m.el), help = qs("#native-mysql-help", m.el);
     var retry = qs('[data-act="retry"]', m.el), submit = qs('[data-act="yes"]', m.el);
-    var missing = [];
+    var port = qs("#native-mysql-port", m.el), password = qs("#native-mysql-password", m.el);
+    var mode = qs("#native-mysql-mode", m.el), modeHelp = qs("#native-mysql-mode-help", m.el);
+    var missing = [], retained = null, versions = null, officialSelection = "";
+    function restoring() { return retained && mode.value === "restore"; }
     function updateSelection() {
       submit.disabled = !select.value || (upgrading && !self.isNewerVersion(select.value, current));
+      if (restoring()) {
+        help.textContent = "";
+        return;
+      }
+      officialSelection = select.value;
       help.textContent = !select.value ? "所选分支暂无可安装的官方版本。" :
         upgrading && submit.disabled ? "当前分支没有更新版本。" : "安装时会校验 MySQL 官方签名。";
       if (missing.length) help.textContent += " 以下分支暂不可用：" + missing.join("、") + "。";
     }
-    async function load() {
-      retry.disabled = select.disabled = submit.disabled = true;
-      help.textContent = "正在获取官方版本…";
+    async function load(refresh) {
+      retry.disabled = mode.disabled = select.disabled = submit.disabled = true;
+      var checked = upgrading || !refresh;
       try {
-        var versions = (await api("/apps/mysql/versions")).filter(function(v) { return !upgrading || v.branch === branch; });
+        if (refresh) versions = null;
+        if (!checked) {
+          help.textContent = "正在检查保留的 MySQL 实例…";
+          var prior = retained;
+          retained = await api("/apps/mysql/retained");
+          if (retained) {
+            mode.options[0].disabled = !!retained.restore_error;
+            if (retained.restore_error) mode.value = "fresh";
+            else if (!prior) mode.value = "restore";
+            if (retained.port && (!prior || port.value === String(prior.port))) port.value = retained.port;
+          }
+          qs("#native-mysql-mode-field", m.el).hidden = !retained;
+          checked = true;
+        }
+        if (!upgrading) {
+          var restore = restoring();
+          qs("#native-mysql-password-field", m.el).hidden = !!restore;
+          qs('label[for="native-mysql-password"]', m.el).textContent = retained ? "新 root 密码" : "root 密码";
+          qs('label[for="native-mysql-version"]', m.el).textContent = restore ? "保留版本" : "官方版本";
+          submit.textContent = restore ? "恢复并启动" : "开始安装";
+          if (retained) {
+            modeHelp.textContent = restore ? "沿用原有数据和面板保存的 root 凭据。" :
+              (retained.restore_error ? retained.restore_error + "。" : "") + "旧实例将归档，新实例将在原位置初始化。";
+          }
+          if (restore) {
+            select.innerHTML = '<option value="' + esc(retained.version) + '">' + esc(retained.version) + '</option>';
+            updateSelection();
+            return;
+          }
+        }
+        if (!versions) {
+          help.textContent = "正在获取官方版本…";
+          versions = (await api("/apps/mysql/versions")).filter(function(v) { return !upgrading || v.branch === branch; });
+        }
         missing = versions.filter(function(v) { return !v.version; }).map(function(v) { return v.branch; });
         var available = versions.filter(function(v) { return !!v.version; });
         select.innerHTML = available.length ? available.map(function(v) {
           return '<option value="' + esc(v.version) + '">' + esc(v.version) + (v.legacy ? '（已停止常规更新）' : '（LTS）') + '</option>';
         }).join("") : '<option value="">无可用版本</option>';
+        if (available.some(function(v) { return v.version === officialSelection; })) select.value = officialSelection;
         select.disabled = !available.length;
         updateSelection();
       } catch (e) {
-        help.textContent = "获取官方版本失败：" + (e.message || "请检查服务器网络");
-      } finally { retry.disabled = false; }
+        help.textContent = e.message || "读取 MySQL 安装信息失败，请重试。";
+      } finally {
+        retry.disabled = false;
+        mode.disabled = !checked;
+      }
     }
     qs('[data-act="no"]', m.el).onclick = m.close;
-    retry.onclick = load;
+    retry.onclick = function() { load(true); };
+    mode.onchange = function() { load(false); };
     select.onchange = updateSelection;
     submit.onclick = async function() {
       var params = {Version: select.value};
       if (upgrading) params.UpgradeKey = instance.key;
       else {
-        var port = qs("#native-mysql-port", m.el), password = qs("#native-mysql-password", m.el);
-        if (!port.value || !port.checkValidity() || password.value.length < 6) {
-          toast("请输入有效端口和至少 6 位的 root 密码", "error");
+        if (!port.value || !port.checkValidity()) {
+          toast("请输入有效的 MySQL 端口", "error");
           return;
         }
         params.Port = port.value;
-        params.RootPassword = password.value;
+        if (restoring()) params.RestoreRetained = "true";
+        else {
+          if (password.value.length < 6) { toast("请输入至少 6 位的 root 密码", "error"); return; }
+          params.RootPassword = password.value;
+          if (retained) params.FreshInstall = "true";
+        }
       }
-      retry.disabled = select.disabled = submit.disabled = true;
+      retry.disabled = mode.disabled = select.disabled = submit.disabled = true;
       try {
         var task = await api("/apps/install", {method: "POST", body: {key: "mysql", params: params}});
         m.close();
         taskModal(task.id || task.task_id, onDone || function() { self.render(el); });
       } catch (e) {
-        retry.disabled = select.disabled = false;
+        retry.disabled = mode.disabled = false;
+        select.disabled = !!restoring();
         updateSelection();
         toast(e.message || "无法启动 MySQL 任务", "error", 6000);
       }
     };
-    load();
+    load(true);
   },
   installNativePHPDialog(el, instance, onDone) {
     var self = this, upgrading = !!instance;

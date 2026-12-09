@@ -1,7 +1,6 @@
 package nativemysql
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -83,6 +82,13 @@ func writeUnit() error {
 }
 
 func setCurrent(target string) error {
+	if filepath.IsAbs(target) && pathContains(root(), target) {
+		relative, err := filepath.Rel(root(), target)
+		if err != nil {
+			return err
+		}
+		target = relative
+	}
 	temp := Prefix() + ".new"
 	if err := os.Remove(temp); err != nil && !os.IsNotExist(err) {
 		return err
@@ -265,8 +271,41 @@ func failedService(err error) error {
 	return errors.Join(err, reloadUnits())
 }
 
+type RetainedInstance struct {
+	Version      string `json:"version"`
+	Port         int    `json:"port"`
+	RestoreError string `json:"restore_error,omitempty"`
+}
+
+// Retained reports the version and port available for reattachment.
+func Retained() (*RetainedInstance, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	if _, err := os.Lstat(Prefix()); os.IsNotExist(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	info := &RetainedInstance{Version: Version()}
+	info.Port, _ = Port()
+	switch {
+	case info.Version == "":
+		info.RestoreError = "无法识别旧实例版本"
+	case info.Port == 0:
+		info.RestoreError = "无法读取旧实例端口"
+	default:
+		if _, err := Storage(); err != nil {
+			info.RestoreError = "无法访问旧实例的数据目录"
+		} else if _, err := readRootPassword(); err != nil {
+			info.RestoreError = "无法读取旧实例的 root 凭据"
+		}
+	}
+	return info, nil
+}
+
 // Install creates a new instance or reattaches data retained by Uninstall.
-func Install(release Release, port int, password string, w io.Writer) error {
+// Reattachment with the exact retained version may use the saved credentials.
+func Install(release Release, port int, password string, fresh bool, register func() error, w io.Writer) (err error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if err := platformReady(); err != nil {
@@ -275,8 +314,10 @@ func Install(release Release, port int, password string, w io.Writer) error {
 	if _, err := os.Lstat(unitPath()); !os.IsNotExist(err) {
 		return fmt.Errorf("原生 MySQL 服务已存在或无法检查服务文件")
 	}
-	if err := ValidatePassword(password); err != nil {
-		return err
+	if password != "" || fresh {
+		if err := ValidatePassword(password); err != nil {
+			return err
+		}
 	}
 	if err := checkPort(port); err != nil {
 		return err
@@ -288,16 +329,40 @@ func Install(release Release, port int, password string, w io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if fresh {
+		conn, dialErr := net.DialTimeout("unix", Socket(), time.Second)
+		if dialErr == nil {
+			conn.Close()
+			return fmt.Errorf("保留的 MySQL 仍在运行，请先停止服务")
+		}
+		archive, archiveErr := archiveRetained()
+		if archiveErr != nil {
+			return archiveErr
+		}
+		fmt.Fprintln(w, "旧 MySQL 实例已归档至", archive)
+		defer func() {
+			if err != nil {
+				err = rollbackFreshInstall(archive, err)
+			}
+		}()
+	}
 	if err := writablePaths(o); err != nil {
 		return err
 	}
 	conf := configContents(release.Branch, port)
 	if _, err := os.Lstat(DataDir()); err == nil {
-		if Branch(Version()) != release.Branch {
+		version := Version()
+		if password == "" && version != release.Version {
+			return fmt.Errorf("保留的 MySQL 实例版本已变化，请刷新重装信息")
+		}
+		if Branch(version) != release.Branch {
 			return fmt.Errorf("面板保留着其他分支的 MySQL 数据，请选择原分支恢复后再迁移")
 		}
-		stored, err := os.ReadFile(credentialPath())
-		if err != nil || !bytes.Equal(stored, []byte("[client]\nuser=root\npassword="+option(password)+"\n")) {
+		stored, err := readRootPassword()
+		if err != nil {
+			return err
+		}
+		if password != "" && !util.ConstantTimeEq(stored, password) {
 			return fmt.Errorf("检测到保留的 MySQL 数据，请使用该实例原有的 root 密码")
 		}
 		if _, err := Storage(); err != nil {
@@ -318,9 +383,11 @@ func Install(release Release, port int, password string, w io.Writer) error {
 		if err := checkCandidate(conf); err != nil {
 			return err
 		}
-		fmt.Fprintln(w, "重新启用已保留的原生 MySQL 数据目录，当前版本", Version())
+		fmt.Fprintln(w, "重新启用已保留的原生 MySQL 数据目录，当前版本", version)
 	} else if !os.IsNotExist(err) {
 		return err
+	} else if password == "" {
+		return fmt.Errorf("未找到可恢复的 MySQL 数据，请刷新后重新选择安装版本")
 	} else if err := installNew(release, port, password, o, w); err != nil {
 		return err
 	}
@@ -341,6 +408,9 @@ func Install(release Release, port int, password string, w io.Writer) error {
 	}
 	if err := waitForClient(Prefix(), Socket(), credentialPath(), nil, 90*time.Second); err != nil {
 		return failedService(err)
+	}
+	if err := register(); err != nil {
+		return failedService(fmt.Errorf("保存安装记录失败: %w", err))
 	}
 	fmt.Fprintln(w, "原生 MySQL 已就绪", Version())
 	return nil

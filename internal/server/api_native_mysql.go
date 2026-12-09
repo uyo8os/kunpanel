@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +18,19 @@ func (s *Server) handleNativeMySQLVersions(w http.ResponseWriter, r *http.Reques
 	OK(w, nativemysql.Versions())
 }
 
+func (s *Server) handleNativeMySQLRetained(w http.ResponseWriter, r *http.Request) {
+	if _, err := appstore.NativeMySQLInstallKey(); err != nil {
+		Fail(w, http.StatusConflict, err.Error())
+		return
+	}
+	info, err := nativemysql.Retained()
+	if err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	OK(w, info)
+}
+
 func (s *Server) installNativeMySQL(w http.ResponseWriter, params map[string]string) {
 	version := strings.TrimSpace(params["Version"])
 	branch := nativemysql.Branch(version)
@@ -27,8 +39,18 @@ func (s *Server) installNativeMySQL(w http.ResponseWriter, params map[string]str
 		return
 	}
 	upgradeKey := params["UpgradeKey"]
+	restore := params["RestoreRetained"] == "true"
+	fresh := params["FreshInstall"] == "true"
 	password := params["RootPassword"]
 	port, _ := strconv.Atoi(params["Port"])
+	if fresh && (restore || upgradeKey != "") {
+		Fail(w, http.StatusBadRequest, "请单独选择全新安装")
+		return
+	}
+	if restore && (upgradeKey != "" || password != "") {
+		Fail(w, http.StatusBadRequest, "恢复保留的实例时请沿用原有版本和凭据")
+		return
+	}
 	if upgradeKey != "" {
 		if inst, ok := appstore.NativeMySQLInstance(upgradeKey); !ok || nativemysql.Branch(inst.Params["Version"]) != branch {
 			Fail(w, http.StatusBadRequest, "原生 MySQL 仅支持同一分支更新")
@@ -39,9 +61,11 @@ func (s *Server) installNativeMySQL(w http.ResponseWriter, params map[string]str
 			Fail(w, http.StatusConflict, err.Error())
 			return
 		}
-		if err := nativemysql.ValidatePassword(password); err != nil {
-			Fail(w, http.StatusBadRequest, err.Error())
-			return
+		if !restore {
+			if err := nativemysql.ValidatePassword(password); err != nil {
+				Fail(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		if port < 1 || port > 65535 {
 			Fail(w, http.StatusBadRequest, "请输入 1 到 65535 范围内的 MySQL 端口")
@@ -51,12 +75,16 @@ func (s *Server) installNativeMySQL(w http.ResponseWriter, params map[string]str
 	t, err := taskx.M.Start(nativeMySQLTask, func(log io.Writer) error {
 		unlock := lockAppOp(appstore.ParallelMySQLKey)
 		defer unlock()
-		release, err := nativemysql.Latest(branch)
-		if err != nil {
-			return fmt.Errorf("查询 MySQL 官方版本失败: %w", err)
-		}
-		if release.Version != version {
-			return fmt.Errorf("MySQL 官方版本已更新，请刷新版本列表")
+		release := nativemysql.Release{Branch: branch, Version: version}
+		if !restore {
+			var err error
+			release, err = nativemysql.Latest(branch)
+			if err != nil {
+				return fmt.Errorf("查询 MySQL 官方版本失败: %w", err)
+			}
+			if release.Version != version {
+				return fmt.Errorf("MySQL 官方版本已更新，请刷新版本列表")
+			}
 		}
 		if upgradeKey != "" {
 			instance, ok := appstore.NativeMySQLInstance(upgradeKey)
@@ -72,13 +100,9 @@ func (s *Server) installNativeMySQL(w http.ResponseWriter, params map[string]str
 		if _, err := appstore.NativeMySQLInstallKey(); err != nil {
 			return err
 		}
-		if err := nativemysql.Install(release, port, password, log); err != nil {
-			return err
-		}
-		if err := appstore.RegisterNativeMySQL(port); err != nil {
-			return errors.Join(fmt.Errorf("保存安装记录失败，安装的数据库文件已保留: %w", err), nativemysql.Uninstall(log))
-		}
-		return nil
+		return nativemysql.Install(release, port, password, fresh, func() error {
+			return appstore.RegisterNativeMySQL(port)
+		}, log)
 	})
 	if err != nil {
 		Fail(w, http.StatusConflict, err.Error())
