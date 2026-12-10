@@ -9,13 +9,16 @@ const USER_KEY = "kp_user";
 /* timeout:请求超时毫秒数,默认 30s;传 0 关闭超时(大文件上传等)。超时立即中断,
    防止挂起请求占满浏览器同域 6 连接池导致整个面板假死。 */
 async function api(path, opts = {}) {
-  const { method = "GET", body = null, raw = false, timeout = 30000 } = opts;
+  const { method = "GET", body = null, raw = false, timeout = 30000, signal } = opts;
   const headers = {};
   const token = localStorage.getItem(TOKEN_KEY);
   if (token) headers["Authorization"] = "Bearer " + token;
   if (body !== null && !(body instanceof FormData)) headers["Content-Type"] = "application/json";
-  const ctrl = timeout ? new AbortController() : null;
-  const tid = ctrl ? setTimeout(() => ctrl.abort(), timeout) : null;
+  const ctrl = timeout || signal ? new AbortController() : null;
+  const abort = () => ctrl.abort();
+  const tid = timeout ? setTimeout(abort, timeout) : null;
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, {once: true});
   let res;
   try {
     res = await fetch("/api/v1" + path, {
@@ -27,6 +30,7 @@ async function api(path, opts = {}) {
     throw e;
   } finally {
     if (tid) clearTimeout(tid);
+    signal?.removeEventListener("abort", abort);
   }
   let json = null;
   try { json = await res.json(); } catch (e) { /* ignore */ }

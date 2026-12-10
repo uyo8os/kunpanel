@@ -50,6 +50,40 @@
   --shadow-danger: 0 3px 10px rgba(239, 68, 68, .25);
 }
 
+/* ================= 网站监控报表 ================= */
+.wr-toolbar, .wr-dates, .wr-pager, .wr-section-head, .wr-log-tools {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+}
+.wr-toolbar { margin-bottom: 12px; }
+.wr-toolbar label { display: flex; align-items: center; gap: 8px; }
+.wr-toolbar .select, .wr-toolbar .input { width: auto; }
+.wr-toolbar [data-wr-site] { max-width: 280px; }
+.wr-dates[hidden] { display: none; }
+.wr-tabs { margin-bottom: 16px; }
+.wr-tabs .hub-tab { font-family: inherit; background: transparent; }
+.wr-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.wr-metrics > div, .wr-card { border: 1px solid var(--border); background: var(--card); border-radius: var(--radius); }
+.wr-metrics > div { display: flex; flex-direction: column; gap: 4px; padding: 13px 16px; }
+.wr-metrics span { color: var(--text-2); }
+.wr-metrics strong { font-size: 21px; font-variant-numeric: tabular-nums; }
+.wr-card { padding: 14px; margin-bottom: 14px; min-width: 0; }
+.wr-card h4 { margin-bottom: 10px; }
+.wr-section-head { justify-content: space-between; margin-bottom: 10px; }
+.wr-section-head h4, .wr-geo .help { margin: 0; }
+.wr-section-head .select { width: auto; margin-left: auto; }
+.wr-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 12px; }
+.wr-chart { display: block; width: 100%; height: 220px; }
+.wr-cell { display: block; max-width: 420px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.wr-card .wr-cell { max-width: 250px; }
+.wr-log-tools, .wr-note { margin-bottom: 12px; }
+.wr-log-tools .input { flex: 1 1 220px; max-width: 370px; }
+.wr-log-tools .select { width: auto; }
+.wr-pager { justify-content: flex-end; margin-top: 12px; }
+.wr-geo label { cursor: pointer; }
+.wr-geo input[type=file] { width: 1px; height: 1px; opacity: 0; }
+.wr-geo label:focus-within { outline: 2px solid var(--primary); }
+.wr-log-detail { max-height: 60vh; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 /* ================= 基础 ================= */
 * { margin: 0; padding: 0; box-sizing: border-box; }
 html { font-size: 13px; scroll-behavior: smooth; }

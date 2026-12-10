@@ -2399,37 +2399,8 @@ PAGES.websites = {
       };
     };
   },
-  async statsDialog() {
-    var H = { Authorization: "Bearer " + localStorage.getItem(TOKEN_KEY) };
-    var m = modal({
-      title: "网站访问统计", width: 760,
-      body: '<div id="ws-stats" style="min-height:200px"><div class="boot-loading" style="height:100px"><div class="spinner"></div><p>解析中...</p></div></div>',
-      footer: '<button class="btn btn-sm btn-plain" data-act="refresh">刷新</button><button class="btn btn-primary" data-act="close">关 闭</button>',
-    });
-    qs('[data-act="close"]', m.el).onclick = m.close;
-    var load = async function() {
-      var box = qs("#ws-stats", m.el);
-      try {
-        var d = await fetch("/api/v1/websites/web-stats?lines=10000", { headers: H }).then(function(x){ return x.json() });
-        if (d.code !== 0) { box.innerHTML = emptyState("warn", "加载失败", d.message || ""); return; }
-        var s = d.data;
-        box.innerHTML =
-          '<div class="grid-4" style="margin-bottom:16px">' +
-            '<div style="text-align:center"><div style="font-size:26px;font-weight:700;color:var(--primary)">' + s.total_pv + '</div><div style="font-size:12px;color:var(--text-3)">总请求(PV)</div></div>' +
-            '<div style="text-align:center"><div style="font-size:26px;font-weight:700;color:var(--success)">' + s.total_uv + '</div><div style="font-size:12px;color:var(--text-3)">独立 IP(UV)</div></div>' +
-            '<div style="text-align:center"><div style="font-size:26px;font-weight:700;color:var(--warning)">' + fmtBytes(s.total_bytes) + '</div><div style="font-size:12px;color:var(--text-3)">总流量</div></div>' +
-            '<div style="text-align:center"><div style="font-size:26px;font-weight:700;color:var(--danger)">' + (s.status_dist["4xx"]||0) + " / " + (s.status_dist["5xx"]||0) + '</div><div style="font-size:12px;color:var(--text-3)">4xx / 5xx</div></div>' +
-          "</div>" +
-          '<div class="grid-2" style="margin-top:12px">' +
-            '<div><div class="card-title" style="font-size:13px;margin-bottom:8px">Top 10 IP</div>' +
-            (s.top_ips||[]).map(function(r,i){ return '<div style="display:flex;justify-content:space-between;padding:4px 0;font-size:13px;' + (i%2?'background:#f8f9fa33;':'') + '"><span class="mono">' + esc(r.key) + '</span><b>' + r.count + '</b></div>'; }).join("") +
-            '</div><div><div class="card-title" style="font-size:13px;margin-bottom:8px">Top 10 URI</div>' +
-            (s.top_uris||[]).map(function(r,i){ return '<div style="display:flex;justify-content:space-between;padding:4px 0;font-size:13px;overflow:hidden"><span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:240px">' + esc(r.key) + '</span><b>' + r.count + '</b></div>'; }).join("") +
-            "</div></div>";
-      } catch (e) { box.innerHTML = emptyState("warn", "加载失败", e.message); }
-    };
-    load();
-    qs('[data-act="refresh"]', m.el).onclick = load;
+  statsDialog(siteID = "") {
+    WebsiteReport.open(siteID);
   },
   async phpCLIDialog() {
     const m = modal({

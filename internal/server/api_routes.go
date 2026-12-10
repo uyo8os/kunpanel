@@ -202,6 +202,9 @@ func (s *Server) registerAPI() {
 
 	// 网站流量统计 + 监控历史
 	m.Handle("GET /api/v1/websites/web-stats", wrap(http.HandlerFunc(s.handleWebStats)))
+	m.Handle("GET /api/v1/websites/report", wrap(http.HandlerFunc(s.handleWebsiteReport)))
+	m.Handle("GET /api/v1/websites/report/logs", wrap(http.HandlerFunc(s.handleWebsiteReportLogs)))
+	m.Handle("POST /api/v1/websites/report/geoip", wrap(http.HandlerFunc(s.handleWebsiteReportGeo)))
 	m.Handle("GET /api/v1/mon/history", wrap(http.HandlerFunc(s.handleMonHistory)))
 
 	// 系统服务

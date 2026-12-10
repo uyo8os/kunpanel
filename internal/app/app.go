@@ -81,6 +81,9 @@ func Run(o Options) error {
 	if err := websites.EnsureNativeSiteProtection(); err != nil {
 		log.Printf("[网站敏感文件保护] %v", err)
 	}
+	if err := websites.EnsureSiteReportLogs(); err != nil {
+		log.Printf("[网站报表日志] %v", err)
+	}
 
 	// 监控告警循环
 	// 系统状态后台采样(dashboard 轮询读缓存,不再阻塞)

@@ -2,6 +2,7 @@ package nativenginx
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -15,6 +16,29 @@ func HasRootLocation(conf string) bool {
 		return d.parent == -1 && d.block && d.name == "location" &&
 			len(d.spans) == 1 && directiveValue(conf, d) == "/"
 	})
+}
+
+// UpdateReportLogPaths renames only managed default server logs. Custom
+// paths, access_log off, formats and location-level directives stay intact.
+func UpdateReportLogPaths(conf string, paths, subdomainErrors map[string]string) (string, error) {
+	blocks, err := siteBlocks(conf)
+	if err != nil {
+		return "", err
+	}
+	var edits []configEdit
+	for _, block := range blocks {
+		for _, name := range []string{"access_log", "error_log"} {
+			for _, d := range block.fields[siteField{name: name}] {
+				if next := paths[directiveValue(conf, d)]; next != "" && len(d.spans) > 0 {
+					edits = append(edits, configEdit{d.spans[0][0], d.spans[0][1], strconv.Quote(next)})
+				}
+			}
+		}
+		if path := subdomainErrors[block.names]; path != "" && len(block.fields[siteField{name: "error_log"}]) == 0 {
+			edits = append(edits, configEdit{block.end, block.end, "\n    error_log " + strconv.Quote(path) + ";\n"})
+		}
+	}
+	return editConfig(conf, edits), nil
 }
 
 func siteServerName(names string) string {

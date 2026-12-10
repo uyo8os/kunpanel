@@ -8,6 +8,7 @@ require (
 	github.com/creack/pty v1.1.21
 	github.com/go-acme/lego/v4 v4.25.2
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
+	github.com/oschwald/maxminddb-golang v1.13.1
 	github.com/pkg/sftp v1.13.7
 	github.com/shirou/gopsutil/v3 v3.24.5
 	golang.org/x/crypto v0.58.0

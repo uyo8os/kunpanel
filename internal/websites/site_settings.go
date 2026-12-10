@@ -117,7 +117,8 @@ func siteLogName(domain string) string {
 func SiteLogPath(site Site, logType string) (string, error) {
 	mode := DetectNginx()
 	dir := siteNginxLogDir(mode)
-	fallback := filepath.Join(dir, siteLogName(site.Domain)+"."+logType+".log")
+	fallback := filepath.Join(dir, reportLogName(site, "", logType))
+	explicit := false
 	if content, err := os.ReadFile(filepath.Join(confDir(), site.ID+".conf")); err == nil {
 		if configured, found, parseErr := nativenginx.SiteLogFile(string(content), site.Domain, logType); parseErr == nil && found {
 			if configured == "" {
@@ -127,10 +128,20 @@ func SiteLogPath(site Site, logType string) (string, error) {
 				return "", fmt.Errorf("该站点的日志未写入面板管理的日志目录")
 			}
 			fallback = filepath.Clean(configured)
+			explicit = true
 		}
 	}
 	if mode.Mode == "container" {
-		return filepath.Join(baseDir(), "logs", filepath.Base(fallback)), nil
+		dir = filepath.Join(baseDir(), "logs")
+		fallback = filepath.Join(dir, filepath.Base(fallback))
+	}
+	if !explicit {
+		if _, err := os.Stat(fallback); os.IsNotExist(err) {
+			legacy := filepath.Join(dir, siteLogName(site.Domain)+"."+logType+".log")
+			if _, err := os.Stat(legacy); err == nil {
+				fallback = legacy
+			}
+		}
 	}
 	return fallback, nil
 }

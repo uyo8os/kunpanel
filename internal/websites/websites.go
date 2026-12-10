@@ -1155,15 +1155,14 @@ func renderSiteConf(site Site, mode ReloadMode) (string, error) {
 `)
 	}
 	// 站点独立日志文件(落在挂载的 /var/log/nginx,可被「日志切割」任务轮转归档)
-	safeName := siteLogName(s.Domain)
 	logDir := siteNginxLogDir(mode)
 	if mode.Target == ManagedNginxBinary() {
 		if err := os.MkdirAll(logDir, 0o755); err != nil {
 			return "", err
 		}
 	}
-	fmt.Fprintf(&b, "    access_log %s/%s.access.log;\n", logDir, safeName)
-	fmt.Fprintf(&b, "    error_log %s/%s.error.log;\n\n", logDir, safeName)
+	fmt.Fprintf(&b, "    access_log %s/%s;\n", logDir, reportLogName(*s, "", "access"))
+	fmt.Fprintf(&b, "    error_log %s/%s;\n\n", logDir, reportLogName(*s, "", "error"))
 	if sslLines != "" {
 		b.WriteString("    # HTTPS 证书\n" + sslLines + "\n")
 	}
@@ -1284,7 +1283,8 @@ func renderSiteConf(site Site, mode ReloadMode) (string, error) {
 			}
 			b.WriteString("    # ACME 证书签发验证\n    location ^~ /.well-known/acme-challenge/ {\n        root " + challengeRootConf + ";\n    }\n")
 			b.WriteString(wafAccess)
-			fmt.Fprintf(&b, "    access_log %s/%s.access.log;\n", logDir, safeName+"."+strings.Split(sub.SubDomain, ".")[0])
+			fmt.Fprintf(&b, "    access_log %s/%s;\n", logDir, reportLogName(*s, sub.SubDomain, "access"))
+			fmt.Fprintf(&b, "    error_log %s/%s;\n", logDir, reportLogName(*s, sub.SubDomain, "error"))
 			idx := strings.TrimSpace(s.IndexFiles)
 			if idx == "" {
 				// phpfpm 站点的子域名块同样以 index.php 打头(与主块一致)
