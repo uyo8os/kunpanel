@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"kunpanel/internal/nativenginx"
+	"kunpanel/internal/websites"
 )
 
 func TestNativeNginxDoesNotRestoreContainerWAF(t *testing.T) {
@@ -31,5 +32,36 @@ func TestNativeNginxDoesNotRestoreContainerWAF(t *testing.T) {
 	}
 	if err := InstallWaf(io.Discard); err == nil {
 		t.Fatal("native Nginx accepted container WAF")
+	}
+}
+
+func TestSyncNativeWafSnippetUpdatesServerHeader(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	path := wafConfSnippet()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prefix := websites.NativeWAFSnippetMarker + "map \"\" " + nativenginx.SiteWAFVariable + " { default \"\"; }\n"
+	const suffix = "client_body_timeout 20s;\n"
+	old := prefix + "more_set_headers \"Server: KunWAF\";\n" + suffix
+	if err := os.WriteFile(path, []byte(old), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	restore, err := syncNativeWafSnippet()
+	if err != nil || restore == nil {
+		t.Fatalf("updating old WAF response header: %v", err)
+	}
+	want := prefix + "more_set_headers \"Server: WAF\";\n" + suffix
+	if got, err := os.ReadFile(path); err != nil || string(got) != want {
+		t.Fatalf("unexpected WAF snippet: %q, %v", got, err)
+	}
+	if again, err := syncNativeWafSnippet(); err != nil || again != nil {
+		t.Fatalf("syncing the current snippet should make no changes: %v", err)
+	}
+	if err := restore(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != old {
+		t.Fatalf("rollback did not restore the original snippet: %q, %v", got, err)
 	}
 }

@@ -44,22 +44,25 @@ func syncNativeWafScript() (bool, error) {
 	return true, util.AtomicWrite(path, body, 0o644)
 }
 
-// Add the default variable to older managed snippets without regenerating vhosts.
-func syncNativeWafSiteDefault() (func() error, error) {
+// Update older managed snippets without regenerating vhosts.
+func syncNativeWafSnippet() (func() error, error) {
 	path := wafConfSnippet()
 	old, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	next := bytes.ReplaceAll(old, []byte(`more_set_headers "Server: KunWAF";`), []byte(`more_set_headers "Server: WAF";`))
 	line := []byte("map \"\" " + nativenginx.SiteWAFVariable + " { default \"\"; }")
-	if bytes.Contains(old, line) {
+	if !bytes.Contains(next, line) {
+		next = bytes.Join([][]byte{next, line, nil}, []byte("\n"))
+	}
+	if bytes.Equal(next, old) {
 		return nil, nil
 	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	next := bytes.Join([][]byte{old, line, nil}, []byte("\n"))
 	if err := util.AtomicWrite(path, next, info.Mode().Perm()); err != nil {
 		return nil, err
 	}

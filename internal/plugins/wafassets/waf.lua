@@ -233,7 +233,7 @@ local function block_page(rule_label, ip)
         '<body><div class="card"><div class="ic">!</div><h1>请求已被防火墙拦截</h1>' ..
         '<p>您的请求触发了网站安全防护规则</p>' ..
         '<p>规则: ' .. (rule_label or "") .. ' &nbsp;|&nbsp; IP: ' .. (ip or "") .. ' &nbsp;|&nbsp; ' .. os.date("%Y-%m-%d %H:%M:%S") .. '</p>' ..
-        '<p style="margin-top:14px;color:#c0c4cc;font-size:12px">KunPanel WAF</p></div></body></html>')
+        '<p style="margin-top:14px;color:#c0c4cc;font-size:12px">WAF</p></div></body></html>')
     return ngx.exit(403)
 end
 
@@ -264,7 +264,7 @@ local function block_or_alert(conf, rule, detail)
         'h1{font-size:20px;color:#1a202c;margin:0 0 10px}p{color:#909399;font-size:13.5px;margin:4px 0}</style></head>' ..
         '<body><div class="card"><div class="ic">!</div><h1>请求已被防火墙拦截</h1>' ..
         '<p>规则: ' .. (RULE_LABELS[rule] or rule) .. ' | IP: ' .. ip .. ' | ' .. os.date("%Y-%m-%d %H:%M:%S") .. '</p>' ..
-        '<p style="margin-top:14px;color:#c0c4cc;font-size:12px">KunPanel WAF</p></div></body></html>')
+        '<p style="margin-top:14px;color:#c0c4cc;font-size:12px">WAF</p></div></body></html>')
     return ngx.exit(403)
 end
 
@@ -320,7 +320,7 @@ local function challenge_html(title, inner, auto_reload)
     '.inp:focus{border-color:#3b82f6}' ..
     '.btn{display:inline-block;margin-top:14px;padding:10px 30px;background:#3b82f6;color:#fff;border:none;border-radius:9px;font-size:14px;cursor:pointer}' ..
     '.btn:hover{background:#2563eb}.brand{margin-top:16px;color:#c0c4cc;font-size:12px}' ..
-    '</style></head><body><div class="card">' .. inner .. '<p class="brand">KunPanel WAF · 人机验证</p></div>' ..
+    '</style></head><body><div class="card">' .. inner .. '<p class="brand">WAF</p></div>' ..
     (auto_reload or "") .. '</body></html>'
 end
 
@@ -388,7 +388,7 @@ local function serve_challenge(conf, kind, return_to)
             '.cf-f span{display:block;color:#c0c4cc;font-size:11px;margin-top:2px}</style>' ..
             '<div class="cf-spin"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>' ..
             '<div class="cf-t">Verifying…</div>' ..
-            '<div class="cf-f"><b>CLOUDFLARE 风格</b><span>KunPanel WAF · 人机验证</span></div>'
+            '<div class="cf-f"><b>CLOUDFLARE 风格</b><span>WAF</span></div>'
         script = '<script>setTimeout(function(){document.cookie="' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. ttl .. ';SameSite=Lax";location.reload()},1200);</script>' ..
             '<noscript><meta http-equiv="refresh" content="3"></noscript>'
     elseif kind == "slider" then

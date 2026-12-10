@@ -83,7 +83,7 @@ func syncWafLua() {
 	if nativenginx.Installed() {
 		if nativenginx.WAFConfigured() && nativeWafSnippetPresent() {
 			changed, _ := syncNativeWafScript()
-			restore, _ := syncNativeWafSiteDefault()
+			restore, _ := syncNativeWafSnippet()
 			if (changed || restore != nil) && nativenginx.Status() == "running" {
 				if err := websites.Reload(); err != nil && restore != nil {
 					_ = restore()
