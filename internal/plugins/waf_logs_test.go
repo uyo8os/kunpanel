@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"testing"
 	"time"
@@ -190,19 +191,47 @@ func TestWafUpdatesLegacyBuiltInRules(t *testing.T) {
 	t.Setenv("KP_DATA_DIR", t.TempDir())
 	legacy := defaultWafConfig()
 	const oldBenchmark = `benchmark\s*\(`
+	const oldUnion = `union\s+(all\s+)?select`
 	const oldAlert = `alert\s*\(`
-	legacy.Rules["sql"] = append(legacy.Rules["sql"], oldBenchmark)
-	legacy.Rules["xss"] = append(legacy.Rules["xss"], oldAlert)
+	legacy.Rules["sql"] = []string{oldBenchmark, oldUnion}
+	legacy.Rules["xss"] = []string{oldAlert, `<\s*script`, `</\s*script`}
 	legacy.CustomRules = []CustomRule{{Pattern: oldAlert, Label: "custom rule"}}
 	if err := saveWafConfig(legacy); err != nil {
 		t.Fatal(err)
 	}
 	updated := loadWafConfig()
 	if slices.Contains(updated.Rules["sql"], oldBenchmark) || !slices.Contains(updated.Rules["sql"], wafBenchmarkCall) ||
-		slices.Contains(updated.Rules["xss"], oldAlert) {
+		slices.Contains(updated.Rules["sql"], oldUnion) || !slices.Contains(updated.Rules["sql"], wafUnionSelect) ||
+		!slices.Equal(updated.Rules["xss"], []string{wafScriptTag}) {
 		t.Fatal("legacy built-in rules were not updated")
 	}
 	if !slices.Equal(updated.CustomRules, legacy.CustomRules) {
 		t.Fatal("updating built-in rules modified the custom rule")
+	}
+}
+
+func TestWafBuiltInRuleBoundaries(t *testing.T) {
+	for _, test := range []struct {
+		group, text string
+		want        bool
+	}{
+		{"sql", "Reference for UNION SELECT", false},
+		{"sql", "Select a tutorial from the catalog", false},
+		{"sql", "SELECT title, author FROM articles", true},
+		{"sql", "SELECT title FROM news UNION ALL SELECT title FROM archive", true},
+		{"xss", "<scripture-note>Study notes</scripture-note>", false},
+		{"xss", `<script type="text/plain">`, true},
+	} {
+		matched := false
+		for _, pattern := range defaultRules()[test.group] {
+			rule, err := regexp.Compile("(?i)" + pattern)
+			if err != nil {
+				t.Fatal(err)
+			}
+			matched = matched || rule.MatchString(test.text)
+		}
+		if matched != test.want {
+			t.Errorf("%s rule match for %q: got %v, want %v", test.group, test.text, matched, test.want)
+		}
 	}
 }

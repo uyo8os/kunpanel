@@ -7269,11 +7269,11 @@ PAGES.plugins = {
       '<div class="settings-row" style="margin-top:14px"><label style="align-items:flex-start;min-width:170px">危险方法拦截<div class="settings-hint" style="margin:0">命中返回 405,防 TRACK/TRACE 探测;需要 PUT/DELETE 的 REST 接口自行增删</div></label>' +
       '<div style="flex:1;max-width:520px"><label style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="switch' + (st.method_block_enable ? " on" : "") + '" id="sw-method"></span><span class="settings-hint" style="margin:0">启用拦截</span></label>' +
       '<textarea class="textarea mono" id="method-list" rows="3" style="width:100%;font-size:12px">' + esc((st.method_block_list || []).join("\n")) + "</textarea></div></div></div>" +
-      '<div class="waf-set-sec" data-sec="spider"><div class="waf-sec-head">' + I("globe") + '搜索引擎蜘蛛白名单<span class="settings-hint" style="margin:0 0 0 4px">名单内爬虫跳过全部检测(含 CC 验证/封禁),保护 SEO 收录</span></div>' +
+      '<div class="waf-set-sec" data-sec="spider"><div class="waf-sec-head">' + I("globe") + '搜索引擎蜘蛛白名单<span class="settings-hint" style="margin:0 0 0 4px">符合条件的爬虫可跳过 CC 检查。</span></div>' +
       '<div class="settings-row"><label style="min-width:170px">启用蜘蛛白名单</label><label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.spider_white_enable ? " on" : "") + '" id="sw-spider"></span></label></div>' +
-      '<div class="settings-row"><label style="align-items:flex-start;min-width:170px">UA 特征(正则)<div class="settings-hint" style="margin:0">每行一条,匹配 User-Agent 即放行</div></label>' +
+      '<div class="settings-row"><label style="align-items:flex-start;min-width:170px">UA 特征(正则)<div class="settings-hint" style="margin:0">每行一条，匹配 User-Agent。</div></label>' +
       '<textarea class="textarea mono" id="spider-list" rows="4" style="flex:1;max-width:520px;font-size:12px">' + esc((st.spider_white || []).join("\n")) + "</textarea></div>" +
-      '<div class="settings-row"><label style="min-width:170px">严格反向 DNS 验证<div class="settings-hint" style="margin:0">PTR 反查 + 正向确认匹配客户端 IP,防伪造 Googlebot 绕过;开启后蜘蛛首次访问略慢</div></label>' +
+      '<div class="settings-row"><label style="min-width:170px">严格反向 DNS 验证<div class="settings-hint" style="margin:0">通过域名及 IPv4/IPv6 双向 DNS 核验 Googlebot、Bingbot、Baiduspider 和 YandexBot。</div></label>' +
       '<label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.spider_verify_dns ? " on" : "") + '" id="sw-spiderdns"></span></label></div></div>' +
       '<div class="waf-save-bar"><div class="spacer"></div>' +
       '<button class="btn btn-primary btn-sm" id="waf-save-global">' + I("edit") + " 保存设置</button></div>" +

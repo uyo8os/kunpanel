@@ -241,30 +241,58 @@ type wafConfigFile struct {
 	AutoBanLastRun time.Time           `json:"auto_ban_last_run,omitzero"`
 }
 
-const wafBenchmarkCall = `\bbenchmark\s*\(\s*[^,()]{1,128},\s*[^)\s]`
+const (
+	wafBenchmarkCall = `\bbenchmark\s*\(\s*[^,()]{1,128},\s*[^)\s]`
+	wafUnionSelect   = `\bunion\s+(?:(?:all|distinct)\s+)?select\b(?:\s+[\w.*(\x22\x27\x60\[!~+@?:$-]|\s*/\*)`
+	wafSQLColumn     = `(?:\*|[\w.\x22\x60\[\]]+(?:\s+as\s+\w+)?)`
+	wafSelectFrom    = `\bselect\s+(?:(?:all|distinct)\s+)?` + wafSQLColumn + `(?:\s*,\s*` + wafSQLColumn + `)*\s+from\s+[\w\x22\x60\[(]`
+	wafSQLComparison = `\b(?:or|and)\s+\d+\s*=\s*\d+\b`
+	wafSleepCall     = `\bsleep\s*\(\s*[^)\s]`
+	wafSQLFileOutput = `\binto\s+(?:out|dump)file\b\s+[\x22\x27]`
+	wafScriptTag     = `</?\s*script(?:[\s/>]|$)`
+	wafEmbeddedTag   = `<\s*(?:(?:iframe|embed|object)(?:[\s/>]|$)|svg\s+on\w+)`
+)
+
+// Replace only known built-in signatures in installed configurations.
+var wafRuleUpdates = map[string]map[string]string{
+	"sql": {
+		`union\s+(all\s+)?select`:   wafUnionSelect,
+		`select\s+[\w*,\s]+\s+from`: wafSelectFrom,
+		`(or|and)\s+\d+\s*=\s*\d+`:  wafSQLComparison,
+		`sleep\s*\(`:                wafSleepCall,
+		`benchmark\s*\(`:            wafBenchmarkCall,
+		`into\s+(out|dump)file`:     wafSQLFileOutput,
+	},
+	"xss": {
+		`<\s*script`:                            wafScriptTag,
+		`</\s*script`:                           wafScriptTag,
+		`<\s*(iframe|embed|object|svg\s+on\w+)`: wafEmbeddedTag,
+		`alert\s*\(`:                            "",
+	},
+}
 
 // defaultRules 内置检测规则(PCRE,大小写不敏感)
 func defaultRules() map[string][]string {
 	return map[string][]string{
 		"sql": {
-			`union\s+(all\s+)?select`,
-			`select\s+[\w*,\s]+\s+from`,
+			wafUnionSelect,
+			wafSelectFrom,
 			`insert\s+into`,
 			`drop\s+(table|database)`,
 			`update\s+\w+\s+set\s`,
 			`delete\s+from`,
 			`('|%27)\s*(or|and)\s*['\d=]`,
-			`(or|and)\s+\d+\s*=\s*\d+`,
+			wafSQLComparison,
 			`information_schema`,
 			`/\*!`,        // MySQL 内联注释(/*!50000union*/ 类绕过)
 			`\(\s*select`, // 子查询注入
 			`(or|and)\s+(substring|ascii|ord|mid|left|right|hex|if|elt)\s*\(`, // 盲注提取函数
-			`sleep\s*\(`,
+			wafSleepCall,
 			`waitfor\s+delay`,
 			wafBenchmarkCall,
 			`load_file\s*\(`,
 			`(char|chr|hex|unhex|conv)\s*\(`,
-			`into\s+(out|dump)file`,
+			wafSQLFileOutput,
 		},
 		"webshell": {
 			`eval\s*\(\s*\$(_POST|_GET|_REQUEST|GLOBALS)`,
@@ -281,11 +309,10 @@ func defaultRules() map[string][]string {
 			`(Invoke-Expression|IEX\s+\(|DownloadString)`,
 		},
 		"xss": {
-			`<\s*script`,
-			`</\s*script`,
+			wafScriptTag,
 			`javascript\s*:`,
 			`on(error|load|click|mouse\w*|focus|blur)\s*=`,
-			`<\s*(iframe|embed|object|svg\s+on\w+)`,
+			wafEmbeddedTag,
 			`document\s*\.\s*cookie`,
 			`eval\s*\(`,
 			`expression\s*\(`,
@@ -365,16 +392,12 @@ func loadWafConfig() *wafConfigFile {
 						p = strings.ReplaceAll(p, "(?i)", "")
 						migrated = true
 					}
-					if g == "sql" && p == `benchmark\s*\(` {
+					if replacement, ok := wafRuleUpdates[g][p]; ok {
 						migrated = true
-						if slices.Contains(pats, wafBenchmarkCall) {
+						if replacement == "" || slices.Contains(pats, replacement) || slices.Contains(np, replacement) {
 							continue
 						}
-						p = wafBenchmarkCall
-					}
-					if g == "xss" && p == `alert\s*\(` {
-						migrated = true
-						continue
+						p = replacement
 					}
 					np = append(np, p)
 				}

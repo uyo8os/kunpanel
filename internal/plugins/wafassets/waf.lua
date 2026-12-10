@@ -489,8 +489,7 @@ local function dirscan_check(conf)
     local bucket = math.floor(ngx.now() / window)
     local base = site_scope .. "ds:" .. ip .. ":" .. bucket
     local uri_key = base .. ":" .. ngx.md5(request_path)
-    if not dict:get(uri_key) then
-        dict:set(uri_key, 1, window * 3)
+    if dict:add(uri_key, 1, window * 3) then
         local cnt_key = base .. ":count"
         local newval = dict:incr(cnt_key, 1, 0, window * 3)
         if newval and newval > threshold then
@@ -635,46 +634,85 @@ if type(auto_black) == "table" then
     end
 end
 
--- 蜘蛛反向 DNS 验证:PTR 记录 → 正向解析 → 必须包含客户端 IP。
--- 结果按 IP 缓存 1 小时,避免每请求 DNS 查询。查询失败按"未验证"处理(不放行)。
-local spider_cache = {}
-local function spider_dns_verified(ip)
+local spider_domains = {
+    googlebot = { ".googlebot.com" },
+    bingbot = { ".search.msn.com" },
+    baiduspider = { ".baidu.com", ".baidu.jp" },
+    yandexbot = { ".yandex.ru", ".yandex.net", ".yandex.com" },
+}
+
+local function dns_nameservers()
     local now = ngx.now()
-    local c = spider_cache[ip]
-    if c and (now - c[2]) < 3600 then return c[1] end
-    local ok = false
-    local okload, dns = pcall(require, "resty.dns.resolver")
-    if okload and dns then
-        local res, rerr = dns:new({
-            nameservers = { { "127.0.0.11", 53 }, { "8.8.8.8", 53 } },
-            timeout = 1500, retrans = 2,
-        })
-        if res and not rerr then
-            local p1, p2, p3, p4 = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
-            if p1 then
-                local ptr_answers = res:query(p4 .. "." .. p3 .. "." .. p2 .. "." .. p1 .. ".in-addr.arpa", { qtype = dns.TYPE_PTR })
-                if ptr_answers and not ptr_answers.errcode then
-                    local host = ptr_answers[1] and ptr_answers[1].ptr
-                    if host then
-                        local fwd = res:query(host, { qtype = dns.TYPE_A })
-                        if fwd and not fwd.errcode then
-                            for _, ans in ipairs(fwd) do
-                                if ans.address == ip then ok = true break end
+    local entry = package.loaded["kunpanel.waf.dns_nameservers"]
+    if entry and entry.expires > now then return entry.servers end
+    local servers = {}
+    local file = io.open("/etc/resolv.conf", "r")
+    if file then
+        for line in file:lines() do
+            local server = line:match("^%s*nameserver%s+([^%s#;]+)")
+            if server and parse_ip(server) then
+                servers[#servers + 1] = server
+                if #servers == 3 then break end
+            end
+        end
+        file:close()
+    end
+    if #servers == 0 then servers = { "8.8.8.8" } end
+    package.loaded["kunpanel.waf.dns_nameservers"] = { servers = servers, expires = now + 300 }
+    return servers
+end
+
+local function verified_spider_ttl(ip, packed, domains)
+    local ok, dns = pcall(require, "resty.dns.resolver")
+    if not ok then return end
+    local resolver = dns:new({ nameservers = dns_nameservers(), timeout = 1500, retrans = 2 })
+    if not resolver then return end
+    local reverse = resolver:reverse_query(ip)
+    if not reverse or reverse.errcode then return end
+    local record_type = #packed == 16 and dns.TYPE_AAAA or dns.TYPE_A
+    for _, ptr in ipairs(reverse) do
+        if type(ptr.ptr) == "string" then
+            local host = ptr.ptr:lower():gsub("%.$", "")
+            for _, suffix in ipairs(domains) do
+                if host:sub(-#suffix) == suffix then
+                    local forward = resolver:query(host, { qtype = record_type })
+                    if forward and not forward.errcode then
+                        for _, answer in ipairs(forward) do
+                            if type(answer.address) == "string" and parse_ip(answer.address) == packed then
+                                return math.min(3600, tonumber(ptr.ttl) or 3600, tonumber(answer.ttl) or 3600)
                             end
                         end
                     end
+                    break
                 end
             end
         end
     end
-    if true then
-        -- 防缓存无限增长:超过 2000 条清空重建(宽松限位,分布式多 IP 场景兜底)
-        local n = 0
-        for _ in pairs(spider_cache) do n = n + 1 end
-        if n > 2000 then spider_cache = {} end
+end
+
+local function spider_dns_verified(ip, ua)
+    local spider = ngx.re.match(ua:lower(), [[\b(googlebot|bingbot|baiduspider|yandexbot)\b]], "jo")
+    if not spider then return false end
+    local packed = parse_ip(ip)
+    if not packed then return false end
+    if #packed == 16 and packed:sub(1, 12) == string.rep("\0", 10) .. "\xff\xff" then
+        packed = packed:sub(13)
+        ip = string.format("%d.%d.%d.%d", packed:byte(1, 4))
     end
-    spider_cache[ip] = { ok, now }
-    return ok
+    local name = spider[1]
+    local cache = ngx.shared.kunwaf_cc
+    local key = "spider:" .. name .. ":" .. packed
+    local verdict = cache and cache:get(key)
+    if verdict ~= nil then return verdict end
+    local ttl = verified_spider_ttl(ip, packed, spider_domains[name])
+    if cache then
+        if not ttl then
+            cache:safe_set(key, false, 60)
+        elseif ttl > 0 then
+            cache:safe_set(key, true, ttl)
+        end
+    end
+    return ttl ~= nil
 end
 
 -- 搜索引擎蜘蛛白名单:命中后仅豁免 CC 人机验证,封禁/黑名单/规则扫描照常。
@@ -682,7 +720,7 @@ end
 -- 否则伪造 Googlebot UA 也能豁免 CC(但规则与封禁仍然生效,不会完全绕过)
 local spider_skip_cc = false
 if conf.spider_white_enable and in_list(ua, conf.spider_white) then
-    if not conf.spider_verify_dns or spider_dns_verified(ip) then
+    if not conf.spider_verify_dns or spider_dns_verified(ip, ua) then
         spider_skip_cc = true
     end
 end
