@@ -199,7 +199,9 @@ func (s *Server) handleWebsiteReportGeo(w http.ResponseWriter, r *http.Request) 
 		Fail(w, http.StatusBadRequest, "无法读取 MMDB 地区库，文件最大 96 MiB")
 		return
 	}
-	if err := webstat.StoreReportGeo(websiteReportGeoFile(), data); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	if err := webstat.StoreReportGeo(ctx, websiteReportGeoFile(), data); err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}

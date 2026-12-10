@@ -1,13 +1,14 @@
 package webstat
 
 import (
+	"context"
 	"fmt"
-	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/oschwald/maxminddb-golang"
+	"github.com/oschwald/maxminddb-golang/v2"
 
 	"kunpanel/internal/util"
 )
@@ -29,10 +30,11 @@ func (p reportPlace) name() string {
 }
 
 func ReportRegion(reader *maxminddb.Reader, addr string) string {
-	ip := net.ParseIP(addr)
-	if ip == nil {
+	ip, err := netip.ParseAddr(addr)
+	if err != nil || ip.Zone() != "" {
 		return "未知地区"
 	}
+	ip = ip.Unmap()
 	if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
 		return "内网 / 本机"
 	}
@@ -44,7 +46,7 @@ func ReportRegion(reader *maxminddb.Reader, addr string) string {
 		Subdivisions []reportPlace `maxminddb:"subdivisions"`
 		City         reportPlace   `maxminddb:"city"`
 	}
-	if err := reader.Lookup(ip, &record); err != nil {
+	if err := reader.Lookup(ip).Decode(&record); err != nil {
 		return "未知地区"
 	}
 	places := []string{}
@@ -70,8 +72,8 @@ func OpenReportGeo(path string) (*maxminddb.Reader, error) {
 	return maxminddb.Open(path)
 }
 
-func StoreReportGeo(path string, data []byte) error {
-	reader, err := maxminddb.FromBytes(data)
+func StoreReportGeo(ctx context.Context, path string, data []byte) error {
+	reader, err := maxminddb.OpenBytes(data)
 	if err != nil {
 		return fmt.Errorf("无法读取 MMDB 地区库")
 	}
@@ -83,11 +85,47 @@ func StoreReportGeo(path string, data []byte) error {
 	default:
 		return fmt.Errorf("请使用 City 或 Country 类型的 MMDB 地区库")
 	}
-	if err := reader.Verify(); err != nil {
+	if err := verifyReportGeo(ctx, reader); err != nil {
 		return fmt.Errorf("MMDB 地区库校验失败: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	return util.AtomicWrite(path, data, 0o600)
+}
+
+func verifyReportGeo(ctx context.Context, reader *maxminddb.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := reader.Verify(); err != nil {
+		if !strings.HasSuffix(err.Error(), " that the search tree does not point to") {
+			return err
+		}
+		// OpenGeoIP can contain records the search tree never uses. Verify has
+		// checked the metadata and tree already, but stopped at the first unused
+		// record. Decode each indexed record before allowing the import.
+		checked := make(map[uintptr]struct{})
+		for result := range reader.Networks(maxminddb.IncludeNetworksWithoutData()) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := result.Err(); err != nil {
+				return err
+			}
+			if !result.Found() {
+				continue
+			}
+			offset := result.Offset()
+			if _, ok := checked[offset]; ok {
+				continue
+			}
+			var record map[string]any
+			if err := result.Decode(&record); err != nil {
+				return err
+			}
+			checked[offset] = struct{}{}
+		}
+	}
+	return ctx.Err()
 }

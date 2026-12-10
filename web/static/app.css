@@ -69,7 +69,7 @@
 .wr-card { padding: 14px; margin-bottom: 14px; min-width: 0; }
 .wr-card h4 { margin-bottom: 10px; }
 .wr-section-head { justify-content: space-between; margin-bottom: 10px; }
-.wr-section-head h4, .wr-geo .help { margin: 0; }
+.wr-section-head h4, [data-wr-geo-status] { margin: 0; }
 .wr-section-head .select { width: auto; margin-left: auto; }
 .wr-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 12px; }
 .wr-chart { display: block; width: 100%; height: 220px; }
@@ -79,6 +79,7 @@
 .wr-log-tools .input { flex: 1 1 220px; max-width: 370px; }
 .wr-log-tools .select { width: auto; }
 .wr-pager { justify-content: flex-end; margin-top: 12px; }
+.wr-geo-downloads { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; }
 .wr-geo label { cursor: pointer; }
 .wr-geo input[type=file] { width: 1px; height: 1px; opacity: 0; }
 .wr-geo label:focus-within { outline: 2px solid var(--primary); }
