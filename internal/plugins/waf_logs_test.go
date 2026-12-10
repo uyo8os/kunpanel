@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,6 +52,26 @@ func TestWafAutoBanScansRetainedLogs(t *testing.T) {
 	added, _, err = scanWafAutoBan(2003, nil)
 	if err != nil || len(added) != 0 {
 		t.Fatalf("duplicate or expired record counted: added=%v err=%v", added, err)
+	}
+}
+
+func TestWafLongLogEntryDoesNotInterruptAutoBan(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	path := wafLogPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Minute).Format(time.RFC3339)
+	appendWafLogTestEntries(t, path,
+		WafLogEntry{Time: now, IP: "198.51.100.9", Rule: "custom", Action: "block", UA: strings.Repeat("a", 300<<10)},
+		WafLogEntry{Time: now, IP: "198.51.100.9", Rule: "custom", Action: "block"},
+	)
+	if total := WafStats()["total"]; total != 2 {
+		t.Fatalf("dashboard count with large log record = %v, want 2", total)
+	}
+	added, _, err := scanWafAutoBan(2, nil)
+	if err != nil || !slices.Equal(added, []string{"198.51.100.9"}) {
+		t.Fatalf("large log record interrupted auto-ban: added=%v err=%v", added, err)
 	}
 }
 

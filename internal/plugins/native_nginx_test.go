@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -26,7 +27,9 @@ func TestNativeNginxDoesNotRestoreContainerWAF(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wafDir(), "waf.lua"), []byte("legacy"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	syncWafLua()
+	if err := syncWafLua(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(wafConfSnippet()); !os.IsNotExist(err) {
 		t.Fatalf("WAF configuration created: %v", err)
 	}
@@ -63,5 +66,29 @@ func TestSyncNativeWafSnippetUpdatesServerHeader(t *testing.T) {
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != old {
 		t.Fatalf("rollback did not restore the original snippet: %q, %v", got, err)
+	}
+}
+
+func TestWafFilesAreRestoredWhenReloadFails(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "engine.lua")
+	added := filepath.Join(dir, "snippet.conf")
+	if err := os.WriteFile(existing, []byte("old engine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reloadErr := errors.New("reload failed")
+	err := syncWafFiles(func() error { return reloadErr }, func() (func() error, error) {
+		return replaceWafFile(existing, []byte("new engine"))
+	}, func() (func() error, error) {
+		return replaceWafFile(added, []byte("new snippet"))
+	})
+	if !errors.Is(err, reloadErr) {
+		t.Fatalf("reload error was lost: %v", err)
+	}
+	if got, err := os.ReadFile(existing); err != nil || string(got) != "old engine" {
+		t.Fatalf("engine was not restored: %q, %v", got, err)
+	}
+	if _, err := os.Stat(added); !os.IsNotExist(err) {
+		t.Fatalf("new snippet was not removed: %v", err)
 	}
 }

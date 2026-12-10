@@ -3,6 +3,7 @@ package dockerx
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1290,8 +1291,13 @@ func ComposeStream(dir string, w io.Writer, args ...string) error {
 
 // ExecInStdin 在容器内执行命令,通过 stdin 传入数据(用于写入容器内文件,避免超长命令行)
 func ExecInStdin(container string, data []byte, cmd ...string) error {
+	return ExecInStdinContext(context.Background(), container, data, cmd...)
+}
+
+// ExecInStdinContext lets callers bound the time spent applying a container change.
+func ExecInStdinContext(ctx context.Context, container string, data []byte, cmd ...string) error {
 	full := append([]string{"exec", "-i", container}, cmd...)
-	c := exec.Command("docker", full...)
+	c := exec.CommandContext(ctx, "docker", full...)
 	c.Stdin = bytes.NewReader(data)
 	out, err := c.CombinedOutput()
 	if err != nil {

@@ -836,6 +836,94 @@ local function read_request_body(limit)
     return body, read_err
 end
 
+local function header_parameters(value)
+    return ngx.re.gmatch(value, [[;[ \t]*([\w*-]+)[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^; \t]+))]], "jo")
+end
+
+local function inspect_uploads(conf, body, content_type)
+    local boundary
+    local params = header_parameters(content_type)
+    if not params then return end
+    for parameter in params do
+        if parameter[1]:lower() == "boundary" then
+            boundary = parameter[2] or parameter[3]
+            break
+        end
+    end
+    if not boundary or #boundary == 0 or #boundary > 70 or boundary:find("[\r\n]") then return end
+    local marker = "--" .. boundary
+    local delimiter = "\r\n" .. marker
+    local function boundary_at(position)
+        local start = position + #marker
+        local ending = body:find("\r\n", start, true)
+        local length = (ending or (#body + 1)) - start
+        if length > 76 then return end
+        local tail = body:sub(start, start + length - 1):gsub("[ \t]+$", "")
+        if tail == "--" then return false end
+        if tail == "" and ending then return ending + 2 end
+    end
+    local function next_boundary(from)
+        local position = body:find(delimiter, from, true)
+        while position do
+            local headers_start = boundary_at(position + 2)
+            if headers_start ~= nil then return position, headers_start end
+            position = body:find(delimiter, position + #delimiter, true)
+        end
+    end
+    local headers_start
+    if body:sub(1, #marker) == marker then headers_start = boundary_at(1) end
+    if headers_start == nil then
+        local _, first = next_boundary(1)
+        headers_start = first
+    end
+    while headers_start do
+        local next_part, next_headers = next_boundary(headers_start)
+        local scan_end = math.min((next_part or (#body + 1)) - 1, headers_start + 64 * 1024 + 3)
+        local headers = body:sub(headers_start - 2, scan_end)
+        local headers_end = headers:find("\r\n\r\n", 3, true)
+        if headers_end then
+            headers = headers:sub(1, headers_end - 1)
+            local disposition = ngx.re.match(headers, [[\r\nContent-Disposition[ \t]*:[ \t]*([^\r\n]*(?:\r\n[ \t]+[^\r\n]*)*)]], "ijo")
+            if disposition and disposition[1]:lower():match("^form%-data[ \t]*;") then
+                local attributes = header_parameters((disposition[1]:gsub("\r\n[ \t]+", " ")))
+                if attributes then
+                    for attribute in attributes do
+                        local name = attribute[1]:lower()
+                        local filename = attribute[2] or attribute[3]
+                        if name == "filename*" then
+                            local encoded = filename:match("^[^']*'[^']*'(.*)$")
+                            filename = encoded and ngx.unescape_uri(encoded) or filename
+                        end
+                        if name == "filename" or name == "filename*" then
+                            local ext = filename:lower():match("%.([%a%d]+)$")
+                            if ext and DangerousUploadExt[ext] then
+                                block_or_alert(conf, "upload_block", "文件名: " .. filename:sub(1, 512))
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        headers_start = next_headers
+    end
+end
+
+local function add_json_body(body)
+    if not body:find("\\", 1, true) then return end
+    -- Keep JSON delimiters and scan one additional body variant regardless of
+    -- how many string fields it contains.
+    local decoded = ngx.re.gsub(body, [["(?:[^"\\]++|\\.)*+"]], function(token)
+        local quoted = token[0]
+        if quoted:find("\\", 2, true) then
+            local value = json.decode(quoted)
+            if type(value) == "string" then return '"' .. value .. '"' end
+        end
+        return quoted
+    end, "jo")
+    if decoded then add_unique(decoded, "请求体", body) end
+end
+
 local limit_mb = math.max(1, math.min(16, tonumber(conf.body_limit_mb) or 1))
 local limit = limit_mb * 1024 * 1024
 local reject_large = conf.block_over_limit == true and active_mode == "block"
@@ -849,27 +937,27 @@ if body_err then
     return ngx.exit(503)
 end
 if body and body ~= "" then
-    if #body > limit then
+    local truncated = #body > limit
+    if truncated then
         if reject_large then
             return policy_response("body_limit", limit_detail, 413, "413 Content Too Large")
         end
         write_log("body_limit", limit_detail, "notice")
         body = body:sub(1, limit)
     end
-    local content_type = (ngx.var.content_type or ""):match("^%s*([^;%s]+)")
+    local content_type_header = ngx.var.content_type or ""
+    local content_type = content_type_header:match("^%s*([^;%s]+)")
     content_type = content_type and content_type:lower()
     if conf.upload_enabled ~= false and content_type == "multipart/form-data" then
-        for fn in string.gmatch(body, 'filename%s*=%s*"([^"]*)"') do
-            local ext = string.match(string.lower(fn), "%.([%a%d]+)$")
-            if ext and DangerousUploadExt[ext] then
-                block_or_alert(conf, "upload_block", "文件名: " .. fn:sub(1, 512))
-            end
-        end
+        inspect_uploads(conf, body, content_type_header)
     end
     if content_type == "application/x-www-form-urlencoded" then
         add_target(body, "请求体", true)
     else
         add_unique(body, "请求体")
+        if not truncated and content_type and (content_type == "application/json" or content_type:match("^application/.+%+json$")) then
+            add_json_body(body)
+        end
     end
 end
 

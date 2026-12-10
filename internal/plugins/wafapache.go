@@ -6,7 +6,10 @@
 package plugins
 
 import (
+	"context"
 	"fmt"
+	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -59,7 +62,8 @@ func apacheWafStatusReal() map[string]any {
 		out["installed"] = true
 		if out2, e2 := dockerx.ExecIn(apacheWafContainer, "sh", "-c",
 			"awk '/SecRuleEngine/{print $2; exit}' /etc/apache2/conf-enabled/kunwaf.conf 2>/dev/null"); e2 == nil {
-			out["enabled"] = strings.TrimSpace(out2) == "On"
+			engine := strings.TrimSpace(out2)
+			out["enabled"] = engine == "On" || engine == "DetectionOnly"
 		}
 	}
 	return out
@@ -76,8 +80,7 @@ func apacheWafInstalled() bool {
 // (对 "\\.x" 这类输入 ModSec 宽容处理,翻倍反而会破坏用户正则)
 func secEscape(s string) string {
 	s = strings.ReplaceAll(s, `"`, `\"`)
-	s = strings.ReplaceAll(s, "\n", " ")
-	return s
+	return strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
 }
 
 // GenerateApacheWafConf 由 WafSettings 生成 ModSecurity 规则(核心子集)。
@@ -88,8 +91,11 @@ func GenerateApacheWafConf(st WafSettings) string {
 	next := func() int { id++; return id }
 
 	// IP 白名单(优先放行)
-	if arg := ipMatchArg(st.IpWhite); arg != "" {
-		fmt.Fprintf(&b, "SecRule REMOTE_ADDR \"@ipMatch %s\" \"id:%d,phase:1,allow,nolog\"\n", secEscape(arg), next())
+	for _, matcher := range apacheIPMatchers(st.IpWhite) {
+		fmt.Fprintf(&b, "SecRule REMOTE_ADDR \"%s\" \"id:%d,phase:1,pass,nolog,ctl:ruleEngine=Off\"\n", secEscape(matcher), next())
+	}
+	for _, matcher := range apacheIPMatchers(st.IpBlack) {
+		fmt.Fprintf(&b, "SecRule REMOTE_ADDR \"%s\" \"id:%d,phase:1,deny,status:403,msg:'IP blacklisted'\"\n", secEscape(matcher), next())
 	}
 	// CC 防护(per-IP 固定窗口限流:超限拒绝该请求并清零重计,
 	// 避免计数随持续请求无限累积导致永久拦截)
@@ -107,7 +113,7 @@ func GenerateApacheWafConf(st WafSettings) string {
 	}
 	// HTTP/1.0
 	if st.Http10Block {
-		fmt.Fprintf(&b, "SecRule REQUEST_PROTOCOL \"@streq HTTP/1.0\" \"id:%d,phase:1,deny,status:405,msg:'http 1.0'\"\n", next())
+		fmt.Fprintf(&b, "SecRule REQUEST_PROTOCOL \"@streq HTTP/1.0\" \"id:%d,phase:1,deny,status:403,msg:'http 1.0'\"\n", next())
 	}
 	// UA 黑名单
 	if len(st.UaBlack) > 0 {
@@ -123,7 +129,9 @@ func GenerateApacheWafConf(st WafSettings) string {
 		}
 	}
 	// 敏感文件
-	fmt.Fprintf(&b, "SecRule REQUEST_URI \"@rx (?i)(\\.git|\\.env$|\\.sql$|\\.bak$|\\.old$|/\\.svn|\\.DS_Store)\" \"id:%d,phase:1,deny,status:403,msg:'sensitive file'\"\n", next())
+	if enabled, set := st.RuleGroups["sensitive"]; !set || enabled {
+		fmt.Fprintf(&b, "SecRule REQUEST_FILENAME \"@rx (?i)(\\.git|\\.env$|\\.sql$|\\.bak$|\\.old$|/\\.svn|\\.DS_Store)\" \"id:%d,phase:1,deny,status:403,msg:'sensitive file'\"\n", next())
+	}
 	// 危险方法
 	if st.MethodBlockEnable && len(st.MethodBlockList) > 0 {
 		var ms []string
@@ -138,6 +146,9 @@ func GenerateApacheWafConf(st WafSettings) string {
 		}
 	}
 	// 自定义规则(URI/参数/请求体扫描,phase 2)
+	if len(st.CustomRules) > 0 {
+		b.WriteString("SecRequestBodyAccess On\n")
+	}
 	for i, cr := range st.CustomRules {
 		pat := secEscape(cr.Pattern)
 		label := cr.Label
@@ -145,22 +156,29 @@ func GenerateApacheWafConf(st WafSettings) string {
 			label = "custom rule"
 		}
 		fmt.Fprintf(&b, "SecRule REQUEST_URI|ARGS|REQUEST_BODY \"@rx %s\" \"id:%d,phase:2,deny,status:403,msg:'%s #%d'\"\n",
-			pat, next(), secEscape(label), i+1)
+			pat, next(), secEscape(strings.ReplaceAll(label, "'", "’")), i+1)
 	}
 	return b.String()
 }
 
-// ipMatchArg 把 IP 列表合并为 @ipMatch 参数
-func ipMatchArg(list []string) string {
-	var out []string
+func apacheIPMatchers(list []string) []string {
+	var networks, matchers []string
 	for _, e := range list {
 		e = strings.TrimSpace(e)
-		if e == "" {
-			continue
+		addr, addrErr := netip.ParseAddr(e)
+		prefix, prefixErr := netip.ParsePrefix(e)
+		if addrErr == nil && addr.Zone() == "" {
+			networks = append(networks, addr.String())
+		} else if prefixErr == nil {
+			networks = append(networks, prefix.Masked().String())
+		} else if e != "" && !strings.Contains(e, "/") {
+			matchers = append(matchers, "@rx (?i)"+e)
 		}
-		out = append(out, e)
 	}
-	return strings.Join(out, ",")
+	if len(networks) > 0 {
+		matchers = append(matchers, "@ipMatch "+strings.Join(networks, ","))
+	}
+	return matchers
 }
 
 // ApacheWafToggle 启用/禁用 Apache 防护(安装 mod_security + 生成规则 + 生效)
@@ -174,33 +192,79 @@ func ApacheWafToggle(enabled bool) error {
 			return fmt.Errorf("ModSecurity 安装失败: %v", err)
 		}
 	}
-	conf := GenerateApacheWafConf(loadWafConfig().WafSettings)
-	err := apacheWafWriteRules(conf, enabled)
+	wafSettingsMu.Lock()
+	defer wafSettingsMu.Unlock()
+	err := apacheWafWriteRules(loadWafConfig().WafSettings, enabled)
 	defer InvalidateApacheStatus()
 	return err
 }
 
-// apacheWafWriteRules 写规则文件并生效;enabled=false 时引擎 Off(规则保留)
-func apacheWafWriteRules(conf string, enabled bool) error {
-	engine := "On"
+func apacheWafEngine(mode string, enabled bool) string {
 	if !enabled {
-		engine = "Off"
+		return "Off"
 	}
-	content := "# 由坤面板生成 —— Apache ModSecurity 防护\nSecRuleEngine " + engine + "\n" + conf + "\n"
-	if err := dockerx.ExecInStdin(apacheWafContainer, []byte(content), "sh", "-c",
-		"cat > /etc/apache2/conf-enabled/kunwaf.conf && apache2ctl -t"); err != nil {
-		return fmt.Errorf("写入规则失败: %v", err)
+	if mode == "alert" || mode == "monitor" {
+		return "DetectionOnly"
 	}
-	_, _ = dockerx.ExecIn(apacheWafContainer, "apache2ctl", "-k", "graceful")
+	return "On"
+}
+
+const apacheWafApplyScript = `set -eu
+file="$1/kunwaf.conf"
+work=$(mktemp -d "$1/.kunwaf.XXXXXXXX")
+saved="$work/previous"
+stage="$work/next"
+applied=0
+cleanup() {
+    if [ "$applied" = 1 ]; then
+        if [ -e "$saved" ] || [ -L "$saved" ]; then
+            mv -f "$saved" "$file" || return 1
+        else
+            rm -f "$file" || return 1
+        fi
+    fi
+    rm -f "$saved" "$stage"
+    rmdir "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$stage"
+chmod 0644 "$stage"
+if [ -e "$file" ] || [ -L "$file" ]; then
+    cp -pP "$file" "$saved"
+fi
+applied=1
+mv -f "$stage" "$file"
+timeout 10s apache2ctl -t
+timeout 15s apache2ctl -k graceful
+applied=0
+`
+
+func apacheWafWriteRules(st WafSettings, enabled bool) error {
+	content := "# 由坤面板生成 —— Apache ModSecurity 防护\nSecRuleEngine " + apacheWafEngine(st.Mode, enabled) + "\n" + GenerateApacheWafConf(st)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	if err := dockerx.ExecInStdinContext(ctx, apacheWafContainer, []byte(content), "sh", "-c", apacheWafApplyScript, "sh", "/etc/apache2/conf-enabled"); err != nil {
+		return fmt.Errorf("应用 Apache WAF 规则失败: %w", err)
+	}
 	return nil
 }
 
-// ApplyApacheWafRules WAF 设置保存后同步 Apache 规则(仅在已启用时)
-func ApplyApacheWafRules() {
-	st := ApacheWafStatus()
-	if enabled, ok := st["enabled"].(bool); !ok || !enabled {
+func refreshApacheWafRules() {
+	if enabled, _ := ApacheWafStatus()["enabled"].(bool); !enabled {
 		return
 	}
-	conf := GenerateApacheWafConf(loadWafConfig().WafSettings)
-	_ = apacheWafWriteRules(conf, true)
+	wafSettingsMu.Lock()
+	defer wafSettingsMu.Unlock()
+	if err := applyApacheWafRules(loadWafConfig().WafSettings); err != nil {
+		fmt.Fprintln(os.Stderr, "应用 Apache WAF 更新失败:", err)
+	}
+}
+
+// applyApacheWafRules synchronizes settings only when Apache protection is enabled.
+func applyApacheWafRules(st WafSettings) error {
+	if enabled, _ := ApacheWafStatus()["enabled"].(bool); !enabled {
+		return nil
+	}
+	return apacheWafWriteRules(st, true)
 }

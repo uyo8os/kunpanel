@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,21 +28,17 @@ func nativeWafSnippetPresent() bool {
 	return err == nil && bytes.HasPrefix(b, []byte(websites.NativeWAFSnippetMarker))
 }
 
-func syncNativeWafScript() (bool, error) {
+func syncNativeWafScript() (func() error, error) {
 	if err := os.MkdirAll(wafDir(), 0o755); err != nil {
-		return false, err
+		return nil, err
 	}
 	body, err := assets.ReadFile("wafassets/waf.lua")
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	body = bytes.ReplaceAll(body, []byte(`"/usr/local/kunwaf/config.json"`), []byte(strconv.Quote(wafSettingsPath())))
 	body = bytes.ReplaceAll(body, []byte(`"/usr/local/kunwaf/logs"`), []byte(strconv.Quote(nativeWafLogDir())))
-	path := nativenginx.WAFScriptPath()
-	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, body) {
-		return false, nil
-	}
-	return true, util.AtomicWrite(path, body, 0o644)
+	return replaceWafFile(nativenginx.WAFScriptPath(), body)
 }
 
 // Update older managed snippets without regenerating vhosts.
@@ -56,17 +53,7 @@ func syncNativeWafSnippet() (func() error, error) {
 	if !bytes.Contains(next, line) {
 		next = bytes.Join([][]byte{next, line, nil}, []byte("\n"))
 	}
-	if bytes.Equal(next, old) {
-		return nil, nil
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := util.AtomicWrite(path, next, info.Mode().Perm()); err != nil {
-		return nil, err
-	}
-	return func() error { return util.AtomicWrite(path, old, info.Mode().Perm()) }, nil
+	return replaceWafFile(path, next)
 }
 
 func prepareNativeWafLogs() error {
@@ -127,16 +114,22 @@ func prepareNativeWafLogs() error {
 	return nil
 }
 
-func installNativeWaf(w io.Writer) error {
+func installNativeWaf(w io.Writer) (err error) {
 	if w == nil {
 		w = io.Discard
 	}
 	if nativenginx.Status() != "running" {
 		return fmt.Errorf("请先启动原生 Nginx")
 	}
-	if _, err := syncNativeWafScript(); err != nil {
+	rollback, err := syncNativeWafScript()
+	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil && rollback != nil {
+			err = errors.Join(err, rollback())
+		}
+	}()
 	if err := prepareNativeWafLogs(); err != nil {
 		return err
 	}

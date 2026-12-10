@@ -3,12 +3,13 @@
 package plugins
 
 import (
-	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -74,60 +75,108 @@ func WafActive() bool {
 // Init 注入网站模块钩子
 func Init() {
 	websites.WafEnabled = wafInstalled
-	_ = loadWafConfig() // 触发旧版规则迁移(?i 内联标志清理)
-	syncWafLua()
+	_ = loadWafConfig()
+	if err := syncWafLua(); err != nil {
+		fmt.Fprintln(os.Stderr, "应用 WAF 更新失败:", err)
+	}
+	go refreshApacheWafRules()
 }
 
 // syncWafLua 更新已安装的引擎和 HTTP 级配置，并重载运行中的网关。
-func syncWafLua() {
+func syncWafLua() error {
 	if nativenginx.Installed() {
-		if nativenginx.WAFConfigured() && nativeWafSnippetPresent() {
-			changed, _ := syncNativeWafScript()
-			restore, _ := syncNativeWafSnippet()
-			if (changed || restore != nil) && nativenginx.Status() == "running" {
-				if err := websites.Reload(); err != nil && restore != nil {
-					_ = restore()
-				}
-			}
+		if !nativenginx.WAFConfigured() || !nativeWafSnippetPresent() {
+			return nil
 		}
-		return
+		return syncWafFiles(func() error {
+			if nativenginx.Status() == "running" {
+				return websites.Reload()
+			}
+			return nil
+		}, syncNativeWafScript, syncNativeWafSnippet)
 	}
 	if nativeWafSnippetPresent() {
-		return
+		return nil
 	}
 	scriptPath := filepath.Join(wafDir(), "waf.lua")
 	if !exists(wafConfSnippet()) && !(exists(scriptPath) && exists(wafSettingsPath())) {
-		return
+		return nil
 	}
-	scriptChanged, err := syncContainerWafAsset(scriptPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "同步 WAF 引擎失败:", err)
-		return
-	}
-	snippetChanged, err := syncContainerWafAsset(wafConfSnippet())
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "同步 WAF 配置失败:", err)
-		return
-	}
-	if (scriptChanged || snippetChanged) && gatewayContainer() != "" {
-		if err := websites.Reload(); err != nil {
-			fmt.Fprintln(os.Stderr, "应用 WAF 更新失败:", err)
+	return syncWafFiles(func() error {
+		if gatewayContainer() != "" {
+			return websites.Reload()
 		}
-	}
+		return nil
+	}, func() (func() error, error) {
+		return syncContainerWafAsset(scriptPath)
+	}, func() (func() error, error) {
+		return syncContainerWafAsset(wafConfSnippet())
+	})
 }
 
-func syncContainerWafAsset(path string) (bool, error) {
+func syncWafFiles(reload func() error, updates ...func() (func() error, error)) error {
+	var rollback []func() error
+	restore := func(err error) error {
+		for i := len(rollback) - 1; i >= 0; i-- {
+			err = errors.Join(err, rollback[i]())
+		}
+		return err
+	}
+	for _, update := range updates {
+		undo, err := update()
+		if err != nil {
+			return restore(err)
+		}
+		if undo != nil {
+			rollback = append(rollback, undo)
+		}
+	}
+	if len(rollback) == 0 {
+		return nil
+	}
+	if err := reload(); err != nil {
+		return restore(err)
+	}
+	return nil
+}
+
+func syncContainerWafAsset(path string) (func() error, error) {
 	data, err := assets.ReadFile("wafassets/" + filepath.Base(path))
 	if err != nil {
-		return false, err
-	}
-	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
-		return false, nil
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return false, err
+		return nil, err
 	}
-	return true, util.AtomicWrite(path, data, 0o644)
+	return replaceWafFile(path, data)
+}
+
+func replaceWafFile(path string, next []byte) (func() error, error) {
+	old, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		if err := util.AtomicWrite(path, next, 0o644); err != nil {
+			return nil, err
+		}
+		return func() error {
+			err := os.Remove(path)
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}, nil
+	}
+	if err != nil || bytes.Equal(old, next) {
+		return nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	mode := info.Mode().Perm()
+	if err := util.AtomicWrite(path, next, mode); err != nil {
+		return nil, err
+	}
+	return func() error { return util.AtomicWrite(path, old, mode) }, nil
 }
 
 // List 插件列表
@@ -756,6 +805,7 @@ func SaveWafSettings(s WafSettings) error {
 		s.Mode = "block"
 	}
 	s.AutoBlackList = c.AutoBlackList
+	previous := *c
 	c.WafSettings = s
 	if c.RuleGroups == nil {
 		c.RuleGroups = DefaultRuleGroups()
@@ -763,8 +813,9 @@ func SaveWafSettings(s WafSettings) error {
 	if err := saveWafConfig(c); err != nil {
 		return err
 	}
-	// Apache(ModSecurity)防护已启用时,同步最新规则
-	ApplyApacheWafRules()
+	if err := applyApacheWafRules(s); err != nil {
+		return errors.Join(err, saveWafConfig(&previous))
+	}
 	return nil
 }
 
@@ -1088,16 +1139,14 @@ func wafLogTime(value string) time.Time {
 
 // Scan snapshots of retained log files without loading them into memory.
 func walkWafLogs(visit func(wafLogEvent)) error {
+	buf := make([]byte, 64<<10)
 	return walkWafLogFiles(func(file *os.File, size int64) error {
-		scan := bufio.NewScanner(io.LimitReader(file, size))
-		scan.Buffer(make([]byte, 16<<10), 256<<10)
-		for scan.Scan() {
+		return reverseWafLogLines(context.Background(), file, size, buf, func(line []byte) {
 			var e wafLogEvent
-			if json.Unmarshal(scan.Bytes(), &e) == nil && e.Rule != "" {
+			if len(line) > 0 && json.Unmarshal(line, &e) == nil && e.Rule != "" {
 				visit(e)
 			}
-		}
-		return scan.Err()
+		})
 	})
 }
 
