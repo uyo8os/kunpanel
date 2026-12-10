@@ -160,6 +160,11 @@ func TestApplySiteWAFRestoresMissingHookAndPreservesExtraDirectives(t *testing.T
 	if err != nil || strings.Contains(applied, state) || strings.Count(applied, "set "+SiteWAFVariable+" 1;") != 2 {
 		t.Fatalf("failed to enable both vhosts: %v\n%s", err, applied)
 	}
+	withSiteID := strings.ReplaceAll(enabled, " 1;", ` "1:site_a:";`)
+	reset, err := ApplySiteSettings(applied, withSiteID, after)
+	if err != nil || strings.Count(reset, state) != 2 || !strings.Contains(reset, manual) {
+		t.Fatalf("failed to update legacy enabled vhosts: %v\n%s", err, reset)
+	}
 	conflict := strings.Replace(before, hook, "access_by_lua_file /custom/handler.lua;", 1)
 	if _, err := ApplySiteSettings(conflict, before, after); err == nil {
 		t.Fatal("expected the custom Lua handler to be preserved and reported as a conflict")

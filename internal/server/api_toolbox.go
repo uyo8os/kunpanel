@@ -215,47 +215,26 @@ func (s *Server) handleWafAutoBanStatus(w http.ResponseWriter, r *http.Request) 
 
 // handleWafAutoBanRun 手动执行一次自动封禁扫描;body 可带 {threshold} 一并保存
 func (s *Server) handleWafAutoBanRun(w http.ResponseWriter, r *http.Request) {
-	lock := plugins.WafLock()
-	lock.Lock()
-	defer lock.Unlock()
 	var req struct {
 		Threshold int `json:"threshold"`
 	}
 	_ = readJSON(r, &req)
-	st := plugins.GetWafSettings()
-	if req.Threshold > 0 {
-		st.AutoBanEnable = true
-		st.AutoBanThreshold = req.Threshold
-		if err := plugins.SaveWafSettings(st); err != nil {
-			Fail(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	if !st.AutoBanEnable {
-		Fail(w, http.StatusBadRequest, "自动封禁未启用")
+	added, list, err := plugins.RunWafAutoBan(req.Threshold)
+	if err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	added, list := plugins.AutoBlacklistRun(st.AutoBanThreshold)
-	st2 := plugins.GetWafSettings()
-	st2.AutoBlackList = list
-	if err := plugins.SaveWafSettings(st2); err != nil {
-		Fail(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	invalidateWafInfo()
 	OK(w, map[string]any{"added": added, "list": list})
 }
 
 // handleWafAutoBanClear 清空自动封禁清单
 func (s *Server) handleWafAutoBanClear(w http.ResponseWriter, r *http.Request) {
-	lock := plugins.WafLock()
-	lock.Lock()
-	defer lock.Unlock()
-	st := plugins.GetWafSettings()
-	st.AutoBlackList = []string{}
-	if err := plugins.SaveWafSettings(st); err != nil {
+	if err := plugins.ClearWafAutoBan(); err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	invalidateWafInfo()
 	OK(w, nil)
 }
 

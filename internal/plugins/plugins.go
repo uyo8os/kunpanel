@@ -3,6 +3,7 @@
 package plugins
 
 import (
+	"bytes"
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
@@ -73,12 +74,7 @@ func Init() {
 	syncWafLua()
 }
 
-// syncWafLua 升级同步:面板二进制内嵌的 waf.lua 比磁盘新(或内容不同)时自动覆盖,
-// 保证 WAF 引擎随面板升级(旧部署的 waf.lua 不会停留在旧版本)。
-// 同时自愈 http 级片段:conf.d 里的 kunwaf.conf 一旦丢失(被清理/误删),
-// lua_shared_dict 缺失 → CC 计数/自动封禁的 dict 为 nil → 全部检查静默失效,
-// 且没有任何报错。WAF 已安装(引擎文件在)时启动即按内嵌内容补齐;
-// 内容有实际变化时顺手 reload 网关使其生效。
+// syncWafLua 更新已安装的引擎和 HTTP 级配置，并重载运行中的网关。
 func syncWafLua() {
 	if nativenginx.Installed() {
 		if nativenginx.WAFConfigured() && nativeWafSnippetPresent() {
@@ -95,33 +91,39 @@ func syncWafLua() {
 	if nativeWafSnippetPresent() {
 		return
 	}
-	dst := filepath.Join(wafDir(), "waf.lua")
-	b, err := assets.ReadFile("wafassets/waf.lua")
+	scriptPath := filepath.Join(wafDir(), "waf.lua")
+	if !exists(wafConfSnippet()) && !(exists(scriptPath) && exists(wafSettingsPath())) {
+		return
+	}
+	scriptChanged, err := syncContainerWafAsset(scriptPath)
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "同步 WAF 引擎失败:", err)
 		return
 	}
-	healed := false
-	if _, e := os.Stat(dst); e == nil {
-		if sb, e2 := assets.ReadFile("wafassets/kunwaf.conf"); e2 == nil {
-			if old, e3 := os.ReadFile(wafConfSnippet()); e3 != nil || string(old) != string(sb) {
-				_ = os.MkdirAll(filepath.Dir(wafConfSnippet()), 0o755)
-				if werr := os.WriteFile(wafConfSnippet(), sb, 0o644); werr == nil {
-					healed = true
-				}
-			}
-		}
-	}
-	if old, e := os.ReadFile(dst); e == nil && string(old) == string(b) {
-		if healed {
-			_ = websites.Reload() // 片段是 http 级指令,必须重载才生效
-		}
+	snippetChanged, err := syncContainerWafAsset(wafConfSnippet())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "同步 WAF 配置失败:", err)
 		return
 	}
-	_ = os.MkdirAll(wafDir(), 0o755)
-	_ = os.WriteFile(dst, b, 0o644)
-	if healed {
-		_ = websites.Reload()
+	if (scriptChanged || snippetChanged) && gatewayContainer() != "" {
+		if err := websites.Reload(); err != nil {
+			fmt.Fprintln(os.Stderr, "应用 WAF 更新失败:", err)
+		}
 	}
+}
+
+func syncContainerWafAsset(path string) (bool, error) {
+	data, err := assets.ReadFile("wafassets/" + filepath.Base(path))
+	if err != nil {
+		return false, err
+	}
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	return true, util.AtomicWrite(path, data, 0o644)
 }
 
 // List 插件列表
@@ -492,6 +494,8 @@ func saveWafConfig(c *wafConfigFile) error {
 
 // GetWafSettings 读取设置(不含规则)
 func GetWafSettings() WafSettings {
+	wafSettingsMu.Lock()
+	defer wafSettingsMu.Unlock()
 	return loadWafConfig().WafSettings
 }
 
@@ -517,13 +521,8 @@ func validateRuleRegex(e string) error {
 	return nil
 }
 
-// SaveWafSettings 保存设置(规则保持不变),写入后 Lua 5 秒内自动热加载
-// wafSettingsMu 读改写互斥:多个 API 都是"读完整设置→改一个字段→整体写回",
-// 并发时后写覆盖前写;调用方在整段序列外层持锁(SaveWafSettings 内部也持锁兜底)
+// wafSettingsMu serializes WAF read-modify-write operations.
 var wafSettingsMu sync.Mutex
-
-// WafLock 返回 WAF 设置读写锁,用于"读-改-写"整体序列的互斥
-func WafLock() *sync.Mutex { return &wafSettingsMu }
 
 func validWafCCMode(mode string) bool {
 	switch mode {
@@ -699,6 +698,7 @@ func SaveWafSettings(s WafSettings) error {
 		s.Mode = "block"
 	}
 	c := loadWafConfig()
+	s.AutoBlackList = c.AutoBlackList
 	c.WafSettings = s
 	if c.RuleGroups == nil {
 		c.RuleGroups = DefaultRuleGroups()
@@ -836,6 +836,7 @@ type WafLogEntry struct {
 	Rule   string `json:"rule"`
 	Label  string `json:"label"`
 	Detail string `json:"detail"`
+	Action string `json:"action,omitempty"`
 }
 
 // WafLogs 读取最近 n 条拦截日志(倒序)
@@ -982,14 +983,40 @@ func ValidateRulePublic(pat string) error {
 	return validateRuleRegex(pat)
 }
 
-// AutoBlacklistRun 自动封禁:扫描最近 24h 拦截日志,违规达阈值的 IP 加入自动黑名单。
-// 返回本次新增的 IP 列表。autoBlackList 总量上限 500(超出时保留计数最高的)。
-func AutoBlacklistRun(threshold int) (added []string, list []string) {
+// RunWafAutoBan 扫描最近 24 小时的 WAF 日志并保存新增封禁，清单上限为 500 个 IP。
+func RunWafAutoBan(threshold int) (added, list []string, err error) {
+	wafSettingsMu.Lock()
+	defer wafSettingsMu.Unlock()
+	conf := loadWafConfig()
+	if threshold > 0 {
+		conf.AutoBanEnable = true
+		conf.AutoBanThreshold = threshold
+		if threshold > 100000 {
+			conf.AutoBanThreshold = 50
+		}
+	}
+	if !conf.AutoBanEnable {
+		return nil, nil, fmt.Errorf("自动封禁未启用")
+	}
+	added, conf.AutoBlackList = scanWafAutoBan(conf.AutoBanThreshold, conf.AutoBlackList)
+	if err := saveWafConfig(conf); err != nil {
+		return nil, nil, err
+	}
+	return added, conf.AutoBlackList, nil
+}
+
+func ClearWafAutoBan() error {
+	wafSettingsMu.Lock()
+	defer wafSettingsMu.Unlock()
+	conf := loadWafConfig()
+	conf.AutoBlackList = nil
+	return saveWafConfig(conf)
+}
+
+func scanWafAutoBan(threshold int, list []string) ([]string, []string) {
 	if threshold <= 0 {
 		threshold = 50
 	}
-	st := GetWafSettings()
-	list = st.AutoBlackList
 	if list == nil {
 		list = []string{}
 	}
@@ -1008,7 +1035,10 @@ func AutoBlacklistRun(threshold int) (added []string, list []string) {
 	cut := time.Now().Add(-24 * time.Hour)
 	ipCnt := map[string]int{}
 	for _, e := range entries {
-		t, e2 := time.Parse("2006-01-02 15:04:05", e.Time)
+		if e.Action == "monitor" || e.Rule == "rule_error" {
+			continue
+		}
+		t, e2 := time.ParseInLocation("2006-01-02 15:04:05", e.Time, time.Local)
 		if e2 != nil || t.Before(cut) {
 			continue
 		}
@@ -1029,13 +1059,13 @@ func AutoBlacklistRun(threshold int) (added []string, list []string) {
 		}
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].n > cands[j].n })
+	var added []string
 	for _, c := range cands {
+		if len(list) >= 500 {
+			break
+		}
 		list = append(list, c.ip)
 		added = append(added, c.ip)
-	}
-	// 上限保护:超过 500 时按加入顺序保留前 500
-	if len(list) > 500 {
-		list = list[:500]
 	}
 	return added, list
 }

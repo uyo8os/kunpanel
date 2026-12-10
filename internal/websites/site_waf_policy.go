@@ -38,18 +38,15 @@ func siteWAFDirective(site Site) (string, error) {
 		}
 		state = "1"
 	}
+	// All vhosts for a managed website share the same trusted site ID, even
+	// if the rules themselves come from the global policy.
+	token := state + ":" + site.ID + ":"
 	if site.WAFPolicy != nil {
-		// The token contains only panel settings and is consumed by the Lua
-		// hook of this vhost. The selected server supplies its site identity.
 		data, err := json.Marshal(site.WAFPolicy)
 		if err != nil {
 			return "", err
 		}
-		token := state + ":" + site.ID + ":" + base64.StdEncoding.EncodeToString(data)
-		return "    set " + nativenginx.SiteWAFVariable + " " + strconv.Quote(token) + ";\n", nil
+		token += base64.StdEncoding.EncodeToString(data)
 	}
-	if state == "1" {
-		return "    set " + nativenginx.SiteWAFVariable + " 1;\n", nil
-	}
-	return "", nil
+	return "    set " + nativenginx.SiteWAFVariable + " " + strconv.Quote(token) + ";\n", nil
 }

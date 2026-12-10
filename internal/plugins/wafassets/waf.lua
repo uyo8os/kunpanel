@@ -2,6 +2,13 @@
 -- 模式: block(拦截) / alert(告警放行) / monitor(仅监控)
 -- 功能: CC 防护(限流/5秒跳转/JS无感/点击/验证码) / IP黑白名单 / URL白名单 / UA黑名单 / 规则组独立开关 / IP临时封禁
 local json = require "cjson.safe"
+local ffi = require "ffi"
+local inet_pton = package.loaded["kunpanel.waf.inet_pton"]
+if not inet_pton then
+    ffi.cdef "int inet_pton(int af, const char *src, void *dst);"
+    inet_pton = ffi.C.inet_pton
+    package.loaded["kunpanel.waf.inet_pton"] = inet_pton
+end
 
 local CONF_PATH = "/usr/local/kunwaf/config.json"
 local LOG_DIR   = "/usr/local/kunwaf/logs"
@@ -16,10 +23,9 @@ for _, ext in ipairs({"php","php3","php4","php5","php7","phtml","pht","jsp","jsp
     DangerousUploadExt[ext] = true
 end
 
-local conf_cache, conf_at = nil, 0
-local bad_rules = {}
 local site_scope, cc_cookie_name = "", "kun_cc"
 local violation_counted = false
+local active_mode = "block"
 
 local RULE_LABELS = {
     sql = "SQL 注入", xss = "XSS 跨站脚本", lfi = "文件包含/穿越",
@@ -33,15 +39,32 @@ local RULE_LABELS = {
 
 local MODE_LABELS = { block = "拦截", alert = "告警", monitor = "监控" }
 
+-- Persist the last valid configuration in this worker across requests.
+local config_cache = package.loaded["kunpanel.waf.config_cache"] or {}
+package.loaded["kunpanel.waf.config_cache"] = config_cache
+local cached = config_cache[CONF_PATH] or {}
+config_cache[CONF_PATH] = cached
+
 local function load_conf()
     local now = ngx.now()
-    if conf_cache and (now - conf_at) < 5 then return conf_cache end
-    local f = io.open(CONF_PATH, "r")
-    if not f then return nil end
-    local body = f:read("*a"); f:close()
-    local conf = json.decode(body)
-    if type(conf) == "table" then conf_cache, conf_at = conf, now; return conf end
-    return nil
+    if cached.checked and (now - cached.checked) < 5 then return cached.config end
+    cached.checked = now
+    local file, err = io.open(CONF_PATH, "rb")
+    if file then
+        local data, read_err = file:read("*a")
+        file:close()
+        local conf, decode_err
+        if data then conf, decode_err = json.decode(data) end
+        if type(conf) == "table" and type(conf.enabled) == "boolean" and
+                (not conf.enabled or type(conf.rules) == "table") then
+            if not conf.cc_mode or conf.cc_mode == "" then conf.cc_mode = "rate" end
+            cached.config, cached.bad_rules, cached.ip_entries = conf, {}, {}
+            return conf
+        end
+        err = read_err or decode_err or "invalid configuration fields"
+    end
+    ngx.log(ngx.ERR, "KunPanel WAF configuration unavailable: ", err)
+    return cached.config
 end
 
 local function rotate_if_needed()
@@ -61,7 +84,7 @@ local function write_log(rule, detail, action)
             ua = ngx.var.http_user_agent or "",
             rule = rule, label = RULE_LABELS[rule] or rule,
             detail = detail or "", action = action or "block",
-            mode = MODE_LABELS[ngx.var.waf_mode or "block"],
+            mode = MODE_LABELS[active_mode],
         })
         if entry then
             local w = io.open(LOG_PATH, "a")
@@ -70,11 +93,11 @@ local function write_log(rule, detail, action)
     end)
 end
 
-local bad_rules = {}
 local function rule_match(value, pat)
     if not value or value == "" or pat == "" then return false end
     local ok, from, to, err = pcall(ngx.re.find, value, pat, "ijo")
     if not ok or err then
+        local bad_rules = cached.bad_rules
         if not bad_rules[pat] then bad_rules[pat] = true; write_log("rule_error", pat) end
         return false
     end
@@ -89,40 +112,48 @@ local function in_list(value, list)
     return false
 end
 
--- IPv4 → 32 位整数(非法返回 nil)
-local function ipv4_to_int(s)
-    local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
-    if not a then return nil end
-    a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
-    if a > 255 or b > 255 or c > 255 or d > 255 then return nil end
-    return ((a * 256 + b) * 256 + c) * 256 + d
+local function parse_ip(ip)
+    if ip:find("\0", 1, true) then return end
+    local bytes = ffi.new("uint8_t[16]")
+    if ip:find(":", 1, true) then
+        if inet_pton(10, ip, bytes) == 1 then return ffi.string(bytes, 16) end
+    elseif inet_pton(2, ip, bytes) == 1 then
+        return ffi.string(bytes, 4)
+    end
 end
 
--- CIDR 匹配(IPv4):"10.0.0.0/8" 形式
-local function cidr_match(ip, cidr)
-    local net, bits = cidr:match("^(%d+%.%d+%.%d+%.%d+)/(%d+)$")
-    if not net then return false end
-    bits = tonumber(bits)
-    if not bits or bits < 0 or bits > 32 then return false end
-    local i1 = ipv4_to_int(ip)
-    local i2 = ipv4_to_int(net)
-    if not i1 or not i2 then return false end
-    if bits == 0 then return true end
-    local shift = 32 - bits
-    local mask = bit.lshift(1, shift) - 1
-    return bit.band(i1, bit.bnot(mask)) == bit.band(i2, bit.bnot(mask))
+local function parse_ip_entry(value)
+    local address, prefix = value:match("^([^/]+)/(%d+)$")
+    local bytes = parse_ip(address or value)
+    if bytes then
+        local bits = tonumber(prefix) or (#bytes * 8)
+        if bits <= #bytes * 8 then return { bytes = bytes, bits = bits } end
+    elseif not value:find("/", 1, true) then
+        return { regex = value }
+    end
+    return {}
 end
 
--- IP 列表匹配:支持单 IP / 正则 / CIDR 网段("1.2.3.0/24")
+local function prefix_matches(client, network, bits)
+    if not client or #client ~= #network then return false end
+    local full, remaining = math.floor(bits / 8), bits % 8
+    if client:sub(1, full) ~= network:sub(1, full) then return false end
+    return remaining == 0 or bit.rshift(client:byte(full + 1), 8 - remaining) ==
+        bit.rshift(network:byte(full + 1), 8 - remaining)
+end
+
 local function ip_in_list(ip, list)
-    if type(list) ~= "table" or ip == nil or ip == "" then return false end
-    for _, pat in ipairs(list) do
-        if pat ~= "" then
-            if pat:find("/", 1, true) then
-                if cidr_match(ip, pat) then return true end
-            elseif rule_match(ip, pat) then
-                return true
+    if type(list) ~= "table" or #list == 0 or not ip or ip == "" then return false end
+    local client = parse_ip(ip)
+    for _, value in ipairs(list) do
+        if type(value) == "string" and value ~= "" then
+            local entry = cached.ip_entries[value]
+            if not entry then
+                entry = parse_ip_entry(value)
+                cached.ip_entries[value] = entry
             end
+            if entry.bytes and prefix_matches(client, entry.bytes, entry.bits) then return true end
+            if entry.regex and rule_match(ip, entry.regex) then return true end
         end
     end
     return false
@@ -144,9 +175,8 @@ local function block_page(rule_label, ip)
 end
 
 local function block_or_alert(conf, rule, detail)
-    local mode = conf.mode or "block"
-    write_log(rule, detail, mode)
-    if mode == "monitor" then return end
+    write_log(rule, detail, active_mode)
+    if active_mode == "monitor" then return end
     -- 违规升级封禁:拦截/告警模式下,同一 IP 连续命中达阈值即自动临时封禁
     if conf.ip_ban_enable and not violation_counted then
         violation_counted = true
@@ -162,7 +192,7 @@ local function block_or_alert(conf, rule, detail)
             end
         end
     end
-    if mode == "alert" then return end
+    if active_mode == "alert" then return end
     ngx.status = 403
     ngx.header.content_type = "text/html; charset=utf-8"
     local ip = ngx.var.remote_addr or ""
@@ -175,6 +205,15 @@ local function block_or_alert(conf, rule, detail)
         '<p>规则: ' .. (RULE_LABELS[rule] or rule) .. ' | IP: ' .. ip .. ' | ' .. os.date("%Y-%m-%d %H:%M:%S") .. '</p>' ..
         '<p style="margin-top:14px;color:#c0c4cc;font-size:12px">KunPanel WAF</p></div></body></html>')
     return ngx.exit(403)
+end
+
+local function policy_response(rule, detail, status, message)
+    write_log(rule, detail, active_mode)
+    if active_mode ~= "block" then return end
+    ngx.status = status
+    ngx.header.content_type = "text/plain"
+    ngx.say(message)
+    return ngx.exit(status)
 end
 
 -- ============ CC 人机验证模式 ============
@@ -355,11 +394,7 @@ local function url_rate_check(conf)
                 local key = site_scope .. "ur:" .. ip .. ":" .. bucket .. ":" .. prefix
                 local newval = dict:incr(key, 1, 0, window * 3)
                 if newval and newval > (tonumber(rule.limit) or 10) then
-                    write_log("url_rate", prefix .. " " .. newval .. "/" .. window .. "s")
-                    ngx.status = 429
-                    ngx.header.content_type = "text/plain"
-                    ngx.say("429 Too Many Requests")
-                    return ngx.exit(429)
+                    return policy_response("url_rate", prefix .. " " .. newval .. "/" .. window .. "s", 429, "429 Too Many Requests")
                 end
                 break
             end
@@ -382,17 +417,13 @@ local function dirscan_check(conf)
         local cnt_key = base .. ":count"
         local newval = dict:incr(cnt_key, 1, 0, window * 3)
         if newval and newval > threshold then
-            write_log("dirscan", newval .. " uris/" .. window .. "s")
-            if conf.mode ~= "monitor" then
+            if active_mode == "block" then
                 local bd = ngx.shared.kunwaf_ban
                 if bd and conf.ip_ban_enable then
                     bd:set(site_scope .. "b:" .. ip, true, conf.ip_ban_duration or 600)
                 end
-                ngx.status = 403
-                ngx.header.content_type = "text/plain"
-                ngx.say("403 Forbidden (scanning detected)")
-                return ngx.exit(403)
             end
+            return policy_response("dirscan", newval .. " uris/" .. window .. "s", 403, "403 Forbidden (scanning detected)")
         end
     end
 end
@@ -406,11 +437,7 @@ local function method_whitelist_check(conf)
     for _, m in ipairs(wl) do
         if method == m then return end
     end
-    write_log("method_wl", method)
-    ngx.status = 405
-    ngx.header.content_type = "text/plain"
-    ngx.say("405 Method Not Allowed")
-    return ngx.exit(405)
+    return policy_response("method_wl", method, 405, "405 Method Not Allowed")
 end
 
 local function cc_check(conf)
@@ -422,6 +449,11 @@ local function cc_check(conf)
     local bucket = math.floor(ngx.now() / window)
     local key = site_scope .. ip .. "|" .. window .. "|" .. bucket
     local newval = dict:incr(key, 1, 0, window * 3)
+    local exceeded = newval and newval > limit
+    if active_mode ~= "block" then
+        if exceeded then write_log("cc", newval .. "/" .. window .. "s", active_mode) end
+        return
+    end
     local ccmode = conf.cc_mode or "rate"
     if ccmode ~= "rate" then
         -- 人机验证模式(宝塔式):选了模式即启用防护——未验证访客立即出挑战页,
@@ -434,31 +466,19 @@ local function cc_check(conf)
         local method = ngx.req.get_method()
         if method ~= "GET" and method ~= "HEAD" then return end
         if cc_cookie_valid(conf) then
-            if newval and newval > limit then
-                write_log("cc", newval .. "/" .. window .. "s")
-                if conf.mode ~= "alert" then
-                    ngx.status = 403
-                    ngx.header.content_type = "text/plain"
-                    ngx.say("403 Too Many Requests")
-                    return ngx.exit(403)
-                end
+            if exceeded then
+                return policy_response("cc", newval .. "/" .. window .. "s", 403, "403 Too Many Requests")
             end
             return
         end
-        if newval and newval > limit then
+        if exceeded then
             write_log("cc", newval .. "/" .. window .. "s")
         end
-        if conf.mode == "alert" then return end -- 观察模式只记日志不拦截
         return serve_challenge(conf, ccmode)
     end
     -- rate 限流模式:超阈值直接 403(原逻辑)
-    if newval and newval > limit then
-        write_log("cc", newval .. "/" .. window .. "s")
-        if conf.mode == "alert" then return end
-        ngx.status = 403
-        ngx.header.content_type = "text/plain"
-        ngx.say("403 Too Many Requests")
-        return ngx.exit(403)
+    if exceeded then
+        return policy_response("cc", newval .. "/" .. window .. "s", 403, "403 Too Many Requests")
     end
 end
 
@@ -467,27 +487,36 @@ end
 --  导致目录扫描/方法白名单/敏感路径限速三个检查全部从未执行)
 
 -- ============ 主流程 ============
+local site_waf = ngx.var.kunpanel_site_waf or ""
+if site_waf == "0" then return end
 local conf = load_conf()
-if not conf or not conf.enabled then return end
--- cc_mode 可能是空串(Lua 中空串为真值,'' or "rate" 会返回 ''),统一归一
-if not conf.cc_mode or conf.cc_mode == "" then conf.cc_mode = "rate" end
+if not conf then return ngx.exit(503) end
+if not conf.enabled then return end
+if MODE_LABELS[conf.mode] then active_mode = conf.mode end
 
-local mode = conf.mode or "block"
 local ip = ngx.var.remote_addr
 local uri = ngx.var.request_uri
 local ua = ngx.var.http_user_agent or ""
 local host = ngx.var.host
 
 -- Explicit choices are scoped to the selected Nginx virtual server.
-local site_waf = ngx.var.kunpanel_site_waf or ""
-if site_waf == "0" then return end
-local state, site_id, encoded_policy = string.match(site_waf, "^([1i]):([%w_.-]+):([%w+/=]+)$")
+local state, site_id, encoded_policy = string.match(site_waf, "^([1i]):([%w_.-]+):([%w+/=]*)$")
 if (state or site_waf) ~= "1" and type(conf.site_off) == "table" then
     for _, off in ipairs(conf.site_off) do
         if off == host then return end
     end
 end
-if encoded_policy then
+if site_id then
+    site_scope = "site:" .. site_id .. ":"
+    cc_cookie_name = "kun_cc_" .. ngx.md5(site_id)
+else
+    -- Older vhosts may not have a site ID. Use the selected server and its
+    -- listening port so unrelated sites do not share their limits or bans.
+    local vhost = ngx.md5((ngx.var.server_name or "") .. ":" .. (ngx.var.server_port or ""))
+    site_scope = "vhost:" .. vhost .. ":"
+    cc_cookie_name = "kun_cc_" .. vhost
+end
+if encoded_policy and encoded_policy ~= "" then
     local encoded = ngx.decode_base64(encoded_policy)
     local policy = encoded and json.decode(encoded)
     if type(policy) == "table" then
@@ -495,12 +524,10 @@ if encoded_policy then
             setmetatable(policy.rule_groups, { __index = conf.rule_groups })
         end
         conf = setmetatable(policy, { __index = conf })
-        site_scope = "site:" .. site_id .. ":"
-        cc_cookie_name = "kun_cc_" .. ngx.md5(site_id)
-        if conf.cc_mode ~= "rate" and #(conf.cc_secret or "") < 32 then
-            policy.cc_mode = "rate"
-        end
     end
+end
+if conf.cc_mode ~= "rate" and (type(conf.cc_secret) ~= "string" or #conf.cc_secret < 32) then
+    conf = setmetatable({ cc_mode = "rate" }, { __index = conf })
 end
 
 -- 蜜罐诱捕:访问假后台/敏感伪装路径的 IP 立即长期封禁(默认 24h)
@@ -508,13 +535,12 @@ end
 if conf.honeypot_enable and type(conf.honeypot_paths) == "table" then
     for _, hp in ipairs(conf.honeypot_paths) do
         if hp ~= "" and string.sub(uri, 1, #hp) == hp then
-            local hb = ngx.shared.kunwaf_ban
-            if hb then hb:set(site_scope .. "b:" .. ip, true, 86400) end
-            write_log("honeypot", uri)
-            ngx.status = 404
-            ngx.header.content_type = "text/html; charset=utf-8"
-            ngx.say('<!DOCTYPE html><html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1><hr>nginx</center></body></html>')
-            return ngx.exit(404)
+            if active_mode == "block" then
+                local hb = ngx.shared.kunwaf_ban
+                if hb then hb:set(site_scope .. "b:" .. ip, true, 86400) end
+            end
+            policy_response("honeypot", uri, 404, "404 Not Found")
+            break
         end
     end
 end
@@ -546,9 +572,8 @@ local auto_black = conf.auto_black_list
 if type(auto_black) == "table" then
     for _, ab in ipairs(auto_black) do
         if ab == ip then
-            write_log("ip_ban", "auto blacklist")
-            ngx.status = 403; ngx.header.content_type = "text/plain"; ngx.say("403 Forbidden")
-            return ngx.exit(403)
+            policy_response("ip_ban", "auto blacklist", 403, "403 Forbidden")
+            break
         end
     end
 end
@@ -610,46 +635,35 @@ if conf.spider_white_enable and in_list(ua, conf.spider_white) then
 end
 
 -- 验证码模式:处理挑战表单回跳(答对颁发 Cookie)
-if conf.cc_enable and (conf.cc_mode or "rate") == "captcha" and ngx.var.arg___kcc_ans then
+if active_mode == "block" and conf.cc_enable and conf.cc_mode == "captcha" and ngx.var.arg___kcc_ans then
     cc_captcha_verify(conf)
 end
 
 -- IP 临时封禁检查(alert 模式下积累的封禁)
 local banDict = ngx.shared.kunwaf_ban
 if banDict and banDict:get(site_scope .. "b:" .. ip) then
-    write_log("ip_ban", "banned ip request")
-    ngx.status = 403
-    ngx.header.content_type = "text/plain"
-    ngx.say("403 Forbidden (banned)")
-    return ngx.exit(403)
+    write_log("ip_ban", "banned ip request", active_mode == "monitor" and "monitor" or "block")
+    if active_mode ~= "monitor" then return ngx.exit(403) end
 end
 
 -- IP 黑名单
 if ip_in_list(ip, conf.ip_black) then
-    write_log("ip_black", ip)
-    ngx.status = 403; ngx.header.content_type = "text/plain"; ngx.say("403 Forbidden")
-    return ngx.exit(403)
+    policy_response("ip_black", ip, 403, "403 Forbidden")
 end
 
 -- UA 黑名单
 if in_list(ua, conf.ua_black) then
-    write_log("ua_black", ua)
-    ngx.status = 403; ngx.header.content_type = "text/plain"; ngx.say("403 Forbidden")
-    return ngx.exit(403)
+    policy_response("ua_black", ua, 403, "403 Forbidden")
 end
 
 -- 空 UA 拦截(常见脚本工具特征;正规浏览器必有 UA)
 if conf.empty_ua_block and (ua == "" or ua == nil) then
-    write_log("empty_ua", "-")
-    ngx.status = 403; ngx.header.content_type = "text/plain"; ngx.say("403 Forbidden (empty UA)")
-    return ngx.exit(403)
+    policy_response("empty_ua", "-", 403, "403 Forbidden (empty UA)")
 end
 
 -- HTTP/1.0 拦截(大量扫描器/攻击工具使用 HTTP/1.0 规避日志与特征)
 if conf.http10_block and ngx.var.server_protocol == "HTTP/1.0" then
-    write_log("http10", ngx.var.server_protocol)
-    ngx.status = 405; ngx.header.content_type = "text/plain"; ngx.say("405 HTTP/1.0 Not Allowed")
-    return ngx.exit(405)
+    policy_response("http10", ngx.var.server_protocol, 405, "405 HTTP/1.0 Not Allowed")
 end
 
 -- 危险 HTTP 方法拦截(TRACE/TRACK/CONNECT 等)
@@ -657,11 +671,8 @@ if conf.method_block_enable and type(conf.method_block_list) == "table" then
     local method = ngx.req.get_method()
     for _, bm in ipairs(conf.method_block_list) do
         if method == bm then
-            write_log("method", method)
-            ngx.status = 405
-            ngx.header.content_type = "text/plain"
-            ngx.say("405 Method Not Allowed")
-            return ngx.exit(405)
+            policy_response("method", method, 405, "405 Method Not Allowed")
+            break
         end
     end
 end
@@ -680,14 +691,26 @@ method_whitelist_check(conf)
 
 -- 规则扫描
 local targets = {}
+local seen_targets = {}
+local function add_unique(value)
+    if value ~= "" and not seen_targets[value] then
+        targets[#targets + 1] = value
+        seen_targets[value] = true
+    end
+end
+
 local function add_target(raw)
     if not raw or raw == "" then return end
-    targets[#targets + 1] = raw
-    local ok, decoded = pcall(ngx.unescape_uri, raw)
-    if ok and decoded and decoded ~= raw then
-        targets[#targets + 1] = decoded
-        local spaced = decoded:gsub("%+", " ")
-        if spaced ~= decoded then targets[#targets + 1] = spaced end
+    add_unique(raw)
+    -- Valid percent-encoded text can contain a literal percent. Inspect
+    -- bounded decoded variants with the usual rules.
+    local current = raw
+    for _ = 1, 2 do
+        local decoded = ngx.unescape_uri(current)
+        if decoded == current then break end
+        add_unique(decoded)
+        add_unique((decoded:gsub("%+", " ")))
+        current = decoded
     end
 end
 add_target(uri)
@@ -695,36 +718,42 @@ add_target(ngx.var.args or "")
 add_target(ua)
 add_target(ngx.var.http_referer or "")
 
--- ===== 编码攻击检测:NULL 字节/双重编码/Unicode 混淆/超长编码 =====
--- 检测目标:URI 与参数(最常被攻击的位置)
+-- Reject NUL bytes in URI forms. Percent encoding alone is valid input.
 local raw_uri = ngx.var.request_uri or ""
-if raw_uri:find("%00", 1, true) or raw_uri:find("\x00", 1, true) then
-    write_log("encoding", "null byte in URI")
-    block_or_alert(conf, "encoding", "NULL byte: " .. string.sub(raw_uri, 1, 200))
-elseif raw_uri:find("%25", 1, true) then
-    write_log("encoding", "double encoding in URI")
-    block_or_alert(conf, "encoding", "double-encode: " .. string.sub(raw_uri, 1, 200))
+local uri_decoded = ngx.unescape_uri(raw_uri)
+if raw_uri:find("\x00", 1, true) or uri_decoded:find("\x00", 1, true) then
+    block_or_alert(conf, "encoding", "null byte in URI")
 end
 
-local method = ngx.req.get_method()
-if method == "POST" or method == "PUT" then
-    pcall(function()
-        ngx.req.read_body()
-        local body = ngx.req.get_body_data()
-        if body and #body <= BODY_MAX then
-            -- 危险上传文件名拦截:.php/.phtml/.php5/.jsp/.asp/.aspx/.exe 等
-            -- (在 multipart Content-Disposition filename= 字段中检测)
-            if conf.upload_enabled ~= false then
-                for fn in string.gmatch(body, 'filename%s*=%s*"([^"]*)"') do
-                    local ext = string.match(string.lower(fn), "%.([%a%d]+)$")
-                    if ext and DangerousUploadExt[ext] then
-                        block_or_alert(conf, "upload_block", "filename: " .. string.sub(fn, 1, 200))
-                    end
-                end
+local function read_request_body()
+    ngx.req.read_body()
+    local data = ngx.req.get_body_data()
+    if data then return data:sub(1, BODY_MAX) end
+    local path = ngx.req.get_body_file()
+    if not path then return end
+    local file, err = io.open(path, "rb")
+    if not file then return nil, err end
+    local body, read_err = file:read(BODY_MAX)
+    file:close()
+    return body, read_err
+end
+
+local body, body_err = read_request_body()
+if body_err then
+    ngx.log(ngx.ERR, "KunPanel WAF could not inspect request body: ", body_err)
+    return ngx.exit(503)
+end
+if body and body ~= "" then
+    local content_type = string.lower(ngx.var.content_type or "")
+    if conf.upload_enabled ~= false and content_type:find("^multipart/form%-data") then
+        for fn in string.gmatch(body, 'filename%s*=%s*"([^"]*)"') do
+            local ext = string.match(string.lower(fn), "%.([%a%d]+)$")
+            if ext and DangerousUploadExt[ext] then
+                block_or_alert(conf, "upload_block", "filename: " .. string.sub(fn, 1, 200))
             end
-            targets[#targets + 1] = body
         end
-    end)
+    end
+    add_unique(body)
 end
 
 local rg = conf.rule_groups or {}

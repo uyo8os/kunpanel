@@ -205,6 +205,10 @@ func patchSiteBlock(active, before, after string, live, prior, updated siteBlock
 		}
 		log := key.name == "access_log" || key.name == "error_log"
 		matches := slices.Equal(got, was) || key.name == "server_name" && len(got) == 1 && len(was) == 1 && siteServerName(got[0]) == siteServerName(was[0])
+		if key == siteWAFState && len(got) == 1 && got[0] == "1" && len(was) == 1 &&
+			strings.HasPrefix(was[0], "1:") && strings.HasSuffix(was[0], ":") {
+			matches = true // Explicitly enabled vhosts from before site IDs.
+		}
 		if log && !matches {
 			continue // preserve the site's explicit logging choices
 		}

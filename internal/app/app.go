@@ -123,10 +123,9 @@ func Run(o Options) error {
 
 	srv := server.New(server.Options{Version: o.Version, WebFS: webSub})
 
-	// WAF 每日威胁摘要:每 24 小时汇总拦截数据写入消息中心
+	// WAF 每日巡检和威胁摘要
 	go func() {
 		defer recoverPanic("waf-digest")
-		time.Sleep(6 * time.Hour)
 		t := time.NewTicker(24 * time.Hour)
 		defer t.Stop()
 		for {
@@ -134,6 +133,11 @@ func Run(o Options) error {
 			case <-stop:
 				return
 			case <-t.C:
+				if plugins.WafActive() && plugins.GetWafSettings().AutoBanEnable {
+					if _, _, err := plugins.RunWafAutoBan(0); err != nil {
+						log.Printf("[WAF 自动封禁] %v", err)
+					}
+				}
 				d := plugins.WafDailyDigest()
 				if d.Total > 0 {
 					notifyx.Add("waf", fmt.Sprintf("WAF 昨日拦截 %d 次攻击", d.Total),

@@ -70,7 +70,7 @@ load_module waf/ngx_http_headers_more_filter_module.so;
 # End KunPanel native WAF
 `, 0o644)
 	write(nativenginx.Binary(), `#!/bin/sh
-if [ "$REJECT_SITE_WAF" = "1" ] && grep -Fq 'set $kunpanel_site_waf 1;' "$TEST_SITE_CONF"; then
+if [ "$REJECT_SITE_WAF" = "1" ] && grep -Fq 'set $kunpanel_site_waf "1:site_a:";' "$TEST_SITE_CONF"; then
   echo 'rejected WAF change'
   exit 1
 fi
@@ -85,7 +85,8 @@ exit 0
 		t.Fatal(err)
 	}
 	aPath := filepath.Join(confDir(), "site_a.conf")
-	write(aPath, candidate+"# custom site notes\n", 0o644)
+	oldConfig := strings.ReplaceAll(candidate, "    set $kunpanel_site_waf \"i:site_a:\";\n", "")
+	write(aPath, oldConfig+"# custom site notes\n", 0o644)
 	t.Setenv("TEST_SITE_CONF", aPath)
 	bPath := filepath.Join(confDir(), "site_b.conf")
 	write(bPath, "# separate website\n", 0o644)
@@ -107,7 +108,7 @@ exit 0
 		t.Fatal(err)
 	}
 	inherited, err := os.ReadFile(aPath)
-	if err != nil || strings.Contains(string(inherited), nativenginx.SiteWAFVariable) ||
+	if err != nil || strings.Count(string(inherited), `set $kunpanel_site_waf "i:site_a:";`) != 2 ||
 		strings.Count(string(inherited), "access_by_lua_file") != 2 || !strings.Contains(string(inherited), "# custom site notes") {
 		t.Fatalf("resetting overrides changed inherited hooks or custom config: %v\n%s", err, inherited)
 	}
