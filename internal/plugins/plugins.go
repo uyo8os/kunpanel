@@ -3,6 +3,7 @@
 package plugins
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"embed"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -175,6 +177,10 @@ type WafSettings struct {
 	UrlWhite       []string        `json:"url_white"`
 	UaBlack        []string        `json:"ua_black"`
 	RuleGroups     map[string]bool `json:"rule_groups"`
+	TrustedProxies []string        `json:"trusted_proxies"`
+	RealIPHeader   string          `json:"real_ip_header"`
+	BodyLimitMB    int             `json:"body_limit_mb"`
+	BlockOverLimit bool            `json:"block_over_limit"`
 	// 蜘蛛白名单:启用的搜索引擎爬虫完全跳过检测(CC 验证也不会拦)
 	SpiderWhiteEnable bool     `json:"spider_white_enable"`
 	SpiderWhite       []string `json:"spider_white"`
@@ -318,11 +324,12 @@ func defaultRules() map[string][]string {
 func defaultWafConfig() *wafConfigFile {
 	return &wafConfigFile{
 		WafSettings: WafSettings{
-			Enabled:    true,
-			Mode:       "block",
-			CcEnable:   true,
-			CcLimit:    120,
-			CcInterval: 10,
+			Enabled:     true,
+			Mode:        "block",
+			CcEnable:    true,
+			CcLimit:     120,
+			CcInterval:  10,
+			BodyLimitMB: 1,
 			// 蜘蛛白名单默认关闭:伪造 Googlebot UA 可豁免 CC;确需开启请在
 			// 设置里同时打开「反向 DNS 验证」(规则扫描与封禁不受白名单豁免)
 			SpiderWhiteEnable: false,
@@ -451,6 +458,9 @@ func saveWafConfig(c *wafConfigFile) error {
 	if c.IpWhite == nil {
 		c.IpWhite = []string{}
 	}
+	if c.TrustedProxies == nil {
+		c.TrustedProxies = []string{}
+	}
 	if c.IpBlack == nil {
 		c.IpBlack = []string{}
 	}
@@ -548,6 +558,7 @@ func ensureWafCCSecret(settings *WafSettings) error {
 func SaveWafSettings(s WafSettings) error {
 	wafSettingsMu.Lock()
 	defer wafSettingsMu.Unlock()
+	c := loadWafConfig()
 	if s.CcLimit < 5 || s.CcLimit > 100000 {
 		return fmt.Errorf("CC 阈值应在 5-100000 之间")
 	}
@@ -563,7 +574,17 @@ func SaveWafSettings(s WafSettings) error {
 	if s.CcClearTTL <= 0 || s.CcClearTTL > 86400 {
 		s.CcClearTTL = 3600
 	}
+	s.CcSecret = c.CcSecret
 	if err := ensureWafCCSecret(&s); err != nil {
+		return err
+	}
+	if s.BodyLimitMB == 0 {
+		s.BodyLimitMB = 1
+	}
+	if s.BodyLimitMB < 1 || s.BodyLimitMB > 16 {
+		return fmt.Errorf("请求体检测上限应在 1 到 16 MiB 之间")
+	}
+	if err := normalizeWafTrustedProxies(&s); err != nil {
 		return err
 	}
 	clean := func(list []string, max int) ([]string, error) {
@@ -697,7 +718,6 @@ func SaveWafSettings(s WafSettings) error {
 	if s.Mode != "block" && s.Mode != "alert" && s.Mode != "monitor" {
 		s.Mode = "block"
 	}
-	c := loadWafConfig()
 	s.AutoBlackList = c.AutoBlackList
 	c.WafSettings = s
 	if c.RuleGroups == nil {
@@ -708,6 +728,38 @@ func SaveWafSettings(s WafSettings) error {
 	}
 	// Apache(ModSecurity)防护已启用时,同步最新规则
 	ApplyApacheWafRules()
+	return nil
+}
+
+func normalizeWafTrustedProxies(s *WafSettings) error {
+	switch s.RealIPHeader {
+	case "", "X-Forwarded-For", "CF-Connecting-IP", "X-Real-IP":
+	default:
+		return fmt.Errorf("不支持的访客 IP 请求头")
+	}
+	if len(s.TrustedProxies) > 500 {
+		return fmt.Errorf("可信代理最多 500 条")
+	}
+	proxies := make([]string, 0, len(s.TrustedProxies))
+	for _, entry := range s.TrustedProxies {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(entry); err == nil && addr.Zone() == "" && !addr.IsUnspecified() {
+			proxies = append(proxies, addr.Unmap().String())
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(entry); err == nil && prefix.Bits() > 0 && !prefix.Addr().Is4In6() {
+			proxies = append(proxies, prefix.Masked().String())
+			continue
+		}
+		return fmt.Errorf("无效的可信代理地址或网段 %q", entry)
+	}
+	if s.RealIPHeader != "" && len(proxies) == 0 {
+		return fmt.Errorf("启用访客 IP 请求头前，请至少填写一个可信代理地址或网段")
+	}
+	s.TrustedProxies = proxies
 	return nil
 }
 
@@ -827,16 +879,18 @@ func copyAsset(name, dst string) error {
 
 // WafLogEntry 一条拦截记录(与 waf.lua 输出的 JSON 字段对应)
 type WafLogEntry struct {
-	Time   string `json:"time"`
-	IP     string `json:"ip"`
-	Host   string `json:"host"`
-	Method string `json:"method"`
-	URI    string `json:"uri"`
-	UA     string `json:"ua"`
-	Rule   string `json:"rule"`
-	Label  string `json:"label"`
-	Detail string `json:"detail"`
-	Action string `json:"action,omitempty"`
+	Time      string `json:"time"`
+	IP        string `json:"ip"`
+	Host      string `json:"host"`
+	Method    string `json:"method"`
+	URI       string `json:"uri"`
+	UA        string `json:"ua"`
+	Rule      string `json:"rule"`
+	Label     string `json:"label"`
+	Detail    string `json:"detail"`
+	Action    string `json:"action,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+	Redacted  bool   `json:"redacted,omitempty"`
 }
 
 // WafLogs 读取最近 n 条拦截日志(倒序)
@@ -844,12 +898,21 @@ func WafLogs(n int) ([]WafLogEntry, error) {
 	if n <= 0 || n > 5000 {
 		n = 200
 	}
-	lines := tailLines(wafLogPath(), n*2)
 	out := make([]WafLogEntry, 0, n)
-	for i := len(lines) - 1; i >= 0 && len(out) < n; i-- {
-		var e WafLogEntry
-		if json.Unmarshal([]byte(lines[i]), &e) == nil && e.Rule != "" {
-			out = append(out, e)
+	for _, path := range []string{wafLogPath(), wafLogPath() + ".old"} {
+		if len(out) == n {
+			break
+		}
+		lines := tailLines(path, (n-len(out))*2)
+		for i := len(lines) - 1; i >= 0 && len(out) < n; i-- {
+			var e WafLogEntry
+			if json.Unmarshal([]byte(lines[i]), &e) == nil && e.Rule != "" {
+				if !e.Redacted {
+					e.URI, _, _ = strings.Cut(e.URI, "?")
+					e.UA, e.Detail = "", ""
+				}
+				out = append(out, e)
+			}
 		}
 	}
 	return out, nil
@@ -868,7 +931,6 @@ func ClearWafLogs() error {
 
 // WafStats 拦截统计:总量 / 今日 / 规则 Top / IP Top / 近 24 小时分布
 func WafStats() map[string]any {
-	entries := readAllLogs()
 	type kv struct {
 		K string `json:"k"`
 		V int    `json:"v"`
@@ -878,21 +940,25 @@ func WafStats() map[string]any {
 	total, today := 0, 0
 	now := time.Now()
 	todayStr := now.Format("2006-01-02")
-	hourAgo24 := now.Add(-23 * time.Hour)
-	for _, e := range entries {
+	hourAgo24 := now.Add(-24 * time.Hour)
+	_ = walkWafLogs(func(e WafLogEntry) {
+		if !e.blocked() {
+			return
+		}
 		total++
-		if strings.HasPrefix(e.Time, todayStr) {
+		t := wafLogTime(e.Time)
+		if t.In(time.Local).Format("2006-01-02") == todayStr {
 			today++
 		}
 		byRule[e.Label]++
 		byIP[e.IP]++
-		if t, err := time.ParseInLocation("2006-01-02 15:04:05", e.Time, time.Local); err == nil && t.After(hourAgo24) {
+		if t.After(hourAgo24) && !t.After(now) {
 			idx := 23 - int(now.Sub(t)/time.Hour)
 			if idx >= 0 && idx < 24 {
 				hours[idx]++
 			}
 		}
-	}
+	})
 	topN := func(m map[string]int, n int) []kv {
 		var l []kv
 		for k, v := range m {
@@ -913,18 +979,55 @@ func WafStats() map[string]any {
 	}
 }
 
-func readAllLogs() []WafLogEntry {
-	var lines []string
-	lines = append(lines, tailLines(wafLogPath()+".old", 1<<20)...)
-	lines = append(lines, tailLines(wafLogPath(), 1<<20)...)
-	var out []WafLogEntry
-	for _, l := range lines {
-		var e WafLogEntry
-		if json.Unmarshal([]byte(l), &e) == nil && e.Rule != "" {
-			out = append(out, e)
+func (e WafLogEntry) blocked() bool {
+	return e.Rule != "rule_error" && (e.Action == "" || e.Action == "block")
+}
+
+func wafLogTime(value string) time.Time {
+	if t, err := time.Parse(time.RFC3339, value); err == nil {
+		return t
+	}
+	t, _ := time.ParseInLocation("2006-01-02 15:04:05", value, time.Local)
+	return t
+}
+
+// Scan snapshots of both generations without loading log files into memory.
+func walkWafLogs(visit func(WafLogEntry)) error {
+	activePath := wafLogPath()
+	var activeInfo os.FileInfo
+	for i, path := range []string{activePath, activePath + ".old"} {
+		file, err := openWafLog(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		info, err := file.Stat()
+		if err != nil {
+			file.Close()
+			return err
+		}
+		if i == 0 {
+			activeInfo = info
+		} else if activeInfo != nil && os.SameFile(activeInfo, info) {
+			file.Close()
+			continue
+		}
+		scan := bufio.NewScanner(io.LimitReader(file, info.Size()))
+		scan.Buffer(make([]byte, 16<<10), 256<<10)
+		for scan.Scan() {
+			var e WafLogEntry
+			if json.Unmarshal(scan.Bytes(), &e) == nil && e.Rule != "" {
+				visit(e)
+			}
+		}
+		file.Close()
+		if err := scan.Err(); err != nil {
+			return err
 		}
 	}
-	return out
+	return nil
 }
 
 // tailLines 读文件最后 maxLines 行。只从文件尾部读估算字节量(单行按 600B 上限
@@ -998,7 +1101,10 @@ func RunWafAutoBan(threshold int) (added, list []string, err error) {
 	if !conf.AutoBanEnable {
 		return nil, nil, fmt.Errorf("自动封禁未启用")
 	}
-	added, conf.AutoBlackList = scanWafAutoBan(conf.AutoBanThreshold, conf.AutoBlackList)
+	added, conf.AutoBlackList, err = scanWafAutoBan(conf.AutoBanThreshold, conf.AutoBlackList)
+	if err != nil {
+		return nil, nil, err
+	}
 	if err := saveWafConfig(conf); err != nil {
 		return nil, nil, err
 	}
@@ -1013,7 +1119,7 @@ func ClearWafAutoBan() error {
 	return saveWafConfig(conf)
 }
 
-func scanWafAutoBan(threshold int, list []string) ([]string, []string) {
+func scanWafAutoBan(threshold int, list []string) ([]string, []string, error) {
 	if threshold <= 0 {
 		threshold = 50
 	}
@@ -1028,25 +1134,32 @@ func scanWafAutoBan(threshold int, list []string) ([]string, []string) {
 		}
 		return false
 	}
-	entries, err := WafLogs(2000)
-	if err != nil {
-		return nil, list
-	}
-	cut := time.Now().Add(-24 * time.Hour)
+	now := time.Now()
+	cut := now.Add(-24 * time.Hour)
 	ipCnt := map[string]int{}
-	for _, e := range entries {
-		if e.Action == "monitor" || e.Rule == "rule_error" {
-			continue
+	seen := map[string]bool{}
+	err := walkWafLogs(func(e WafLogEntry) {
+		if (!e.blocked() && e.Action != "alert") || e.Rule == "ip_ban" || e.Rule == "body_limit" {
+			return
 		}
-		t, e2 := time.ParseInLocation("2006-01-02 15:04:05", e.Time, time.Local)
-		if e2 != nil || t.Before(cut) {
-			continue
+		t := wafLogTime(e.Time)
+		if t.Before(cut) || t.After(now) {
+			return
 		}
 		// 排除内网/环回地址:docker 网关、健康检查等内部流量不可自动拉黑(防误伤)
 		if ip := net.ParseIP(e.IP); e.IP == "" || ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
-			continue
+			return
+		}
+		if e.RequestID != "" {
+			if seen[e.RequestID] {
+				return
+			}
+			seen[e.RequestID] = true
 		}
 		ipCnt[e.IP]++
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取 WAF 巡检日志失败: %w", err)
 	}
 	type pair struct {
 		ip string
@@ -1058,7 +1171,12 @@ func scanWafAutoBan(threshold int, list []string) ([]string, []string) {
 			cands = append(cands, pair{ip, n})
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].n > cands[j].n })
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].n == cands[j].n {
+			return cands[i].ip < cands[j].ip
+		}
+		return cands[i].n > cands[j].n
+	})
 	var added []string
 	for _, c := range cands {
 		if len(list) >= 500 {
@@ -1067,7 +1185,7 @@ func scanWafAutoBan(threshold int, list []string) ([]string, []string) {
 		list = append(list, c.ip)
 		added = append(added, c.ip)
 	}
-	return added, list
+	return added, list, nil
 }
 
 // WafDigest 24 小时威胁摘要(供消息中心每日推送)
@@ -1082,16 +1200,13 @@ type WafDigest struct {
 // WafDailyDigest 汇总最近 24 小时的拦截记录
 func WafDailyDigest() WafDigest {
 	d := WafDigest{ByRule: map[string]int{}, Sites: map[string]int{}}
-	entries, err := WafLogs(2000)
-	if err != nil {
-		return d
-	}
-	cut := time.Now().Add(-24 * time.Hour)
+	now := time.Now()
+	cut := now.Add(-24 * time.Hour)
 	ipCnt := map[string]int{}
-	for _, e := range entries {
-		t, e2 := time.Parse("2006-01-02 15:04:05", e.Time)
-		if e2 != nil || t.Before(cut) {
-			continue
+	_ = walkWafLogs(func(e WafLogEntry) {
+		t := wafLogTime(e.Time)
+		if !e.blocked() || t.Before(cut) || t.After(now) {
+			return
 		}
 		d.Total++
 		d.ByRule[e.Rule]++
@@ -1099,7 +1214,7 @@ func WafDailyDigest() WafDigest {
 			d.Sites[e.Host]++
 		}
 		ipCnt[e.IP]++
-	}
+	})
 	for ip, n := range ipCnt {
 		if n > d.TopIPCnt {
 			d.TopIP, d.TopIPCnt = ip, n

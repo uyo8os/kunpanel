@@ -3,18 +3,20 @@
 -- 功能: CC 防护(限流/5秒跳转/JS无感/点击/验证码) / IP黑白名单 / URL白名单 / UA黑名单 / 规则组独立开关 / IP临时封禁
 local json = require "cjson.safe"
 local ffi = require "ffi"
-local inet_pton = package.loaded["kunpanel.waf.inet_pton"]
-if not inet_pton then
+if not package.loaded["kunpanel.waf.ip_ffi"] then
     ffi.cdef "int inet_pton(int af, const char *src, void *dst);"
-    inet_pton = ffi.C.inet_pton
-    package.loaded["kunpanel.waf.inet_pton"] = inet_pton
+    ffi.cdef "const char *inet_ntop(int af, const void *src, char *dst, unsigned int size);"
+    package.loaded["kunpanel.waf.ip_ffi"] = true
 end
+local inet_pton, inet_ntop = ffi.C.inet_pton, ffi.C.inet_ntop
 
 local CONF_PATH = "/usr/local/kunwaf/config.json"
 local LOG_DIR   = "/usr/local/kunwaf/logs"
 local LOG_PATH  = LOG_DIR .. "/waf.log"
 local LOG_MAX   = 5 * 1024 * 1024
-local BODY_MAX  = 1024 * 1024
+local ip = ngx.var.remote_addr
+local uri = ngx.var.request_uri
+local request_path = ngx.var.uri
 
 -- 危险上传扩展名集合(必须在请求处理前初始化:此前在 POST/PUT 检测之后才赋值,
 -- 每 worker 首个上传请求对 nil 取值,错误被 pcall 吞掉,检测整体跳过)
@@ -35,6 +37,7 @@ local RULE_LABELS = {
     empty_ua = "空 UA 拦截", http10 = "HTTP/1.0 拦截", slider = "滑块验证",
     smuggle = "请求走私", honeypot = "蜜罐诱捕", webshell = "Webshell 木马",
     encoding = "编码攻击", upload_block = "危险上传",
+    url_rate = "路径限速", dirscan = "目录扫描", body_limit = "请求体检测上限",
 }
 
 local MODE_LABELS = { block = "拦截", alert = "告警", monitor = "监控" }
@@ -78,10 +81,10 @@ local function write_log(rule, detail, action)
     pcall(function()
         rotate_if_needed()
         local entry = json.encode({
-            time = os.date("%Y-%m-%d %H:%M:%S"),
-            ip = ngx.var.remote_addr, host = ngx.var.host,
-            method = ngx.req.get_method(), uri = ngx.var.request_uri,
-            ua = ngx.var.http_user_agent or "",
+            time = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+            ip = ip, host = ngx.var.host,
+            method = ngx.req.get_method(), uri = string.sub((uri:match("^[^?]*") or ""), 1, 512),
+            request_id = ngx.var.request_id, redacted = true,
             rule = rule, label = RULE_LABELS[rule] or rule,
             detail = detail or "", action = action or "block",
             mode = MODE_LABELS[active_mode],
@@ -142,6 +145,55 @@ local function prefix_matches(client, network, bits)
         bit.rshift(network:byte(full + 1), 8 - remaining)
 end
 
+local proxy_headers = {
+    ["X-Forwarded-For"] = "http_x_forwarded_for",
+    ["CF-Connecting-IP"] = "http_cf_connecting_ip",
+    ["X-Real-IP"] = "http_x_real_ip",
+}
+
+local function client_ip(conf)
+    local header = proxy_headers[conf.real_ip_header]
+    local proxies = conf.trusted_proxies
+    if not header or type(proxies) ~= "table" or #proxies == 0 then return ip end
+    -- Honor an existing Nginx real-ip configuration.
+    local peer = ngx.var.realip_remote_addr
+    if peer and peer ~= ip then return ip end
+    local function trusted(address)
+        for _, value in ipairs(proxies) do
+            local entry = cached.ip_entries[value]
+            if not entry then
+                entry = parse_ip_entry(value)
+                cached.ip_entries[value] = entry
+            end
+            if entry.bytes and entry.bits > 0 and prefix_matches(address, entry.bytes, entry.bits) then
+                return true
+            end
+        end
+        return false
+    end
+    if not trusted(parse_ip(ip)) then return ip end
+    local raw = ngx.var[header]
+    if not raw or raw == "" or #raw > 4096 then return ip end
+    local chain = {}
+    for value in (raw .. ","):gmatch("([^,]*),") do
+        local address = parse_ip((value:match("^%s*(.-)%s*$")))
+        if not address or #chain >= 32 then return ip end
+        chain[#chain + 1] = address
+    end
+    if header ~= "http_x_forwarded_for" and #chain ~= 1 then return ip end
+    for i = #chain, 1, -1 do
+        local address = chain[i]
+        if not trusted(address) or header ~= "http_x_forwarded_for" then
+            local out = ffi.new("char[46]")
+            if inet_ntop(#address == 4 and 2 or 10, address, out, 46) ~= nil then
+                return ffi.string(out)
+            end
+            return ip
+        end
+    end
+    return ip
+end
+
 local function ip_in_list(ip, list)
     if type(list) ~= "table" or #list == 0 or not ip or ip == "" then return false end
     local client = parse_ip(ip)
@@ -182,20 +234,18 @@ local function block_or_alert(conf, rule, detail)
         violation_counted = true
         local vdict = ngx.shared.kunwaf_viol
         if vdict then
-            local vkey = site_scope .. "v:" .. (ngx.var.remote_addr or "")
+            local vkey = site_scope .. "v:" .. ip
             local newval = vdict:incr(vkey, 1, 0, 3600)
             if newval and newval >= (conf.ip_ban_threshold or 10) then
                 local banDict2 = ngx.shared.kunwaf_ban
-                if banDict2 then banDict2:set(site_scope .. "b:" .. (ngx.var.remote_addr or ""), true, conf.ip_ban_duration or 600) end
+                if banDict2 then banDict2:set(site_scope .. "b:" .. ip, true, conf.ip_ban_duration or 600) end
                 vdict:delete(vkey)
-                write_log("ip_ban", "auto ban after " .. tostring(newval) .. " violations")
             end
         end
     end
     if active_mode == "alert" then return end
     ngx.status = 403
     ngx.header.content_type = "text/html; charset=utf-8"
-    local ip = ngx.var.remote_addr or ""
     ngx.say('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>请求被拦截</title>' ..
         '<style>body{font-family:-apple-system,"PingFang SC",sans-serif;background:#f2f4f7;display:flex;align-items:center;justify-content:center;height:96vh;margin:0}' ..
         '.card{background:#fff;border-radius:16px;padding:52px 64px;text-align:center;box-shadow:0 12px 40px rgba(0,60,160,.10);max-width:92vw}' ..
@@ -219,10 +269,6 @@ end
 -- ============ CC 人机验证模式 ============
 -- cc_mode: rate(默认限流403) / jump(5秒跳转) / js(JS无感) / click(点击) / captcha(算术验证码)
 -- 超限后: rate 直接 403;其余模式发挑战页,验证通过颁发 HMAC 防伪 Cookie 放行一段时间
--- 注意:本区块函数需引用 ip/uri,必须在此处声明局部变量(定义点之后才成为 upvalue)
-local ip = ngx.var.remote_addr
-local uri = ngx.var.request_uri
-
 local function to_hex(s)
     return (string.gsub(s, ".", function(ch)
         return string.format("%02x", string.byte(ch))
@@ -230,7 +276,7 @@ local function to_hex(s)
 end
 
 local function cc_hmac(conf, data)
-    return to_hex(ngx.hmac_sha1(conf.cc_secret or "", site_scope .. data))
+    return to_hex(ngx.hmac_sha1(conf.cc_secret or "", site_scope .. conf.cc_mode .. "|" .. data))
 end
 
 -- 校验放行 Cookie:kun_cc=<hmac(ip|issue)>.<issue>
@@ -270,7 +316,6 @@ end
 local function serve_challenge(conf, kind)
     local issue = tostring(math.floor(ngx.now()))
     local inner, script = "", ""
-    local host_uri = string.match(uri, "^([^?]*)") or "/"
 
     if kind == "captcha" then
         -- 算术验证码:答案 HMAC 绑定 IP,不可伪造
@@ -280,7 +325,7 @@ local function serve_challenge(conf, kind)
         local payload = issue .. "|" .. a .. "|" .. b
         local tok = ngx.encode_base64(payload) .. "." .. cc_hmac(conf, payload .. "|" .. ip)
         inner = '<h1>访问验证</h1><p>检测到异常请求频率,请输入算式结果继续访问</p><div class="q">' .. a .. ' + ' .. b .. ' = ?</div>' ..
-            '<form method="GET" action="' .. host_uri .. '"><input type="hidden" name="__kcc_tok" value="' .. tok .. '">' ..
+            '<form method="GET"><input type="hidden" name="__kcc_tok" value="' .. tok .. '">' ..
             '<input class="inp" name="__kcc_ans" autocomplete="off" inputmode="numeric" required> ' ..
             '<button class="btn" type="submit">验 证</button></form>'
     elseif kind == "jump" then
@@ -290,11 +335,11 @@ local function serve_challenge(conf, kind)
         script = '<script>(function(){var s=5,tok="' .. sig .. '",is=' .. issue .. ';var e=document.getElementById("kcc-s");' ..
             'var t=setInterval(function(){s--;if(e)e.textContent=s;if(s<=0){clearInterval(t);' ..
             'document.cookie="' .. cc_cookie_name .. '="+tok+"."+is+";Path=/;Max-Age=" + (Number(' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ')||3600) + ";SameSite=Lax";' ..
-            'location.replace("' .. host_uri .. '");}},1000);})();</script>'
+            'location.reload();}},1000);})();</script>'
     elseif kind == "click" then
         local sig = cc_hmac(conf, ip .. "|" .. issue)
         inner = '<h1>继续访问前请确认</h1><p>检测到异常请求频率,点击按钮完成人机验证</p>' ..
-            '<button class="btn" onclick="document.cookie=\'' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ';SameSite=Lax\';location.replace(\'' .. host_uri .. '\')">我已了解,继续访问</button>'
+            '<button class="btn" onclick="document.cookie=\'' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ';SameSite=Lax\';location.reload()">我已了解,继续访问</button>'
     elseif kind == "cf" then
         -- Cloudflare 风格无感验证:全屏 Verifying 动画页,停留约 1.2 秒后自动颁发 Cookie 回跳
         local sig = cc_hmac(conf, ip .. "|" .. issue)
@@ -316,7 +361,7 @@ local function serve_challenge(conf, kind)
             '<div class="cf-spin"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>' ..
             '<div class="cf-t">Verifying…</div>' ..
             '<div class="cf-f"><b>CLOUDFLARE 风格</b><span>KunPanel WAF · 人机验证</span></div>'
-        script = '<script>setTimeout(function(){document.cookie="' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. ttl .. ';SameSite=Lax";location.replace("' .. host_uri .. '")},1200);</script>' ..
+        script = '<script>setTimeout(function(){document.cookie="' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. ttl .. ';SameSite=Lax";location.reload()},1200);</script>' ..
             '<noscript><meta http-equiv="refresh" content="3"></noscript>'
     elseif kind == "slider" then
         -- 滑块验证:拖动滑块到最右侧完成人机验证(真人拖动 ≥0.3s,服务端强制停留 ≥1s)
@@ -336,7 +381,7 @@ local function serve_challenge(conf, kind)
             'function dn(e){mx();drag=true;sx=(e.touches?e.touches[0].clientX:e.clientX)-cur;h.style.cursor="grabbing";if(p)p.style.opacity=0;e.preventDefault();}' ..
             'function mv(e){if(!drag)return;var x=(e.touches?e.touches[0].clientX:e.clientX)-sx;if(x<0)x=0;if(x>max)x=max;cur=x;h.style.left=x+"px";f.style.width=(x+h.offsetWidth)+"px";if(x>=max)done();}' ..
             'function up(){if(!drag)return;drag=false;if(cur<max){cur=0;h.style.left="0px";f.style.width="0px";}}' ..
-            'function done(){drag=false;document.cookie="' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. ttl .. ';SameSite=Lax";location.replace("' .. host_uri .. '");}' ..
+            'function done(){drag=false;document.cookie="' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. ttl .. ';SameSite=Lax";location.reload();}' ..
             'h.addEventListener("mousedown",dn);h.addEventListener("touchstart",dn);' ..
             'document.addEventListener("mousemove",mv);document.addEventListener("touchmove",mv);' ..
             'document.addEventListener("mouseup",up);document.addEventListener("touchend",up);' ..
@@ -344,7 +389,7 @@ local function serve_challenge(conf, kind)
     else -- js 无感验证
         local sig = cc_hmac(conf, ip .. "|" .. issue)
         inner = '<h1>安全验证中</h1><p>正在验证浏览器环境,请稍候…</p><div class="ring"></div>'
-        script = '<script>document.cookie="' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ';SameSite=Lax";location.replace("' .. host_uri .. '");</script>' ..
+        script = '<script>document.cookie="' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ';SameSite=Lax";location.reload();</script>' ..
             '<noscript><meta http-equiv="refresh" content="3"></noscript>'
     end
 
@@ -375,6 +420,9 @@ local function cc_captcha_verify(conf)
     local val = cc_hmac(conf, ip .. "|" .. issue)
     ngx.header["Set-Cookie"] = cc_cookie_name .. "=" .. val .. "." .. issue .. "; Path=/; Max-Age=" .. (tonumber(conf.cc_clear_ttl) or 3600) .. "; HttpOnly; SameSite=Lax"
     local host_uri = string.match(uri, "^([^?]*)") or "/"
+    if host_uri:sub(1, 1) ~= "/" or host_uri:sub(1, 2) == "//" or host_uri:find("[\\%c]") then
+        host_uri = "/"
+    end
     return ngx.redirect(host_uri)
 end
 
@@ -388,7 +436,8 @@ local function url_rate_check(conf)
     for _, rule in ipairs(rules) do
         if rule.path and rule.limit and rule.limit > 0 then
             local prefix = rule.path
-            if string.sub(uri, 1, #prefix) == prefix then
+            local path = prefix:find("?", 1, true) and uri or request_path
+            if string.sub(path, 1, #prefix) == prefix then
                 local window = tonumber(rule.window) or 60
                 local bucket = math.floor(ngx.now() / window)
                 local key = site_scope .. "ur:" .. ip .. ":" .. bucket .. ":" .. prefix
@@ -411,7 +460,7 @@ local function dirscan_check(conf)
     local threshold = tonumber(conf.dirscan_threshold) or 30
     local bucket = math.floor(ngx.now() / window)
     local base = site_scope .. "ds:" .. ip .. ":" .. bucket
-    local uri_key = base .. ":" .. ngx.md5(uri)
+    local uri_key = base .. ":" .. ngx.md5(request_path)
     if not dict:get(uri_key) then
         dict:set(uri_key, 1, window * 3)
         local cnt_key = base .. ":count"
@@ -442,6 +491,10 @@ end
 
 local function cc_check(conf)
     if not conf.cc_enable then return end
+    local method = ngx.req.get_method()
+    local browser_method = method == "GET" or method == "HEAD"
+    local acme_prefix = "/.well-known/acme-challenge/"
+    if browser_method and request_path:sub(1, #acme_prefix) == acme_prefix then return end
     local dict = ngx.shared.kunwaf_cc
     if not dict then return end
     local window = tonumber(conf.cc_interval) or 10
@@ -450,35 +503,11 @@ local function cc_check(conf)
     local key = site_scope .. ip .. "|" .. window .. "|" .. bucket
     local newval = dict:incr(key, 1, 0, window * 3)
     local exceeded = newval and newval > limit
-    if active_mode ~= "block" then
-        if exceeded then write_log("cc", newval .. "/" .. window .. "s", active_mode) end
-        return
-    end
-    local ccmode = conf.cc_mode or "rate"
-    if ccmode ~= "rate" then
-        -- 人机验证模式(宝塔式):选了模式即启用防护——未验证访客立即出挑战页,
-        -- 无需等到超限;通过后 Cookie 免验。阈值降级为"已验证访客"的频率上限,
-        -- 超限照样拒绝(保留对验证后仍在刷的脚本/浏览器的兜底)。
-        -- 豁免:ACME 签发路径(挑战页会卡死 Let's Encrypt HTTP 验证)、
-        --       非 GET/HEAD 请求(首访 POST 打成挑战页会弄坏登录表单/API;
-        --       它们仍计数,超限照 403,规则扫描照常)
-        if uri:find("/.well-known/acme-challenge/", 1, true) then return end
-        local method = ngx.req.get_method()
-        if method ~= "GET" and method ~= "HEAD" then return end
-        if cc_cookie_valid(conf) then
-            if exceeded then
-                return policy_response("cc", newval .. "/" .. window .. "s", 403, "403 Too Many Requests")
-            end
-            return
-        end
-        if exceeded then
-            write_log("cc", newval .. "/" .. window .. "s")
-        end
-        return serve_challenge(conf, ccmode)
-    end
-    -- rate 限流模式:超阈值直接 403(原逻辑)
     if exceeded then
         return policy_response("cc", newval .. "/" .. window .. "s", 403, "403 Too Many Requests")
+    end
+    if active_mode == "block" and conf.cc_mode ~= "rate" and browser_method and not cc_cookie_valid(conf) then
+        return conf.cc_mode
     end
 end
 
@@ -494,8 +523,6 @@ if not conf then return ngx.exit(503) end
 if not conf.enabled then return end
 if MODE_LABELS[conf.mode] then active_mode = conf.mode end
 
-local ip = ngx.var.remote_addr
-local uri = ngx.var.request_uri
 local ua = ngx.var.http_user_agent or ""
 local host = ngx.var.host
 
@@ -529,21 +556,7 @@ end
 if conf.cc_mode ~= "rate" and (type(conf.cc_secret) ~= "string" or #conf.cc_secret < 32) then
     conf = setmetatable({ cc_mode = "rate" }, { __index = conf })
 end
-
--- 蜜罐诱捕:访问假后台/敏感伪装路径的 IP 立即长期封禁(默认 24h)
--- 注意:此处 banDict 尚未声明(声明在下方 CC 区),必须直接取 shared dict
-if conf.honeypot_enable and type(conf.honeypot_paths) == "table" then
-    for _, hp in ipairs(conf.honeypot_paths) do
-        if hp ~= "" and string.sub(uri, 1, #hp) == hp then
-            if active_mode == "block" then
-                local hb = ngx.shared.kunwaf_ban
-                if hb then hb:set(site_scope .. "b:" .. ip, true, 86400) end
-            end
-            policy_response("honeypot", uri, 404, "404 Not Found")
-            break
-        end
-    end
-end
+ip = client_ip(conf)
 
 -- HTTP 请求走私检测:CL/TE 头冲突、重复 Content-Length、未知 Transfer-Encoding
 -- (RE2 兼容写法;命中直接 400,此类请求无法被可靠路由,不提供放行模式)
@@ -553,7 +566,7 @@ do
     if h_cl then
         local n = select(2, string.gsub(h_cl, ",", ""))
         if string.match(h_cl, "^%s*%d+%s*$") == nil or n and n > 0 then
-            write_log("smuggle", "conflicting content-length: " .. string.sub(h_cl, 1, 60))
+            write_log("smuggle", "invalid Content-Length")
             return ngx.exit(400)
         end
     end
@@ -567,6 +580,22 @@ do
     end
 end
 
+if ip_in_list(ip, conf.ip_white) then return end
+if in_list(uri, conf.url_white) then return end
+
+if conf.honeypot_enable and type(conf.honeypot_paths) == "table" then
+    for _, hp in ipairs(conf.honeypot_paths) do
+        if hp ~= "" and string.sub(uri, 1, #hp) == hp then
+            if active_mode == "block" then
+                local hb = ngx.shared.kunwaf_ban
+                if hb then hb:set(site_scope .. "b:" .. ip, true, 86400) end
+            end
+            policy_response("honeypot", "访问蜜罐路径", 404, "404 Not Found")
+            break
+        end
+    end
+end
+
 -- 自动封禁黑名单:面板按违规频次自动维护,与手工 ip_black 分列
 local auto_black = conf.auto_black_list
 if type(auto_black) == "table" then
@@ -577,10 +606,6 @@ if type(auto_black) == "table" then
         end
     end
 end
-
--- 白名单优先
-if ip_in_list(ip, conf.ip_white) then return end
-if in_list(uri, conf.url_white) then return end
 
 -- 蜘蛛反向 DNS 验证:PTR 记录 → 正向解析 → 必须包含客户端 IP。
 -- 结果按 IP 缓存 1 小时,避免每请求 DNS 查询。查询失败按"未验证"处理(不放行)。
@@ -634,11 +659,6 @@ if conf.spider_white_enable and in_list(ua, conf.spider_white) then
     end
 end
 
--- 验证码模式:处理挑战表单回跳(答对颁发 Cookie)
-if active_mode == "block" and conf.cc_enable and conf.cc_mode == "captcha" and ngx.var.arg___kcc_ans then
-    cc_captcha_verify(conf)
-end
-
 -- IP 临时封禁检查(alert 模式下积累的封禁)
 local banDict = ngx.shared.kunwaf_ban
 if banDict and banDict:get(site_scope .. "b:" .. ip) then
@@ -678,9 +698,8 @@ if conf.method_block_enable and type(conf.method_block_list) == "table" then
 end
 
 -- CC 防护(蜘蛛白名单命中时豁免人机验证;封禁与规则扫描不豁免)
-if not spider_skip_cc then
-    cc_check(conf)
-end
+local challenge
+if not spider_skip_cc then challenge = cc_check(conf) end
 
 -- 敏感路径限速 / 目录扫描防御 / HTTP 方法白名单。
 -- 此前三个检查从未被主流程调用(唯一的调用链在被同名定义覆盖的死副本里,
@@ -692,31 +711,31 @@ method_whitelist_check(conf)
 -- 规则扫描
 local targets = {}
 local seen_targets = {}
-local function add_unique(value)
+local function add_unique(value, source)
     if value ~= "" and not seen_targets[value] then
-        targets[#targets + 1] = value
+        targets[#targets + 1] = { value = value, source = source }
         seen_targets[value] = true
     end
 end
 
-local function add_target(raw)
+local function add_target(raw, source)
     if not raw or raw == "" then return end
-    add_unique(raw)
+    add_unique(raw, source)
     -- Valid percent-encoded text can contain a literal percent. Inspect
     -- bounded decoded variants with the usual rules.
     local current = raw
     for _ = 1, 2 do
         local decoded = ngx.unescape_uri(current)
         if decoded == current then break end
-        add_unique(decoded)
-        add_unique((decoded:gsub("%+", " ")))
+        add_unique(decoded, source)
+        add_unique((decoded:gsub("%+", " ")), source)
         current = decoded
     end
 end
-add_target(uri)
-add_target(ngx.var.args or "")
-add_target(ua)
-add_target(ngx.var.http_referer or "")
+add_target(ngx.var.args or "", "查询参数")
+add_target(uri, "请求 URI")
+add_target(ua, "User-Agent")
+add_target(ngx.var.http_referer or "", "Referer")
 
 -- Reject NUL bytes in URI forms. Percent encoding alone is valid input.
 local raw_uri = ngx.var.request_uri or ""
@@ -725,35 +744,49 @@ if raw_uri:find("\x00", 1, true) or uri_decoded:find("\x00", 1, true) then
     block_or_alert(conf, "encoding", "null byte in URI")
 end
 
-local function read_request_body()
+local function read_request_body(limit)
     ngx.req.read_body()
     local data = ngx.req.get_body_data()
-    if data then return data:sub(1, BODY_MAX) end
+    if data then return data:sub(1, limit + 1) end
     local path = ngx.req.get_body_file()
     if not path then return end
     local file, err = io.open(path, "rb")
     if not file then return nil, err end
-    local body, read_err = file:read(BODY_MAX)
+    local body, read_err = file:read(limit + 1)
     file:close()
     return body, read_err
 end
 
-local body, body_err = read_request_body()
+local limit_mb = math.max(1, math.min(16, tonumber(conf.body_limit_mb) or 1))
+local limit = limit_mb * 1024 * 1024
+local reject_large = conf.block_over_limit == true and active_mode == "block"
+local limit_detail = "请求体超过 " .. limit_mb .. " MiB 检测上限"
+if reject_large and (tonumber(ngx.var.content_length) or 0) > limit then
+    return policy_response("body_limit", limit_detail, 413, "413 Content Too Large")
+end
+local body, body_err = read_request_body(limit)
 if body_err then
     ngx.log(ngx.ERR, "KunPanel WAF could not inspect request body: ", body_err)
     return ngx.exit(503)
 end
 if body and body ~= "" then
+    if #body > limit then
+        if reject_large then
+            return policy_response("body_limit", limit_detail, 413, "413 Content Too Large")
+        end
+        write_log("body_limit", limit_detail, "notice")
+        body = body:sub(1, limit)
+    end
     local content_type = string.lower(ngx.var.content_type or "")
     if conf.upload_enabled ~= false and content_type:find("^multipart/form%-data") then
         for fn in string.gmatch(body, 'filename%s*=%s*"([^"]*)"') do
             local ext = string.match(string.lower(fn), "%.([%a%d]+)$")
             if ext and DangerousUploadExt[ext] then
-                block_or_alert(conf, "upload_block", "filename: " .. string.sub(fn, 1, 200))
+                block_or_alert(conf, "upload_block", "文件扩展名: " .. ext)
             end
         end
     end
-    add_unique(body)
+    add_unique(body, "请求体")
 end
 
 local rg = conf.rule_groups or {}
@@ -761,16 +794,16 @@ local rules = conf.rules or {}
 for group, pats in pairs(rules) do
     -- 规则组独立开关
     if rg[group] ~= false and type(pats) == "table" then
-        for _, t in ipairs(targets) do
-            if t and t ~= "" then
-                for _, pat in ipairs(pats) do
-                    if rule_match(t, pat) then
-                        -- 统一走 block_or_alert:两种模式都记录日志(此前拦截模式不写日志,日志页看不到拦截记录)
-                        block_or_alert(conf, group, string.sub(t, 1, 200))
-                        break
-                    end
+        for _, target in ipairs(targets) do
+            local matched
+            for _, pat in ipairs(pats) do
+                if rule_match(target.value, pat) then
+                    block_or_alert(conf, group, target.source)
+                    matched = true
+                    break
                 end
             end
+            if matched then break end
         end
     end
 end
@@ -781,13 +814,18 @@ local customs = conf.custom_rules
 if type(customs) ~= "table" then customs = {} end
 for _, cr in ipairs(customs) do
     if cr and cr.pattern and cr.pattern ~= "" then
-        for _, t in ipairs(targets) do
-            if t and t ~= "" then
-                if rule_match(t, cr.pattern) then
-                    block_or_alert(conf, "custom", (cr.label and (cr.label .. " | ") or "") .. string.sub(t, 1, 200))
-                    break
-                end
+        for _, target in ipairs(targets) do
+            if rule_match(target.value, cr.pattern) then
+                local label = cr.label ~= "" and cr.label
+                block_or_alert(conf, "custom", (label and (label .. " | ") or "") .. target.source)
+                break
             end
         end
     end
+end
+if challenge then
+    if challenge == "captcha" and ngx.req.get_method() == "GET" and ngx.var.arg___kcc_ans then
+        cc_captcha_verify(conf)
+    end
+    return serve_challenge(conf, challenge)
 end

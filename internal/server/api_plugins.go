@@ -91,11 +91,13 @@ func (s *Server) handleWafInfo(w http.ResponseWriter, r *http.Request) {
 		OK(w, map[string]any{"installed": false, "runtime": waf.Runtime})
 		return
 	}
+	settings := plugins.GetWafSettings()
+	settings.CcSecret = ""
 	out := map[string]any{
 		"installed": true,
 		"active":    waf.Active,
 		"runtime":   waf.Runtime,
-		"settings":  plugins.GetWafSettings(),
+		"settings":  settings,
 		"stats":     plugins.WafStats(),
 	}
 	wafInfoMu.Lock()

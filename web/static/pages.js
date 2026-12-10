@@ -6934,7 +6934,7 @@ PAGES.plugins = {
     { key: "sites", label: "站点配置" },
     { key: "cc", label: "CC 防御" },
     { key: "lists", label: "黑白名单" },
-    { key: "logs", label: "拦截日志" },
+    { key: "logs", label: "防护日志" },
   ],
   RULE_LABELS: { sql: "SQL 注入", xss: "XSS 跨站", lfi: "文件包含", cmd: "命令执行", scan: "扫描器" },
   CC_MODE_LABELS: { rate: "限流拦截", jump: "5 秒跳转", js: "JS 无感验证", cf: "Cloudflare 风格", click: "点击验证", captcha: "算术验证码", slider: "滑块验证" },
@@ -7222,12 +7222,22 @@ PAGES.plugins = {
       '<div class="waf-set-wrap"><div class="waf-set-nav">' + nav + '</div><div class="waf-set-body">' +
       '<div class="waf-set-sec" data-sec="basic"><div class="waf-sec-head">' + I("shield2") + "基础防护</div>" +
       '<div class="settings-row"><label style="min-width:170px">启用防火墙<div class="settings-hint" style="margin:0">关闭后所有站点不设防</div></label><label class="radio-line"><input type="checkbox" id="waf-enable" ' + (st.enabled ? "checked" : "") + "> 启用</label></div>" +
+      '<div class="settings-row"><label for="waf-real-ip-header" style="min-width:170px">访客 IP 请求头</label>' +
+      '<select class="select" id="waf-real-ip-header">' +
+      [["", "使用连接 IP"], ["X-Forwarded-For", "X-Forwarded-For"], ["CF-Connecting-IP", "CF-Connecting-IP"], ["X-Real-IP", "X-Real-IP"]].map(function(option) {
+        return '<option value="' + option[0] + '"' + ((st.real_ip_header || "") === option[0] ? " selected" : "") + ">" + option[1] + "</option>";
+      }).join("") + '</select></div>' +
+      '<div class="settings-row"><label for="waf-trusted-proxies" style="min-width:170px">可信代理<div class="settings-hint">填写会设置访客 IP 请求头的代理。每行一个 IP 或 CIDR 网段。</div></label>' +
+      '<textarea class="textarea mono" id="waf-trusted-proxies" rows="3" style="flex:1;max-width:520px">' + esc((st.trusted_proxies || []).join("\n")) + '</textarea></div>' +
       '<div class="settings-section-title" style="margin:14px 0 10px">拦截模式</div><div class="waf-mode-grid">' + modeCards + "</div></div>" +
       '<div class="waf-set-sec" data-sec="rules"><div class="waf-sec-head">' + I("search") + '检测规则<span class="settings-hint" style="margin:0 0 0 4px">按类型启停内置规则组</span></div>' +
       '<div class="waf-rule-grid">' + ruleItems + "</div>" +
-      '<div class="settings-row" style="margin-top:14px"><label style="align-items:flex-start;min-width:170px">自定义检测规则<div class="settings-hint" style="margin:0">对 URI/参数/UA/Referer/POST 体扫描,命中走全局拦截模式<br>每行一条:PCRE 正则 | 标签(可选),最多 100 条<br>示例:<code>\\.(bak|old|sql)$ | 备份文件探测</code></div></label>' +
+      '<div class="settings-row" style="margin-top:14px"><label style="align-items:flex-start;min-width:170px">自定义检测规则<div class="settings-hint" style="margin:0">扫描 URI、参数、UA、Referer 和请求体。每行一条正则，可用 | 添加标签，最多 100 条。</div></label>' +
       '<textarea class="textarea mono" id="waf-custom-rules" rows="5" style="flex:1;max-width:520px;font-size:12px">' +
-      esc((st.custom_rules || []).map(function(c) { return c.pattern + " | " + (c.label || ""); }).join("\n")) + "</textarea></div></div>" +
+      esc((st.custom_rules || []).map(function(c) { return c.pattern + " | " + (c.label || ""); }).join("\n")) + "</textarea></div>" +
+      '<div class="waf-params-row" style="margin-top:14px"><label class="waf-param">请求体检测上限 <input type="number" class="input" id="waf-body-limit" min="1" max="16" value="' + (st.body_limit_mb || 1) + '"> MiB</label>' +
+      '<label class="radio-line"><input type="checkbox" id="waf-block-over-limit" ' + (st.block_over_limit ? "checked" : "") + '> 拦截超限请求</label></div>' +
+      '<div class="settings-hint" style="margin-top:8px">拦截模式下启用超限拦截会返回 413。关闭时扫描上限内的内容，超限会写入日志。</div></div>' +
       '<div class="waf-set-sec" data-sec="enhance"><div class="waf-sec-head">' + I("bolt") + "增强防护</div>" +
       '<div class="settings-row" style="margin-bottom:12px"><label style="align-items:flex-start;min-width:170px">Apache 防护(PHP 容器)<div class="settings-hint" style="margin:0">在 PHP 运行时容器内启用 ModSecurity:保护直连 Apache 的流量(IP/UA 黑白名单、CC、敏感文件、自定义规则)。面板站点流量默认先经 Nginx WAF(全量规则),此项为纵深防护,可选。</div></label>' +
       '<div style="display:flex;align-items:center;gap:10px"><span class="switch" id="sw-apache"></span><span class="settings-hint" id="apache-status" style="margin:0">检测中…</span></div></div>' +
@@ -7238,10 +7248,11 @@ PAGES.plugins = {
       '<div class="settings-row" style="margin-top:14px"><label style="align-items:flex-start;min-width:170px">蜜罐诱捕<div class="settings-hint" style="margin:0">访问伪装路径(假后台/备份文件)的 IP 立即封禁 24 小时并返回伪装 404<br>每行一条路径,须以 / 开头,最多 50 条,如 /admin.zip</div></label>' +
       '<div style="flex:1;max-width:520px"><label style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="switch' + (st.honeypot_enable ? " on" : "") + '" id="sw-honeypot"></span><span class="settings-hint" style="margin:0">启用蜜罐</span></label>' +
       '<textarea class="textarea mono" id="honeypot-paths" rows="3" style="width:100%;font-size:12px" placeholder="/admin.zip\n/.env_bak\n/backup.sql">' + esc((st.honeypot_paths || []).join("\n")) + "</textarea></div></div></div>" +
-      '<div class="waf-set-sec" data-sec="autoban"><div class="waf-sec-head">' + I("ban") + '自动封禁<span class="settings-hint" style="margin:0 0 0 4px">24h 内违规达阈值的 IP 自动进持久黑名单,每日巡检,上限 500</span></div>' +
+      '<div class="waf-set-sec" data-sec="autoban"><div class="waf-sec-head">' + I("ban") + '自动封禁<span class="settings-hint" style="margin:0 0 0 4px">每日巡检最近 24 小时内保留的日志，清单最多 500 个 IP</span></div>' +
       '<div class="waf-params-row"><label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.auto_ban_enable ? " on" : "") + '" id="sw-autoban"></span><span>启用</span></label>' +
       '<span class="waf-param">阈值 <input class="input" id="autoban-threshold" type="number" value="' + (st.auto_ban_threshold || 50) + '"> 次 / 24h</span>' +
-      '<button class="btn btn-sm btn-plain" id="autoban-clear">清空清单</button></div>' +
+      '<button class="btn btn-sm btn-plain" id="autoban-run">立即巡检</button><button class="btn btn-sm btn-plain" id="autoban-clear">清空清单</button></div>' +
+      '<div class="settings-hint" style="margin-top:8px">立即巡检使用已保存的设置。</div>' +
       '<div class="settings-hint" id="autoban-list" style="margin-top:10px">加载中…</div></div>' +
       '<div class="waf-set-sec" data-sec="ratelimit"><div class="waf-sec-head">' + I("pulse") + "限速防护</div>" +
       '<div class="settings-row"><label style="align-items:flex-start;min-width:170px">敏感路径限速<div class="settings-hint" style="margin:0">对指定 URL 前缀独立限频,防暴力破解登录/API<br>每行一条:路径 | 限制次数 | 窗口秒</div></label>' +
@@ -7264,7 +7275,7 @@ PAGES.plugins = {
       '<textarea class="textarea mono" id="spider-list" rows="4" style="flex:1;max-width:520px;font-size:12px">' + esc((st.spider_white || []).join("\n")) + "</textarea></div>" +
       '<div class="settings-row"><label style="min-width:170px">严格反向 DNS 验证<div class="settings-hint" style="margin:0">PTR 反查 + 正向确认匹配客户端 IP,防伪造 Googlebot 绕过;开启后蜘蛛首次访问略慢</div></label>' +
       '<label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.spider_verify_dns ? " on" : "") + '" id="sw-spiderdns"></span></label></div></div>' +
-      '<div class="waf-save-bar"><span class="settings-hint" style="margin:0">修改后需点击保存,自动重载 Nginx 生效</span><div class="spacer"></div>' +
+      '<div class="waf-save-bar"><div class="spacer"></div>' +
       '<button class="btn btn-primary btn-sm" id="waf-save-global">' + I("edit") + " 保存设置</button></div>" +
       "</div></div>";
     // 左侧导航:点击滚动定位 + 滚动高亮(元素移除后自清理)
@@ -7334,21 +7345,37 @@ PAGES.plugins = {
       };
     });
     qs("#waf-enable", body).onchange = function() { self.st.enabled = this.checked; };
-    // 自动封禁清单:渲染时即加载/绑定(此前误放在保存回调里,要点一次保存才生效)
+    function showAutoBanList(list) {
+      var el = qs("#autoban-list", body);
+      if (el) el.textContent = list && list.length ? list.slice(0, 20).join(", ") + (list.length > 20 ? " …共 " + list.length + " 个" : "") : "暂无封禁 IP";
+    }
     (async function() {
       try {
         var d = await api("/waf/auto-ban");
-        var el2 = qs("#autoban-list", body);
-        if (el2) el2.textContent = (d.list && d.list.length) ? d.list.slice(0, 20).join(", ") + (d.list.length > 20 ? " …共 " + d.list.length + " 个" : "") : "暂无封禁 IP";
+        showAutoBanList(d.list);
       } catch (e) { var el3 = qs("#autoban-list", body); if (el3) el3.textContent = "加载失败"; }
     })();
+    var abRun = qs("#autoban-run", body);
+    abRun.onclick = async function() {
+      abRun.disabled = true;
+      try {
+        var result = await api("/waf/auto-ban/run", { method: "POST", body: {} });
+        showAutoBanList(result.list);
+        toast("巡检完成，新增 " + (result.added || []).length + " 个封禁 IP");
+      } catch (e) { toast(e.message, "error"); }
+      finally { abRun.disabled = false; }
+    };
     var abClear = qs("#autoban-clear", body);
     if (abClear) abClear.onclick = async function() {
       if (!(await confirmDlg("确定清空自动封禁清单吗?", { danger: true }))) return;
-      try { await api("/waf/auto-ban/clear", { method: "POST", body: {} }); toast("已清空"); var el4 = qs("#autoban-list", body); if (el4) el4.textContent = "暂无封禁 IP"; }
+      try { await api("/waf/auto-ban/clear", { method: "POST", body: {} }); toast("已清空"); showAutoBanList([]); }
       catch (e) { toast(e.message, "error"); }
     };
     qs("#waf-save-global", body).onclick = function() {
+      self.st.real_ip_header = qs("#waf-real-ip-header", body).value;
+      self.st.trusted_proxies = qs("#waf-trusted-proxies", body).value.split("\n").map(function(x) { return x.trim(); }).filter(Boolean);
+      self.st.body_limit_mb = Number(qs("#waf-body-limit", body).value) || 1;
+      self.st.block_over_limit = qs("#waf-block-over-limit", body).checked;
       self.st.rule_groups = self.st.rule_groups || {};
       qsa("[data-grp]", body).forEach(function(sw) {
         self.st.rule_groups[sw.getAttribute("data-grp")] = sw.classList.contains("on");
@@ -7468,12 +7495,12 @@ PAGES.plugins = {
       self.save(body);
     };
   },
-  /* ---- 拦截日志 ---- */
+  /* ---- 防护日志 ---- */
   TAG_CLASS: { sql: "tag-sql", xss: "tag-xss", lfi: "tag-lfi", cmd: "tag-cmd", scan: "tag-scan", sensitive: "tag-sensitive", webshell: "tag-webshell", custom: "tag-custom", cc: "tag-cc", dirscan: "tag-dirscan", empty_ua: "tag-empty_ua", http10: "tag-http10", method: "tag-method", method_wl: "tag-method", upload_block: "tag-upload", url_rate: "tag-upload", ip_ban: "tag-dirscan", smuggle: "tag-cmd", honeypot: "tag-webshell", encoding: "tag-lfi", slider: "tag-custom" },
   tabLogs(body) {
     var self = this;
     var all = [];
-    var m = '<div class="card-title" style="padding:0;margin-bottom:10px">拦截日志<span class="settings-hint" id="waf-log-count" style="margin:0 0 0 6px"></span></div>' +
+    var m = '<div class="card-title" style="padding:0;margin-bottom:10px">防护日志<span class="settings-hint" id="waf-log-count" style="margin:0 0 0 6px"></span></div>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">' +
       '<select class="select" id="waf-log-type" style="max-width:150px"><option value="">全部类型</option></select>' +
       '<input class="input" id="waf-log-ip" placeholder="按 IP 搜索" style="max-width:170px">' +
@@ -7510,12 +7537,15 @@ PAGES.plugins = {
       });
       var cnt = qs("#waf-log-count", body);
       if (cnt) cnt.textContent = all.length ? "共 " + all.length + " 条" + (list.length !== all.length ? ",筛选出 " + list.length + " 条" : "") : "";
-      if (!all.length) { box.innerHTML = emptyState("shield", "暂无拦截记录", "攻击发生时会实时记录在这里"); return; }
+      if (!all.length) { box.innerHTML = emptyState("shield", "暂无防护记录"); return; }
       if (!list.length) { box.innerHTML = emptyState("search", "无匹配记录", "调整类型或 IP 关键字试试"); return; }
-      box.innerHTML = '<div class="table-wrap"><table class="table waf-log-table"><thead><tr><th style="width:170px">时间</th><th style="width:150px">IP</th><th style="width:150px">类型</th><th style="width:40%">URI</th><th>详情</th><th style="width:90px">操作</th></tr></thead><tbody>' +
+      box.innerHTML = '<div class="table-wrap"><table class="table waf-log-table"><thead><tr><th style="width:170px">时间</th><th style="width:150px">IP</th><th style="width:150px">类型</th><th>处理</th><th>路径</th><th>详情</th><th style="width:90px">操作</th></tr></thead><tbody>' +
         list.map(function(e) {
           var tc = self.TAG_CLASS[e.rule] || "tag-danger";
-          return '<tr><td class="waf-nowrap">' + esc(e.time) + '</td><td class="mono waf-nowrap">' + esc(e.ip) + '</td><td><span class="tag ' + tc + '">' + esc(e.label || e.rule) + "</span></td>" +
+          var time = e.time && e.time.includes("T") ? new Date(e.time).toLocaleString() : e.time;
+          var action = { block: "拦截", alert: "告警放行", monitor: "仅记录", notice: "提示" }[e.action] || "拦截";
+          if (e.rule === "rule_error") action = "规则异常";
+          return '<tr><td class="waf-nowrap">' + esc(time) + '</td><td class="mono waf-nowrap">' + esc(e.ip) + '</td><td><span class="tag ' + tc + '">' + esc(e.label || e.rule) + "</span></td><td>" + esc(action) + "</td>" +
             '<td class="mono fm-ellipsis" style="max-width:260px" title="' + esc(e.method + " " + e.uri) + '">' + esc(e.method + " " + e.uri) + '</td>' +
             '<td class="fm-ellipsis" style="max-width:200px" title="' + esc(e.detail || "") + '">' + esc(e.detail || "-") + '</td>' +
             '<td style="width:90px"><button class="btn btn-xs btn-danger-plain" data-waf-ban="' + esc(e.ip) + '">封禁</button></td></tr>';
@@ -7542,7 +7572,7 @@ PAGES.plugins = {
     if (ipInput) ipInput.oninput = draw;
     qs("#waf-log-refresh", body).onclick = load;
     qs("#waf-log-clear", body).onclick = async function() {
-      if (!(await confirmDlg("确定清空全部拦截日志吗?", { danger: true }))) return;
+      if (!(await confirmDlg("确定清空全部防护日志吗？", { danger: true }))) return;
       try { await api("/waf/logs/clear", { method: "POST", body: {} }); toast("日志已清空"); load(); }
       catch (e) { toast(e.message, "error"); }
     };
