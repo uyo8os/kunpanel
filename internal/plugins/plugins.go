@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 
 	"kunpanel/internal/appstore"
 	"kunpanel/internal/config"
+	"kunpanel/internal/logsx"
 	"kunpanel/internal/nativenginx"
 	"kunpanel/internal/util"
 	"kunpanel/internal/websites"
@@ -235,8 +237,11 @@ type CustomRule struct {
 
 type wafConfigFile struct {
 	WafSettings
-	Rules map[string][]string `json:"rules"`
+	Rules          map[string][]string `json:"rules"`
+	AutoBanLastRun time.Time           `json:"auto_ban_last_run,omitzero"`
 }
+
+const wafBenchmarkCall = `\bbenchmark\s*\(\s*[^,()]{1,128},\s*[^)\s]`
 
 // defaultRules 内置检测规则(PCRE,大小写不敏感)
 func defaultRules() map[string][]string {
@@ -256,7 +261,7 @@ func defaultRules() map[string][]string {
 			`(or|and)\s+(substring|ascii|ord|mid|left|right|hex|if|elt)\s*\(`, // 盲注提取函数
 			`sleep\s*\(`,
 			`waitfor\s+delay`,
-			`benchmark\s*\(`,
+			wafBenchmarkCall,
 			`load_file\s*\(`,
 			`(char|chr|hex|unhex|conv)\s*\(`,
 			`into\s+(out|dump)file`,
@@ -282,7 +287,6 @@ func defaultRules() map[string][]string {
 			`on(error|load|click|mouse\w*|focus|blur)\s*=`,
 			`<\s*(iframe|embed|object|svg\s+on\w+)`,
 			`document\s*\.\s*cookie`,
-			`alert\s*\(`,
 			`eval\s*\(`,
 			`expression\s*\(`,
 			`String\.fromCharCode`,
@@ -360,6 +364,17 @@ func loadWafConfig() *wafConfigFile {
 					if strings.Contains(p, "(?i)") {
 						p = strings.ReplaceAll(p, "(?i)", "")
 						migrated = true
+					}
+					if g == "sql" && p == `benchmark\s*\(` {
+						migrated = true
+						if slices.Contains(pats, wafBenchmarkCall) {
+							continue
+						}
+						p = wafBenchmarkCall
+					}
+					if g == "xss" && p == `alert\s*\(` {
+						migrated = true
+						continue
 					}
 					np = append(np, p)
 				}
@@ -890,7 +905,18 @@ type WafLogEntry struct {
 	Detail    string `json:"detail"`
 	Action    string `json:"action,omitempty"`
 	RequestID string `json:"request_id,omitempty"`
-	Redacted  bool   `json:"redacted,omitempty"`
+}
+
+// Aggregation only needs event metadata. Leave large URI, UA and detail fields
+// in the input buffer when reading hourly logs for stats and auto-ban.
+type wafLogEvent struct {
+	Time      string `json:"time"`
+	IP        string `json:"ip"`
+	Host      string `json:"host"`
+	Rule      string `json:"rule"`
+	Label     string `json:"label"`
+	Action    string `json:"action"`
+	RequestID string `json:"request_id"`
 }
 
 // WafLogs 读取最近 n 条拦截日志(倒序)
@@ -898,8 +924,12 @@ func WafLogs(n int) ([]WafLogEntry, error) {
 	if n <= 0 || n > 5000 {
 		n = 200
 	}
+	paths, err := wafLogPaths()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]WafLogEntry, 0, n)
-	for _, path := range []string{wafLogPath(), wafLogPath() + ".old"} {
+	for _, path := range paths {
 		if len(out) == n {
 			break
 		}
@@ -907,10 +937,6 @@ func WafLogs(n int) ([]WafLogEntry, error) {
 		for i := len(lines) - 1; i >= 0 && len(out) < n; i-- {
 			var e WafLogEntry
 			if json.Unmarshal([]byte(lines[i]), &e) == nil && e.Rule != "" {
-				if !e.Redacted {
-					e.URI, _, _ = strings.Cut(e.URI, "?")
-					e.UA, e.Detail = "", ""
-				}
 				out = append(out, e)
 			}
 		}
@@ -920,11 +946,55 @@ func WafLogs(n int) ([]WafLogEntry, error) {
 
 // ClearWafLogs 清空拦截日志
 func ClearWafLogs() error {
-	if err := os.Remove(wafLogPath()); err != nil && !os.IsNotExist(err) {
+	paths, err := wafLogPaths()
+	if err != nil {
 		return err
 	}
-	if err := os.Remove(wafLogPath() + ".old"); err != nil && !os.IsNotExist(err) {
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func wafLogPaths() ([]string, error) {
+	legacy := wafLogPath()
+	dir := filepath.Dir(legacy)
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if _, ok := logsx.WAFLogHour(entry.Name()); ok && entry.Type().IsRegular() {
+			paths = append(paths, filepath.Join(dir, entry.Name()))
+		}
+	}
+	sort.Slice(paths, func(i, j int) bool {
+		a := strings.TrimSuffix(paths[i], ".old")
+		b := strings.TrimSuffix(paths[j], ".old")
+		if a == b {
+			return len(paths[i]) < len(paths[j])
+		}
+		return a > b
+	})
+	return append(paths, legacy, legacy+".old"), nil
+}
+
+// PruneWafLogs retains the hourly files that may contribute to the last 24 hours.
+func PruneWafLogs(now time.Time) error {
+	paths, err := wafLogPaths()
+	if err != nil {
 		return err
+	}
+	cutoff := now.UTC().Add(-24 * time.Hour).Truncate(time.Hour)
+	for _, path := range paths {
+		if hour, ok := logsx.WAFLogHour(filepath.Base(path)); ok && hour.Before(cutoff) {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -941,7 +1011,7 @@ func WafStats() map[string]any {
 	now := time.Now()
 	todayStr := now.Format("2006-01-02")
 	hourAgo24 := now.Add(-24 * time.Hour)
-	_ = walkWafLogs(func(e WafLogEntry) {
+	_ = walkWafLogs(func(e wafLogEvent) {
 		if !e.blocked() {
 			return
 		}
@@ -979,7 +1049,7 @@ func WafStats() map[string]any {
 	}
 }
 
-func (e WafLogEntry) blocked() bool {
+func (e wafLogEvent) blocked() bool {
 	return e.Rule != "rule_error" && (e.Action == "" || e.Action == "block")
 }
 
@@ -991,11 +1061,15 @@ func wafLogTime(value string) time.Time {
 	return t
 }
 
-// Scan snapshots of both generations without loading log files into memory.
-func walkWafLogs(visit func(WafLogEntry)) error {
-	activePath := wafLogPath()
-	var activeInfo os.FileInfo
-	for i, path := range []string{activePath, activePath + ".old"} {
+// Scan snapshots of retained log files without loading them into memory.
+func walkWafLogs(visit func(wafLogEvent)) error {
+	paths, err := wafLogPaths()
+	if err != nil {
+		return err
+	}
+	var previousPath string
+	var previousInfo os.FileInfo
+	for _, path := range paths {
 		file, err := openWafLog(path)
 		if os.IsNotExist(err) {
 			continue
@@ -1008,16 +1082,15 @@ func walkWafLogs(visit func(WafLogEntry)) error {
 			file.Close()
 			return err
 		}
-		if i == 0 {
-			activeInfo = info
-		} else if activeInfo != nil && os.SameFile(activeInfo, info) {
+		if previousInfo != nil && path == previousPath+".old" && os.SameFile(previousInfo, info) {
 			file.Close()
 			continue
 		}
+		previousPath, previousInfo = path, info
 		scan := bufio.NewScanner(io.LimitReader(file, info.Size()))
 		scan.Buffer(make([]byte, 16<<10), 256<<10)
 		for scan.Scan() {
-			var e WafLogEntry
+			var e wafLogEvent
 			if json.Unmarshal(scan.Bytes(), &e) == nil && e.Rule != "" {
 				visit(e)
 			}
@@ -1030,10 +1103,7 @@ func walkWafLogs(visit func(WafLogEntry)) error {
 	return nil
 }
 
-// tailLines 读文件最后 maxLines 行。只从文件尾部读估算字节量(单行按 600B 上限
-// 估算,超出部分自然被行裁剪丢掉),不再把整个日志文件(最大 5MB)读进内存——
-// 旧实现每次 WAF 日志请求都全量读文件 + split,高攻击流量下每请求数 MB 分配,
-// 是面板卡死的诱因之一。
+// tailLines starts with a small read and grows it when records contain long request details.
 func tailLines(path string, maxLines int) []string {
 	f, err := openWafLog(path)
 	if err != nil {
@@ -1044,19 +1114,21 @@ func tailLines(path string, maxLines int) []string {
 	if err != nil {
 		return nil
 	}
-	readSize := int64(maxLines) * 600
-	if readSize > 8<<20 {
-		readSize = 8 << 20
-	}
-	if st.Size() < readSize {
-		readSize = st.Size()
-	}
+	readLimit := min(st.Size(), int64(8<<20))
+	readSize := min(readLimit, int64(maxLines)*600)
 	if readSize == 0 {
 		return nil
 	}
-	b := make([]byte, readSize)
-	if _, err = f.ReadAt(b, st.Size()-readSize); err != nil {
-		return nil
+	var b []byte
+	for {
+		b = make([]byte, readSize)
+		if _, err = f.ReadAt(b, st.Size()-readSize); err != nil {
+			return nil
+		}
+		if readSize == readLimit || bytes.Count(b, []byte{'\n'}) > maxLines {
+			break
+		}
+		readSize = min(readSize*2, readLimit)
 	}
 	parts := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
 	if readSize < st.Size() && len(parts) > 0 {
@@ -1101,6 +1173,26 @@ func RunWafAutoBan(threshold int) (added, list []string, err error) {
 	if !conf.AutoBanEnable {
 		return nil, nil, fmt.Errorf("自动封禁未启用")
 	}
+	return scanAndSaveWafAutoBan(conf)
+}
+
+// RunScheduledWafAutoBan runs a due scan and persists its time across restarts.
+func RunScheduledWafAutoBan(now time.Time) error {
+	wafSettingsMu.Lock()
+	defer wafSettingsMu.Unlock()
+	if !wafInstalled() {
+		return nil
+	}
+	conf := loadWafConfig()
+	if !conf.Enabled || !conf.AutoBanEnable || now.Before(conf.AutoBanLastRun.Add(24*time.Hour)) {
+		return nil
+	}
+	conf.AutoBanLastRun = now.UTC()
+	_, _, err := scanAndSaveWafAutoBan(conf)
+	return err
+}
+
+func scanAndSaveWafAutoBan(conf *wafConfigFile) (added, list []string, err error) {
 	added, conf.AutoBlackList, err = scanWafAutoBan(conf.AutoBanThreshold, conf.AutoBlackList)
 	if err != nil {
 		return nil, nil, err
@@ -1138,7 +1230,7 @@ func scanWafAutoBan(threshold int, list []string) ([]string, []string, error) {
 	cut := now.Add(-24 * time.Hour)
 	ipCnt := map[string]int{}
 	seen := map[string]bool{}
-	err := walkWafLogs(func(e WafLogEntry) {
+	err := walkWafLogs(func(e wafLogEvent) {
 		if (!e.blocked() && e.Action != "alert") || e.Rule == "ip_ban" || e.Rule == "body_limit" {
 			return
 		}
@@ -1203,7 +1295,7 @@ func WafDailyDigest() WafDigest {
 	now := time.Now()
 	cut := now.Add(-24 * time.Hour)
 	ipCnt := map[string]int{}
-	_ = walkWafLogs(func(e WafLogEntry) {
+	_ = walkWafLogs(func(e wafLogEvent) {
 		t := wafLogTime(e.Time)
 		if !e.blocked() || t.Before(cut) || t.After(now) {
 			return

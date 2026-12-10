@@ -53,7 +53,7 @@ func TestWafAutoBanScansRetainedLogs(t *testing.T) {
 	}
 }
 
-func TestWafLogPrivacyAndBlockCounts(t *testing.T) {
+func TestWafLogsKeepOriginalDetailAndOnlyCountBlocks(t *testing.T) {
 	t.Setenv("KP_DATA_DIR", t.TempDir())
 	path := wafLogPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -64,7 +64,7 @@ func TestWafLogPrivacyAndBlockCounts(t *testing.T) {
 	enc := json.NewEncoder(&log)
 	for _, e := range []WafLogEntry{
 		{Time: now, Rule: "custom", Action: "block", URI: "/notes?key=example", Detail: "example", UA: "example"},
-		{Time: now, Rule: "custom", Action: "alert", Redacted: true, URI: "/notes", Detail: "查询参数"},
+		{Time: now, Rule: "custom", Action: "alert", URI: "/notes", Detail: "请求体 | ordinary text"},
 		{Time: now, Rule: "custom", Action: "monitor"},
 		{Time: now, Rule: "rule_error", Action: "block"},
 		{Time: now, Rule: "body_limit", Action: "notice"},
@@ -87,8 +87,84 @@ func TestWafLogPrivacyAndBlockCounts(t *testing.T) {
 		t.Fatalf("logs: len=%d err=%v", len(events), err)
 	}
 	old := events[4]
-	if old.URI != "/notes" || old.Detail != "" || old.UA != "" || events[3].Detail != "查询参数" {
-		t.Fatalf("unexpected redaction: legacy=%+v current=%+v", old, events[3])
+	if old.URI != "/notes?key=example" || old.Detail != "example" || old.UA != "example" ||
+		events[3].Detail != "请求体 | ordinary text" {
+		t.Fatalf("log details were overwritten: legacy=%+v current=%+v", old, events[3])
+	}
+}
+
+func TestWafHourlyRetentionAndClear(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	legacy := wafLogPath()
+	dir := filepath.Dir(legacy)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Hour).Add(15 * time.Minute)
+	logPath := func(t time.Time) string {
+		return filepath.Join(dir, "waf-"+t.Format("2006010215")+".log")
+	}
+	recent := logPath(now)
+	previous := logPath(now.Add(-24*time.Hour)) + ".old"
+	expired := logPath(now.Add(-25 * time.Hour))
+	unrelated := filepath.Join(dir, "other.log")
+	for _, file := range []string{recent, previous, expired, legacy, unrelated} {
+		line, err := json.Marshal(WafLogEntry{Time: time.Now().Format(time.RFC3339), Rule: "custom", URI: filepath.Base(file)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, append(line, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := PruneWafLogs(now); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := WafLogs(10)
+	if err != nil || len(entries) != 3 || entries[0].URI != filepath.Base(recent) ||
+		entries[1].URI != filepath.Base(previous) || entries[2].URI != "waf.log" {
+		t.Fatalf("unexpected retained logs: %v, %v", entries, err)
+	}
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Fatalf("expected hourly log older than the retained window to be deleted: %v", err)
+	}
+	if err := ClearWafLogs(); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := WafLogs(10); err != nil || len(entries) != 0 {
+		t.Fatalf("cleared logs still present: %v, %v", entries, err)
+	}
+	if _, err := os.Stat(unrelated); err != nil {
+		t.Fatalf("unrelated log was changed: %v", err)
+	}
+}
+
+func TestWafScheduledAutoBanPersistsLastRun(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	path := wafConfSnippet()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("# installed WAF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config := defaultWafConfig()
+	config.AutoBanEnable = true
+	if err := saveWafConfig(config); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, offset := range []time.Duration{0, time.Hour, 24 * time.Hour} {
+		if err := RunScheduledWafAutoBan(now.Add(offset)); err != nil {
+			t.Fatal(err)
+		}
+		want := now
+		if offset >= 24*time.Hour {
+			want = now.Add(offset)
+		}
+		if got := loadWafConfig().AutoBanLastRun; !got.Equal(want) {
+			t.Fatalf("last run after %v: got %v, want %v", offset, got, want)
+		}
 	}
 }
 
@@ -107,5 +183,26 @@ func TestWafTrustedProxiesAcceptOnlyExplicitNetworks(t *testing.T) {
 		if err := normalizeWafTrustedProxies(&settings); err == nil {
 			t.Errorf("accepted invalid proxy %q", invalid)
 		}
+	}
+}
+
+func TestWafUpdatesLegacyBuiltInRules(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	legacy := defaultWafConfig()
+	const oldBenchmark = `benchmark\s*\(`
+	const oldAlert = `alert\s*\(`
+	legacy.Rules["sql"] = append(legacy.Rules["sql"], oldBenchmark)
+	legacy.Rules["xss"] = append(legacy.Rules["xss"], oldAlert)
+	legacy.CustomRules = []CustomRule{{Pattern: oldAlert, Label: "custom rule"}}
+	if err := saveWafConfig(legacy); err != nil {
+		t.Fatal(err)
+	}
+	updated := loadWafConfig()
+	if slices.Contains(updated.Rules["sql"], oldBenchmark) || !slices.Contains(updated.Rules["sql"], wafBenchmarkCall) ||
+		slices.Contains(updated.Rules["xss"], oldAlert) {
+		t.Fatal("legacy built-in rules were not updated")
+	}
+	if !slices.Equal(updated.CustomRules, legacy.CustomRules) {
+		t.Fatal("updating built-in rules modified the custom rule")
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"kunpanel/internal/logsx"
 	"kunpanel/internal/nativenginx"
 	"kunpanel/internal/util"
 	"kunpanel/internal/websites"
@@ -97,7 +98,16 @@ func prepareNativeWafLogs() error {
 	if err := os.Chmod(dir, 0o750); err != nil {
 		return err
 	}
-	for _, name := range []string{"waf.log", "waf.log.old"} {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		_, hourly := logsx.WAFLogHour(name)
+		if !hourly && name != "waf.log" && name != "waf.log.old" {
+			continue
+		}
 		file, err := openWafLog(filepath.Join(dir, name))
 		if os.IsNotExist(err) {
 			continue

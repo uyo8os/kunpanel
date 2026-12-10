@@ -126,18 +126,26 @@ func Run(o Options) error {
 	// WAF 每日巡检和威胁摘要
 	go func() {
 		defer recoverPanic("waf-digest")
+		maintain := func(now time.Time) {
+			if err := plugins.PruneWafLogs(now); err != nil {
+				log.Printf("[WAF 日志保留] %v", err)
+			}
+			if err := plugins.RunScheduledWafAutoBan(now); err != nil {
+				log.Printf("[WAF 自动封禁] %v", err)
+			}
+		}
+		maintain(time.Now())
+		maintenance := time.NewTicker(15 * time.Minute)
+		defer maintenance.Stop()
 		t := time.NewTicker(24 * time.Hour)
 		defer t.Stop()
 		for {
 			select {
 			case <-stop:
 				return
+			case now := <-maintenance.C:
+				maintain(now)
 			case <-t.C:
-				if plugins.WafActive() && plugins.GetWafSettings().AutoBanEnable {
-					if _, _, err := plugins.RunWafAutoBan(0); err != nil {
-						log.Printf("[WAF 自动封禁] %v", err)
-					}
-				}
 				d := plugins.WafDailyDigest()
 				if d.Total > 0 {
 					notifyx.Add("waf", fmt.Sprintf("WAF 昨日拦截 %d 次攻击", d.Total),

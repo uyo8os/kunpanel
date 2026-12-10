@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"kunpanel/internal/config"
 )
@@ -133,8 +134,25 @@ func classifyWAFLog(name string) logAction {
 	case "waf.log.old":
 		return removeArchive
 	default:
+		if _, ok := WAFLogHour(name); ok {
+			return removeArchive
+		}
 		return keepLog
 	}
+}
+
+// WAFLogHour recognizes both generations of a UTC hourly WAF log.
+func WAFLogHour(name string) (time.Time, bool) {
+	name, ok := strings.CutPrefix(name, "waf-")
+	if !ok {
+		return time.Time{}, false
+	}
+	name, ok = strings.CutSuffix(strings.TrimSuffix(name, ".old"), ".log")
+	if !ok {
+		return time.Time{}, false
+	}
+	hour, err := time.Parse("2006010215", name)
+	return hour, err == nil
 }
 
 func containsPath(dir, file string) bool {

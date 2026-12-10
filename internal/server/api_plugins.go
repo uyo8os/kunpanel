@@ -227,6 +227,7 @@ func wafInstalledNow() bool {
 }
 
 func (s *Server) handleWafLogs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	n := atoiDefault(r.URL.Query().Get("n"), 200)
 	list, err := plugins.WafLogs(n)
 	if err != nil {

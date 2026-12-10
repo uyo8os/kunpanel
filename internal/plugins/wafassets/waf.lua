@@ -12,8 +12,7 @@ local inet_pton, inet_ntop = ffi.C.inet_pton, ffi.C.inet_ntop
 
 local CONF_PATH = "/usr/local/kunwaf/config.json"
 local LOG_DIR   = "/usr/local/kunwaf/logs"
-local LOG_PATH  = LOG_DIR .. "/waf.log"
-local LOG_MAX   = 5 * 1024 * 1024
+local LOG_MAX   = 8 * 1024 * 1024
 local ip = ngx.var.remote_addr
 local uri = ngx.var.request_uri
 local request_path = ngx.var.uri
@@ -70,27 +69,39 @@ local function load_conf()
     return cached.config
 end
 
-local function rotate_if_needed()
-    local f = io.open(LOG_PATH, "r")
+local function rotate_if_needed(path)
+    local f = io.open(path, "r")
     if not f then return end
     local size = f:seek("end"); f:close()
-    if size > LOG_MAX then os.rename(LOG_PATH, LOG_PATH .. ".old") end
+    if size and size >= LOG_MAX then
+        local dict = ngx.shared.kunwaf_cc
+        local lock = "log-rotation:" .. path
+        if dict and dict:safe_add(lock, true, 1) then
+            f = io.open(path, "r")
+            if f then
+                size = f:seek("end"); f:close()
+                if size and size >= LOG_MAX then os.rename(path, path .. ".old") end
+            end
+        end
+    end
 end
 
 local function write_log(rule, detail, action)
     pcall(function()
-        rotate_if_needed()
+        local now = ngx.time()
+        local path = LOG_DIR .. "/waf-" .. os.date("!%Y%m%d%H", now) .. ".log"
+        rotate_if_needed(path)
         local entry = json.encode({
-            time = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+            time = os.date("!%Y-%m-%dT%H:%M:%SZ", now),
             ip = ip, host = ngx.var.host,
-            method = ngx.req.get_method(), uri = string.sub((uri:match("^[^?]*") or ""), 1, 512),
-            request_id = ngx.var.request_id, redacted = true,
+            method = ngx.req.get_method(), uri = uri,
+            ua = ngx.var.http_user_agent or "", request_id = ngx.var.request_id,
             rule = rule, label = RULE_LABELS[rule] or rule,
             detail = detail or "", action = action or "block",
             mode = MODE_LABELS[active_mode],
         })
         if entry then
-            local w = io.open(LOG_PATH, "a")
+            local w = io.open(path, "a")
             if w then w:write(entry, "\n"); w:close() end
         end
     end)
@@ -104,7 +115,7 @@ local function rule_match(value, pat)
         if not bad_rules[pat] then bad_rules[pat] = true; write_log("rule_error", pat) end
         return false
     end
-    return from ~= nil
+    return from
 end
 
 local function in_list(value, list)
@@ -313,7 +324,18 @@ local function challenge_html(title, inner, auto_reload)
     (auto_reload or "") .. '</body></html>'
 end
 
-local function serve_challenge(conf, kind)
+local function captcha_key(id)
+    return site_scope .. "captcha:" .. id
+end
+
+local function captcha_target(value)
+    if value:sub(1, 1) ~= "/" or value:sub(1, 2) == "//" or value:find("[\\%c#]") then
+        return "/"
+    end
+    return value
+end
+
+local function serve_challenge(conf, kind, return_to)
     local issue = tostring(math.floor(ngx.now()))
     local inner, script = "", ""
 
@@ -322,7 +344,13 @@ local function serve_challenge(conf, kind)
         local seed = math.floor((ngx.now() * 1000) % 1000000) + ngx.worker.pid()
         local a = seed % 8 + 2
         local b = math.floor(seed / 7) % 8 + 2
-        local payload = issue .. "|" .. a .. "|" .. b
+        local id = ngx.var.request_id
+        local saved, err = ngx.shared.kunwaf_cc:safe_set(captcha_key(id), captcha_target(return_to or uri), 300)
+        if not saved then
+            ngx.log(ngx.ERR, "KunPanel WAF could not store CAPTCHA state: ", err)
+            return ngx.exit(503)
+        end
+        local payload = issue .. "|" .. a .. "|" .. b .. "|" .. id
         local tok = ngx.encode_base64(payload) .. "." .. cc_hmac(conf, payload .. "|" .. ip)
         inner = '<h1>访问验证</h1><p>检测到异常请求频率,请输入算式结果继续访问</p><div class="q">' .. a .. ' + ' .. b .. ' = ?</div>' ..
             '<form method="GET"><input type="hidden" name="__kcc_tok" value="' .. tok .. '">' ..
@@ -411,19 +439,19 @@ local function cc_captcha_verify(conf)
     local payload = ngx.decode_base64(b64)
     if not payload then return end
     if cc_hmac(conf, payload .. "|" .. ip) ~= sig then return end
-    local issue, a, b = string.match(payload, "^(%d+)|(%d+)|(%d+)$")
+    local issue, a, b, id = string.match(payload, "^(%d+)|(%d+)|(%d+)|(%x+)$")
     if not issue then return end
     local now = ngx.now()
-    if (now - tonumber(issue)) > 300 then return end -- 验证码 5 分钟内有效
-    if tonumber(ans) ~= tonumber(a) + tonumber(b) then return end
+    if now - tonumber(issue) > 300 or tonumber(issue) - now > 30 then return end
+    local dict = ngx.shared.kunwaf_cc
+    local target = dict:get(captcha_key(id))
+    if not target then return end
+    dict:delete(captcha_key(id))
+    if tonumber(ans) ~= tonumber(a) + tonumber(b) then return target end
     -- 通过:颁发 HttpOnly 放行 Cookie 并跳回
     local val = cc_hmac(conf, ip .. "|" .. issue)
     ngx.header["Set-Cookie"] = cc_cookie_name .. "=" .. val .. "." .. issue .. "; Path=/; Max-Age=" .. (tonumber(conf.cc_clear_ttl) or 3600) .. "; HttpOnly; SameSite=Lax"
-    local host_uri = string.match(uri, "^([^?]*)") or "/"
-    if host_uri:sub(1, 1) ~= "/" or host_uri:sub(1, 2) == "//" or host_uri:find("[\\%c]") then
-        host_uri = "/"
-    end
-    return ngx.redirect(host_uri)
+    return ngx.redirect(captcha_target(target))
 end
 
 -- CC 防护
@@ -711,9 +739,9 @@ method_whitelist_check(conf)
 -- 规则扫描
 local targets = {}
 local seen_targets = {}
-local function add_unique(value, source)
+local function add_unique(value, source, raw)
     if value ~= "" and not seen_targets[value] then
-        targets[#targets + 1] = { value = value, source = source }
+        targets[#targets + 1] = { value = value, source = source, raw = raw or value }
         seen_targets[value] = true
     end
 end
@@ -727,14 +755,14 @@ local function add_target(raw, source)
     for _ = 1, 2 do
         local decoded = ngx.unescape_uri(current)
         if decoded == current then break end
-        add_unique(decoded, source)
-        add_unique((decoded:gsub("%+", " ")), source)
+        add_unique(decoded, source, raw)
+        add_unique((decoded:gsub("%+", " ")), source, raw)
         current = decoded
     end
 end
+add_target(ua, "User-Agent")
 add_target(ngx.var.args or "", "查询参数")
 add_target(uri, "请求 URI")
-add_target(ua, "User-Agent")
 add_target(ngx.var.http_referer or "", "Referer")
 
 -- Reject NUL bytes in URI forms. Percent encoding alone is valid input.
@@ -782,7 +810,7 @@ if body and body ~= "" then
         for fn in string.gmatch(body, 'filename%s*=%s*"([^"]*)"') do
             local ext = string.match(string.lower(fn), "%.([%a%d]+)$")
             if ext and DangerousUploadExt[ext] then
-                block_or_alert(conf, "upload_block", "文件扩展名: " .. ext)
+                block_or_alert(conf, "upload_block", "文件名: " .. fn:sub(1, 512))
             end
         end
     end
@@ -791,16 +819,25 @@ end
 
 local rg = conf.rule_groups or {}
 local rules = conf.rules or {}
+local function log_detail(target, offset)
+    local start = target.raw == target.value and math.max(1, offset - 100) or 1
+    return target.source .. " | " .. target.raw:sub(start, start + 511)
+end
 for group, pats in pairs(rules) do
     -- 规则组独立开关
     if rg[group] ~= false and type(pats) == "table" then
         for _, target in ipairs(targets) do
             local matched
-            for _, pat in ipairs(pats) do
-                if rule_match(target.value, pat) then
-                    block_or_alert(conf, group, target.source)
-                    matched = true
-                    break
+            -- Scanner product names in documentation paths and search queries
+            -- are ordinary content. Match these signatures in the client UA.
+            if group ~= "scan" or target.source == "User-Agent" then
+                for _, pat in ipairs(pats) do
+                    local offset = rule_match(target.value, pat)
+                    if offset then
+                        block_or_alert(conf, group, log_detail(target, offset))
+                        matched = true
+                        break
+                    end
                 end
             end
             if matched then break end
@@ -815,17 +852,19 @@ if type(customs) ~= "table" then customs = {} end
 for _, cr in ipairs(customs) do
     if cr and cr.pattern and cr.pattern ~= "" then
         for _, target in ipairs(targets) do
-            if rule_match(target.value, cr.pattern) then
+            local offset = rule_match(target.value, cr.pattern)
+            if offset then
                 local label = cr.label ~= "" and cr.label
-                block_or_alert(conf, "custom", (label and (label .. " | ") or "") .. target.source)
+                block_or_alert(conf, "custom", (label and (label .. " | ") or "") .. log_detail(target, offset))
                 break
             end
         end
     end
 end
 if challenge then
+    local return_to
     if challenge == "captcha" and ngx.req.get_method() == "GET" and ngx.var.arg___kcc_ans then
-        cc_captcha_verify(conf)
+        return_to = cc_captcha_verify(conf)
     end
-    return serve_challenge(conf, challenge)
+    return serve_challenge(conf, challenge, return_to)
 end
