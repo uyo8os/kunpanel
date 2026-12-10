@@ -142,3 +142,26 @@ server {
 		t.Fatalf("error log: path=%q found=%t err=%v", path, found, err)
 	}
 }
+
+func TestApplySiteWAFRestoresMissingHookAndPreservesExtraDirectives(t *testing.T) {
+	const hook = "access_by_lua_file /usr/local/kunwaf/waf.lua;"
+	const manual = "add_header X-Custom keep; # keep comment\n"
+	before := "server { server_name a.test alias.test; " + hook + " }\n" +
+		"server { server_name sub.a.test; " + hook + " }"
+	state := "set " + SiteWAFVariable + " 0;"
+	after := strings.ReplaceAll(before, hook, state+" "+hook)
+	live := strings.Replace(before, hook, manual, 1)
+	applied, err := ApplySiteSettings(live, before, after)
+	if err != nil || strings.Count(applied, state) != 2 || strings.Count(applied, hook) != 2 || !strings.Contains(applied, manual) {
+		t.Fatalf("failed to apply WAF to both vhosts: %v\n%s", err, applied)
+	}
+	enabled := strings.ReplaceAll(after, " 0;", " 1;")
+	applied, err = ApplySiteSettings(applied, after, enabled)
+	if err != nil || strings.Contains(applied, state) || strings.Count(applied, "set "+SiteWAFVariable+" 1;") != 2 {
+		t.Fatalf("failed to enable both vhosts: %v\n%s", err, applied)
+	}
+	conflict := strings.Replace(before, hook, "access_by_lua_file /custom/handler.lua;", 1)
+	if _, err := ApplySiteSettings(conflict, before, after); err == nil {
+		t.Fatal("expected the custom Lua handler to be preserved and reported as a conflict")
+	}
+}

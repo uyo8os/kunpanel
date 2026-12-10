@@ -501,9 +501,13 @@ local uri = ngx.var.request_uri
 local ua = ngx.var.http_user_agent or ""
 local host = ngx.var.host
 
--- 站点级 WAF 开关:site_off 列表中的 host 不启用 WAF(纯 API/内网站点)
-for _, off in ipairs(conf.site_off or {}) do
-    if off == host then return end
+-- Explicit choices are scoped to the selected Nginx virtual server.
+local site_waf = ngx.var.kunpanel_site_waf
+if site_waf == "0" then return end
+if site_waf ~= "1" and type(conf.site_off) == "table" then
+    for _, off in ipairs(conf.site_off) do
+        if off == host then return end
+    end
 end
 
 -- 蜜罐诱捕:访问假后台/敏感伪装路径的 IP 立即长期封禁(默认 24h)

@@ -283,6 +283,14 @@ func UpdateSiteIndex(id, index string) (SiteSettings, error) {
 	})
 }
 
+func UpdateSiteWAF(id string, enabled bool) error {
+	_, err := updateSiteSettings(id, func(site *Site) error {
+		site.WAFEnabled = &enabled
+		return nil
+	})
+	return err
+}
+
 func ensureDirectoryMounts(site Site, mode ReloadMode) error {
 	if mode.Mode == "container" && (!underRootsDir(site.Root) || site.Type == "phpfpm") {
 		if err := appstore.EnsureWebrootMount(strings.TrimPrefix(mode.Target, "kun-"), site.Root, io.Discard); err != nil {

@@ -11,6 +11,11 @@ type siteField struct {
 	name     string
 }
 
+const SiteWAFVariable = "$kunpanel_site_waf"
+
+var siteWAFState = siteField{name: "set " + SiteWAFVariable}
+var siteWAFHook = siteField{name: "access_by_lua_file"}
+
 type siteBlock struct {
 	configDirective
 	names  string
@@ -61,6 +66,16 @@ func siteBlocks(conf string) ([]siteBlock, error) {
 				d.spans = d.spans[:1]
 			}
 		case "root", "index", "proxy_pass", "fastcgi_pass":
+		case "access_by_lua_file":
+			if location != "" {
+				continue
+			}
+		case "set":
+			if location != "" || len(d.spans) != 2 || conf[d.spans[0][0]:d.spans[0][1]] != SiteWAFVariable {
+				continue
+			}
+			key = siteWAFState
+			d.spans = d.spans[1:]
 		case "proxy_set_header":
 			if len(d.spans) < 2 || !strings.EqualFold(conf[d.spans[0][0]:d.spans[0][1]], "Host") {
 				continue
@@ -157,6 +172,7 @@ func ApplySiteSettings(active, before, after string) (string, error) {
 }
 
 func patchSiteBlock(active, before, after string, live, prior, updated siteBlock) ([]configEdit, error) {
+	wafChanged := !slices.Equal(siteFieldValues(before, prior.fields[siteWAFState]), siteFieldValues(after, updated.fields[siteWAFState]))
 	keys := make(map[siteField]bool)
 	for key := range prior.fields {
 		keys[key] = true
@@ -168,11 +184,18 @@ func patchSiteBlock(active, before, after string, live, prior, updated siteBlock
 	for key := range keys {
 		oldFields, newFields, liveFields := prior.fields[key], updated.fields[key], live.fields[key]
 		was, now := siteFieldValues(before, oldFields), siteFieldValues(after, newFields)
-		if slices.Equal(was, now) {
+		wafField := wafChanged && (key == siteWAFState || key == siteWAFHook)
+		if !wafField && slices.Equal(was, now) {
 			continue
 		}
 		got := siteFieldValues(active, liveFields)
 		if slices.Equal(got, now) {
+			continue
+		}
+		if wafField && len(newFields) == 1 && len(liveFields) == 0 {
+			field := newFields[0]
+			position := live.start + 1
+			edits = append(edits, configEdit{position, position, "\n    " + after[field.start:field.end+1] + "\n"})
 			continue
 		}
 		log := key.name == "access_log" || key.name == "error_log"

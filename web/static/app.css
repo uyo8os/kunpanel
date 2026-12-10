@@ -1095,6 +1095,7 @@ button.hub-tab:hover { background-color: var(--primary-light); }
 }
 .waf-lists-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 20px; }
 .waf-nowrap { white-space: nowrap; }
+.waf-site-switch { border: 0; vertical-align: middle; }
 .waf-log-table td:nth-child(4), .waf-log-table td:nth-child(5) { word-break: break-all; }
 
 /* WAF v2.61:全局设置 = 左侧锚点导航 + 右侧分组卡片 + 吸底保存栏 */

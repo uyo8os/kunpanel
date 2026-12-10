@@ -6931,6 +6931,7 @@ PAGES.plugins = {
   tabsDef: [
     { key: "overview", label: "总览" },
     { key: "global", label: "全局设置" },
+    { key: "sites", label: "站点配置" },
     { key: "cc", label: "CC 防御" },
     { key: "lists", label: "黑白名单" },
     { key: "logs", label: "拦截日志" },
@@ -6997,6 +6998,7 @@ PAGES.plugins = {
       if (label) label.textContent = st.enabled ? "防护开启" : "防护关闭";
       api("/waf/settings", { method: "POST", body: st }).then(function() {
         toast(st.enabled ? "WAF 防护已开启" : "WAF 防护已关闭", st.enabled ? "success" : "warning");
+        if (self.tab === "sites" && el.isConnected) self.tabSites(qs("#waf-body", el));
       }).catch(function(e) {
         toast(e.message, "error");
         st.enabled = !st.enabled;
@@ -7023,8 +7025,55 @@ PAGES.plugins = {
     this.renderTab(qs("#waf-body", el));
   },
   renderTab(body) {
-    var map = { overview: "tabOverview", global: "tabGlobal", cc: "tabCC", lists: "tabLists", logs: "tabLogs" };
+    var map = { overview: "tabOverview", global: "tabGlobal", sites: "tabSites", cc: "tabCC", lists: "tabLists", logs: "tabLogs" };
     if (this[map[this.tab]]) this[map[this.tab]](body);
+  },
+  async tabSites(body) {
+    const panel = document.createElement("div");
+    panel.innerHTML = skeletonTable(4, 3);
+    body.replaceChildren(panel);
+    let data;
+    try { data = await api("/waf/sites"); }
+    catch (e) { panel.innerHTML = emptyState("warn", "加载站点失败", e.message); return; }
+    if (!panel.isConnected) return;
+
+    const sites = data.sites || [];
+    const siteName = site => site.name || (site.domains || [])[0] || site.id;
+    function status(site) {
+      if (!site.enabled) return stateTag(false, "", "已关闭");
+      if (!site.site_enabled) return stateTag(false, "", "网站已停用");
+      if (!data.global_enabled) return stateTag(false, "", "等待全局开启");
+      if (site.legacy_exemptions) return stateTag(false, "", "有域名例外");
+      return stateTag(true, "已开启");
+    }
+    panel.innerHTML = '<p class="help" style="margin:0 0 12px">' +
+      (data.global_enabled ? "站点开关同时适用于该站点的绑定域名和子域名。" : "全局防护已关闭，站点设置会在全局防护开启后生效。") + '</p>' +
+      tableHTML([
+        { title: "站点", render: site => '<b>' + esc(siteName(site)) + '</b>' },
+        { title: "域名", render: site => (site.domains || []).map(esc).join("<br>") },
+        { title: "端口", width: "90px", render: site => esc(site.port || "—") },
+        { title: "防护状态", width: "140px", render: site => '<span data-waf-status>' + status(site) + '</span>' },
+        { title: "防护开关", width: "100px", render: site => '<button type="button" role="switch" class="switch waf-site-switch' +
+          (site.enabled ? " on" : "") + '" aria-checked="' + site.enabled + '" aria-label="' + esc(siteName(site) + " 的 WAF 防护") +
+          '" data-waf-site="' + esc(site.id) + '"></button>' },
+      ], sites, "暂无站点", "globe");
+
+    qsa("[data-waf-site]", panel).forEach(button => {
+      button.onclick = async () => {
+        const site = sites.find(row => row.id === button.dataset.wafSite);
+        button.disabled = true;
+        try {
+          const result = await api("/waf/site-toggle", { method: "POST", body: { site_id: site.id, enabled: !site.enabled } });
+          site.enabled = result.enabled;
+          site.legacy_exemptions = false;
+          button.classList.toggle("on", site.enabled);
+          button.setAttribute("aria-checked", site.enabled);
+          qs("[data-waf-status]", button.closest("tr")).innerHTML = status(site);
+          toast(site.enabled ? "已开启站点 WAF" : "已关闭站点 WAF");
+        } catch (e) { toast(e.message, "error"); }
+        finally { button.disabled = false; }
+      };
+    });
   },
   /* ---- 总览 ---- */
   async tabOverview(body) {

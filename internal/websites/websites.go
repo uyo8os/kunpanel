@@ -69,6 +69,7 @@ type Site struct {
 	ProxyHost   string `json:"proxy_host,omitempty"`
 	Port        int    `json:"port"` // 监听端口,默认 80
 	Enabled     bool   `json:"enabled"`
+	WAFEnabled  *bool  `json:"waf_enabled,omitempty"`
 	SslCertID   string `json:"ssl_cert_id"`  // 绑定的证书 ID,空 = 未启用 HTTPS
 	SslRedirect bool   `json:"ssl_redirect"` // HTTP 强制跳转 HTTPS
 	AuthEnabled bool   `json:"auth_enabled"` // 密码访问(HTTP Basic Auth)
@@ -190,7 +191,7 @@ type ReloadMode struct {
 	Target string `json:"target"`
 }
 
-// WafEnabled 由插件模块注入(plugins.Init);返回 true 时新站点配置自动注入 WAF 防护
+// WafEnabled reports whether the container WAF engine is installed.
 var WafEnabled func() bool
 
 func wafAccessDirective(mode ReloadMode) string {
@@ -1064,6 +1065,13 @@ func renderSiteConf(site Site, mode ReloadMode) (string, error) {
 		b.WriteString("}\n\n")
 	}
 	wafAccess := wafAccessDirective(mode)
+	if wafAccess != "" && s.WAFEnabled != nil {
+		state := "0"
+		if *s.WAFEnabled {
+			state = "1"
+		}
+		wafAccess = "    set " + nativenginx.SiteWAFVariable + " " + state + ";\n" + wafAccess
+	}
 	challengeRoot := s.Root
 	root := siteDocumentRoot(*s)
 	if mode.Mode == "container" && s.Type != "phpfpm" && underRootsDir(s.Root) {

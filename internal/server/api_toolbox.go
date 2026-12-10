@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"time"
 
 	"kunpanel/internal/fwmgmt"
@@ -179,37 +178,29 @@ func (s *Server) handleWafSiteOff(w http.ResponseWriter, r *http.Request) {
 
 // handleWafSiteToggle 站点级 WAF 开关切换
 func (s *Server) handleWafSiteToggle(w http.ResponseWriter, r *http.Request) {
-	lock := plugins.WafLock()
-	lock.Lock()
-	defer lock.Unlock()
 	var req struct {
+		SiteID  string `json:"site_id"`
 		Host    string `json:"host"`
-		Enabled bool   `json:"enabled"`
+		Enabled *bool  `json:"enabled"`
 	}
-	if err := readJSON(r, &req); err != nil || req.Host == "" {
+	if err := readJSON(r, &req); err != nil || req.Enabled == nil || (req.SiteID == "" && req.Host == "") {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	st := plugins.GetWafSettings()
-	off := map[string]bool{}
-	for _, h := range st.SiteOff {
-		off[h] = true
+	if req.SiteID != "" {
+		if err := plugins.SetWafSite(req.SiteID, *req.Enabled); err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		OK(w, map[string]any{"site_id": req.SiteID, "enabled": *req.Enabled})
+		return
 	}
-	if req.Enabled {
-		delete(off, req.Host)
-	} else {
-		off[req.Host] = true
-	}
-	st.SiteOff = nil
-	for h := range off {
-		st.SiteOff = append(st.SiteOff, h)
-	}
-	sort.Strings(st.SiteOff)
-	if err := plugins.SaveWafSettings(st); err != nil {
+	if err := plugins.SetWafHost(req.Host, *req.Enabled); err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	OK(w, map[string]any{"host": req.Host, "enabled": req.Enabled})
+	invalidateWafInfo()
+	OK(w, map[string]any{"host": req.Host, "enabled": *req.Enabled})
 }
 
 // handleWafAutoBanStatus 自动封禁状态(阈值/当前清单)

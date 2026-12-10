@@ -61,14 +61,14 @@ func wafInstalled() bool {
 	return !nativeWafSnippetPresent() && exists(wafConfSnippet())
 }
 
-// WafActive WAF 是否生效(已安装且总开关开启)——供网站模块生成配置时调用
+// WafActive reports whether WAF is installed and globally enabled.
 func WafActive() bool {
 	return wafInstalled() && GetWafSettings().Enabled
 }
 
 // Init 注入网站模块钩子
 func Init() {
-	websites.WafEnabled = WafActive
+	websites.WafEnabled = wafInstalled
 	_ = loadWafConfig() // 触发旧版规则迁移(?i 内联标志清理)
 	syncWafLua()
 }
@@ -82,8 +82,12 @@ func Init() {
 func syncWafLua() {
 	if nativenginx.Installed() {
 		if nativenginx.WAFConfigured() && nativeWafSnippetPresent() {
-			if changed, err := syncNativeWafScript(); err == nil && changed && nativenginx.Status() == "running" {
-				_ = websites.Reload()
+			changed, _ := syncNativeWafScript()
+			restore, _ := syncNativeWafSiteDefault()
+			if (changed || restore != nil) && nativenginx.Status() == "running" {
+				if err := websites.Reload(); err != nil && restore != nil {
+					_ = restore()
+				}
 			}
 		}
 		return

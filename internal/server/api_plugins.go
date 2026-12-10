@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"kunpanel/internal/plugins"
 	"kunpanel/internal/taskx"
+	"kunpanel/internal/websites"
 )
 
 func (s *Server) handlePluginList(w http.ResponseWriter, r *http.Request) {
@@ -134,6 +136,46 @@ func (s *Server) handleWafSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	invalidateWafInfo()
 	OK(w, map[string]any{"active": plugins.WafActive()})
+}
+
+func (s *Server) handleWafSites(w http.ResponseWriter, r *http.Request) {
+	sites, err := websites.List()
+	if err != nil {
+		Fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	settings := plugins.GetWafSettings()
+	legacy := make(map[string]bool, len(settings.SiteOff))
+	for _, host := range settings.SiteOff {
+		legacy[host] = true
+	}
+	type siteStatus struct {
+		ID          string   `json:"id"`
+		Name        string   `json:"name"`
+		Domains     []string `json:"domains"`
+		Port        int      `json:"port"`
+		SiteEnabled bool     `json:"site_enabled"`
+		Enabled     bool     `json:"enabled"`
+		Legacy      bool     `json:"legacy_exemptions,omitempty"`
+	}
+	rows := make([]siteStatus, 0, len(sites))
+	for _, site := range sites {
+		domains := strings.Fields(site.Domain)
+		for _, sub := range site.Subs {
+			domains = append(domains, sub.SubDomain)
+		}
+		row := siteStatus{
+			ID: site.ID, Name: site.Alias, Domains: domains, Port: site.Port, SiteEnabled: site.Enabled,
+			Enabled: site.WAFEnabled == nil || *site.WAFEnabled,
+		}
+		if site.WAFEnabled == nil {
+			for _, host := range domains {
+				row.Legacy = row.Legacy || legacy[strings.ToLower(host)]
+			}
+		}
+		rows = append(rows, row)
+	}
+	OK(w, map[string]any{"global_enabled": settings.Enabled, "sites": rows})
 }
 
 func wafInstalledNow() bool {
