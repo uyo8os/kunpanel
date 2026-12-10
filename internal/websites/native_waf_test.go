@@ -90,6 +90,28 @@ exit 0
 	bPath := filepath.Join(confDir(), "site_b.conf")
 	write(bPath, "# separate website\n", 0o644)
 
+	disabledRule := false
+	policy := &SiteWAFPolicy{RuleGroups: map[string]bool{"sql": false}, UploadEnabled: &disabledRule}
+	if err := UpdateSiteWAFPolicy(a.ID, policy); err != nil {
+		t.Fatal(err)
+	}
+	a, err = GetSite(a.ID)
+	if err != nil || a.WAFPolicy == nil || a.WAFPolicy.UploadEnabled == nil || *a.WAFPolicy.UploadEnabled || a.WAFEnabled != nil {
+		t.Fatalf("failed to save separate site policy while inheriting the switch: %+v, %v", a, err)
+	}
+	configured, err := os.ReadFile(aPath)
+	if err != nil || strings.Count(string(configured), `set $kunpanel_site_waf "i:site_a:`) != 2 {
+		t.Fatalf("expected scoped policies for the site's main and subdomain blocks: %v\n%s", err, configured)
+	}
+	if err := UpdateSiteWAFPolicy(a.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	inherited, err := os.ReadFile(aPath)
+	if err != nil || strings.Contains(string(inherited), nativenginx.SiteWAFVariable) ||
+		strings.Count(string(inherited), "access_by_lua_file") != 2 || !strings.Contains(string(inherited), "# custom site notes") {
+		t.Fatalf("resetting overrides changed inherited hooks or custom config: %v\n%s", err, inherited)
+	}
+
 	if err := UpdateSiteWAF(a.ID, false); err != nil {
 		t.Fatal(err)
 	}

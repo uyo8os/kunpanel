@@ -525,6 +525,27 @@ var wafSettingsMu sync.Mutex
 // WafLock 返回 WAF 设置读写锁,用于"读-改-写"整体序列的互斥
 func WafLock() *sync.Mutex { return &wafSettingsMu }
 
+func validWafCCMode(mode string) bool {
+	switch mode {
+	case "", "rate", "jump", "js", "cf", "slider", "click", "captcha":
+		return true
+	default:
+		return false
+	}
+}
+
+func ensureWafCCSecret(settings *WafSettings) error {
+	if len(settings.CcSecret) >= 32 {
+		return nil
+	}
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Errorf("生成 CC 签名密钥失败：%w", err)
+	}
+	settings.CcSecret = hex.EncodeToString(b)
+	return nil
+}
+
 func SaveWafSettings(s WafSettings) error {
 	wafSettingsMu.Lock()
 	defer wafSettingsMu.Unlock()
@@ -534,9 +555,7 @@ func SaveWafSettings(s WafSettings) error {
 	if s.CcInterval < 1 || s.CcInterval > 3600 {
 		return fmt.Errorf("CC 统计窗口应在 1-3600 秒之间")
 	}
-	switch s.CcMode {
-	case "", "rate", "jump", "js", "cf", "slider", "click", "captcha":
-	default:
+	if !validWafCCMode(s.CcMode) {
 		return fmt.Errorf("未知 CC 防御模式")
 	}
 	if s.CcMode == "" {
@@ -545,12 +564,8 @@ func SaveWafSettings(s WafSettings) error {
 	if s.CcClearTTL <= 0 || s.CcClearTTL > 86400 {
 		s.CcClearTTL = 3600
 	}
-	if s.CcSecret == "" || len(s.CcSecret) < 32 {
-		b := make([]byte, 24)
-		if _, err := rand.Read(b); err != nil {
-			return fmt.Errorf("生成 CC 签名密钥失败")
-		}
-		s.CcSecret = hex.EncodeToString(b)
+	if err := ensureWafCCSecret(&s); err != nil {
+		return err
 	}
 	clean := func(list []string, max int) ([]string, error) {
 		if len(list) > max {

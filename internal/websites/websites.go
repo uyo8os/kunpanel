@@ -66,14 +66,15 @@ type Site struct {
 	ProxyTo        string          `json:"proxy_to"`
 	// 反代/PHP 站点发送给上游的 Host 头:空 = $http_host(默认),
 	// 可自定义域名或变量(如 api.example.com、$host)
-	ProxyHost   string `json:"proxy_host,omitempty"`
-	Port        int    `json:"port"` // 监听端口,默认 80
-	Enabled     bool   `json:"enabled"`
-	WAFEnabled  *bool  `json:"waf_enabled,omitempty"`
-	SslCertID   string `json:"ssl_cert_id"`  // 绑定的证书 ID,空 = 未启用 HTTPS
-	SslRedirect bool   `json:"ssl_redirect"` // HTTP 强制跳转 HTTPS
-	AuthEnabled bool   `json:"auth_enabled"` // 密码访问(HTTP Basic Auth)
-	AuthUser    string `json:"auth_user,omitempty"`
+	ProxyHost   string         `json:"proxy_host,omitempty"`
+	Port        int            `json:"port"` // 监听端口,默认 80
+	Enabled     bool           `json:"enabled"`
+	WAFEnabled  *bool          `json:"waf_enabled,omitempty"`
+	WAFPolicy   *SiteWAFPolicy `json:"waf_policy,omitempty"`
+	SslCertID   string         `json:"ssl_cert_id"`  // 绑定的证书 ID,空 = 未启用 HTTPS
+	SslRedirect bool           `json:"ssl_redirect"` // HTTP 强制跳转 HTTPS
+	AuthEnabled bool           `json:"auth_enabled"` // 密码访问(HTTP Basic Auth)
+	AuthUser    string         `json:"auth_user,omitempty"`
 	// 防盗链:静态资源 Referer 不在白名单时返回 403
 	HotlinkProtect bool   `json:"hotlink_protect"`
 	HotlinkAllow   string `json:"hotlink_allow,omitempty"` // 额外允许的 referer 域名(空格分隔)
@@ -1065,12 +1066,12 @@ func renderSiteConf(site Site, mode ReloadMode) (string, error) {
 		b.WriteString("}\n\n")
 	}
 	wafAccess := wafAccessDirective(mode)
-	if wafAccess != "" && s.WAFEnabled != nil {
-		state := "0"
-		if *s.WAFEnabled {
-			state = "1"
+	if wafAccess != "" {
+		directive, err := siteWAFDirective(site)
+		if err != nil {
+			return "", err
 		}
-		wafAccess = "    set " + nativenginx.SiteWAFVariable + " " + state + ";\n" + wafAccess
+		wafAccess = directive + wafAccess
 	}
 	challengeRoot := s.Root
 	root := siteDocumentRoot(*s)

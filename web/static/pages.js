@@ -6937,6 +6937,7 @@ PAGES.plugins = {
     { key: "logs", label: "拦截日志" },
   ],
   RULE_LABELS: { sql: "SQL 注入", xss: "XSS 跨站", lfi: "文件包含", cmd: "命令执行", scan: "扫描器" },
+  CC_MODE_LABELS: { rate: "限流拦截", jump: "5 秒跳转", js: "JS 无感验证", cf: "Cloudflare 风格", click: "点击验证", captcha: "算术验证码", slider: "滑块验证" },
   MODE_INFO: {
     block: { name: "拦截模式", desc: "命中规则直接返回 403,同时记录日志" },
     alert: { name: "告警模式", desc: "放行请求但记录,同一 IP 多次触发将按封禁策略临时封禁" },
@@ -7056,6 +7057,8 @@ PAGES.plugins = {
         { title: "防护开关", width: "100px", render: site => '<button type="button" role="switch" class="switch waf-site-switch' +
           (site.enabled ? " on" : "") + '" aria-checked="' + site.enabled + '" aria-label="' + esc(siteName(site) + " 的 WAF 防护") +
           '" data-waf-site="' + esc(site.id) + '"></button>' },
+        { title: "操作", width: "90px", render: site => '<button type="button" class="btn btn-sm btn-plain" data-waf-settings="' +
+          esc(site.id) + '">设置</button>' },
       ], sites, "暂无站点", "globe");
 
     qsa("[data-waf-site]", panel).forEach(button => {
@@ -7074,6 +7077,87 @@ PAGES.plugins = {
         finally { button.disabled = false; }
       };
     });
+    qsa("[data-waf-settings]", panel).forEach(button => {
+      button.onclick = () => {
+        const site = sites.find(row => row.id === button.dataset.wafSettings);
+        this.sitePolicyDialog(site.id, siteName(site));
+      };
+    });
+  },
+  async sitePolicyDialog(id, name) {
+    const m = modal({
+      title: "站点 WAF · " + name, width: 700,
+      body: '<div id="waf-site-policy">' + skeletonTable(3, 3) + '</div>',
+      footer: '<button class="btn btn-plain" data-act="inherit" disabled>恢复全局继承</button>' +
+        '<button class="btn btn-plain" data-act="cancel">取消</button>' +
+        '<button class="btn btn-primary" data-act="save" disabled>保存</button>',
+    });
+    const apiPath = "/waf/sites/" + encodeURIComponent(id) + "/settings";
+    const body = qs("#waf-site-policy", m.el);
+    const reset = qs('[data-act="inherit"]', m.el), save = qs('[data-act="save"]', m.el);
+    qs('[data-act="cancel"]', m.el).onclick = m.close;
+    let data;
+    try { data = await api(apiPath); }
+    catch (e) { body.innerHTML = emptyState("warn", "读取站点设置失败", e.message); return; }
+    if (!body.isConnected) return;
+
+    const policy = data.policy || {}, defaults = data.defaults || {};
+    const groupLabels = {
+      ...this.RULE_LABELS, webshell: "Webshell 木马", sensitive: "敏感文件下载",
+    };
+    function select(key, label, options, selected, fallback) {
+      return '<div class="form-item"><label for="waf-policy-' + key + '">' + label + '</label>' +
+        '<select class="select" id="waf-policy-' + key + '" data-policy-field="' + key + '">' +
+        '<option value="">沿用全局（' + esc(fallback) + '）</option>' +
+        Object.entries(options).map(([value, text]) => '<option value="' + esc(value) + '"' +
+          (String(selected) === value ? " selected" : "") + '>' + esc(text) + '</option>').join("") + '</select></div>';
+    }
+    function toggle(key, label, selected, fallback) {
+      return select(key, label, { true: "开启", false: "关闭" }, selected, fallback ? "开启" : "关闭");
+    }
+    function number(key, label, min, max, fallback) {
+      return '<div class="form-item"><label for="waf-policy-' + key + '">' + label + '</label>' +
+        '<input class="input" type="number" id="waf-policy-' + key + '" data-policy-field="' + key +
+        '" min="' + min + '" max="' + max + '" step="1" value="' + esc(policy[key] ?? "") +
+        '" placeholder="全局 ' + esc(defaults[key] || fallback) + '"></div>';
+    }
+    body.innerHTML = '<p class="help">站点规则适用于同站的绑定域名和子域名。留空或选择「沿用全局」会跟随全局设置。</p>' +
+      '<div class="waf-set-sec"><div class="waf-sec-head">' + I("shield") + '检测规则</div><div class="form-row2">' +
+      Object.entries(groupLabels).map(([key, label]) => toggle("rule-" + key, label,
+        policy.rule_groups?.[key], defaults.rule_groups?.[key] !== false)).join("") +
+      toggle("upload_enabled", "危险文件上传", policy.upload_enabled, defaults.upload_enabled !== false) +
+      '</div></div><div class="waf-set-sec"><div class="waf-sec-head">' + I("pulse") + 'CC 防御</div><div class="form-row2">' +
+      toggle("cc_enable", "防御开关", policy.cc_enable, defaults.cc_enable) +
+      select("cc_mode", "防御方式", this.CC_MODE_LABELS, policy.cc_mode,
+        this.CC_MODE_LABELS[defaults.cc_mode] || this.CC_MODE_LABELS.rate) +
+      number("cc_interval", "统计窗口（秒）", 1, 3600, 10) + number("cc_limit", "请求阈值（次）", 5, 100000, 120) +
+      number("cc_clear_ttl", "验证有效期（秒）", 1, 86400, 3600) +
+      '</div></div><div class="waf-set-sec"><div class="waf-sec-head">' + I("ban") + 'IP 临时封禁</div><div class="form-row2">' +
+      toggle("ip_ban_enable", "封禁开关", policy.ip_ban_enable, defaults.ip_ban_enable) +
+      number("ip_ban_threshold", "触发次数", 1, 100000, 10) +
+      number("ip_ban_duration", "封禁时长（秒）", 1, 2147483647, 600) + '</div></div>';
+    const fields = qsa("[data-policy-field]", body);
+    reset.disabled = save.disabled = false;
+    reset.onclick = () => fields.forEach(field => { field.value = ""; });
+    save.onclick = async () => {
+      const next = {}, ruleGroups = {};
+      for (const field of fields) {
+        if (!field.reportValidity()) return;
+        if (field.value === "") continue;
+        const key = field.dataset.policyField;
+        if (key.startsWith("rule-")) ruleGroups[key.slice(5)] = field.value === "true";
+        else if (field.type === "number") next[key] = field.valueAsNumber;
+        else next[key] = key === "cc_mode" ? field.value : field.value === "true";
+      }
+      if (Object.keys(ruleGroups).length) next.rule_groups = ruleGroups;
+      reset.disabled = save.disabled = true;
+      try {
+        await api(apiPath, { method: "PUT", body: next });
+        m.close();
+        toast("已保存站点 WAF 设置");
+      } catch (e) { toast(e.message, "error"); }
+      finally { reset.disabled = save.disabled = false; }
+    };
   },
   /* ---- 总览 ---- */
   async tabOverview(body) {

@@ -390,6 +390,8 @@ func (s *Server) registerAPI() {
 	m.Handle("POST /api/v1/firewall/ping", wrap(http.HandlerFunc(s.handleFwPing)))
 	m.Handle("GET /api/v1/waf/site-off", wrap(http.HandlerFunc(s.handleWafSiteOff)))
 	m.Handle("GET /api/v1/waf/sites", wrap(http.HandlerFunc(s.handleWafSites)))
+	m.Handle("GET /api/v1/waf/sites/{id}/settings", wrap(http.HandlerFunc(s.handleWafSiteSettings)))
+	m.Handle("PUT /api/v1/waf/sites/{id}/settings", wrap(http.HandlerFunc(s.handleWafSiteSettings)))
 	m.Handle("POST /api/v1/waf/site-toggle", wrap(http.HandlerFunc(s.handleWafSiteToggle)))
 	m.Handle("GET /api/v1/waf/auto-ban", wrap(http.HandlerFunc(s.handleWafAutoBanStatus)))
 	m.Handle("POST /api/v1/waf/auto-ban/run", wrap(http.HandlerFunc(s.handleWafAutoBanRun)))

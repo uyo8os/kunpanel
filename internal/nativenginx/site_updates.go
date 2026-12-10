@@ -198,6 +198,11 @@ func patchSiteBlock(active, before, after string, live, prior, updated siteBlock
 			edits = append(edits, configEdit{position, position, "\n    " + after[field.start:field.end+1] + "\n"})
 			continue
 		}
+		if key == siteWAFState && wafChanged && len(newFields) == 0 && len(liveFields) == 1 && slices.Equal(got, was) {
+			field := liveFields[0]
+			edits = append(edits, configEdit{field.start, field.end + 1, ""})
+			continue
+		}
 		log := key.name == "access_log" || key.name == "error_log"
 		matches := slices.Equal(got, was) || key.name == "server_name" && len(got) == 1 && len(was) == 1 && siteServerName(got[0]) == siteServerName(was[0])
 		if log && !matches {

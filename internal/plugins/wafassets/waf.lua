@@ -18,6 +18,8 @@ end
 
 local conf_cache, conf_at = nil, 0
 local bad_rules = {}
+local site_scope, cc_cookie_name = "", "kun_cc"
+local violation_counted = false
 
 local RULE_LABELS = {
     sql = "SQL 注入", xss = "XSS 跨站脚本", lfi = "文件包含/穿越",
@@ -141,51 +143,26 @@ local function block_page(rule_label, ip)
     return ngx.exit(403)
 end
 
--- 根据模式决定动作
-local function handle_detection(conf, rule, detail)
-    local mode = conf.mode or "block"
-    write_log(rule, detail, mode)
-    if mode == "monitor" then return end  -- 监控模式仅记录
-    if mode == "alert" then
-        -- 告警模式:记录但放行,计违规数
-        local dict = ngx.shared.kunwaf_viol
-        if dict and conf.ip_ban_enable then
-            local key = "v:" .. ngx.var.remote_addr
-            local newval = dict:incr(key, 1, 0, 3600)
-            if newval and newval >= (conf.ip_ban_threshold or 10) then
-                -- 加入临时封禁
-                local banDict = ngx.shared.kunwaf_ban
-                if banDict then banDict:set("b:" .. ngx.var.remote_addr, true, conf.ip_ban_duration or 600) end
-                dict:delete(key)
-                write_log("ip_ban", "auto ban after " .. newval .. " violations")
-            end
-        end
-    end
-    -- 拦截模式在调用方处理
-end
-
 local function block_or_alert(conf, rule, detail)
     local mode = conf.mode or "block"
-    if mode == "alert" then
-        write_log(rule, detail, "alert")
-        return  -- 告警模式放行
-    end
-    write_log(rule, detail)
+    write_log(rule, detail, mode)
+    if mode == "monitor" then return end
     -- 违规升级封禁:拦截/告警模式下,同一 IP 连续命中达阈值即自动临时封禁
-    -- (此前仅告警模式计数,拦截模式的持续攻击者不会升级封禁)
-    if conf.ip_ban_enable then
+    if conf.ip_ban_enable and not violation_counted then
+        violation_counted = true
         local vdict = ngx.shared.kunwaf_viol
         if vdict then
-            local vkey = "v:" .. (ngx.var.remote_addr or "")
+            local vkey = site_scope .. "v:" .. (ngx.var.remote_addr or "")
             local newval = vdict:incr(vkey, 1, 0, 3600)
             if newval and newval >= (conf.ip_ban_threshold or 10) then
                 local banDict2 = ngx.shared.kunwaf_ban
-                if banDict2 then banDict2:set("b:" .. (ngx.var.remote_addr or ""), true, conf.ip_ban_duration or 600) end
+                if banDict2 then banDict2:set(site_scope .. "b:" .. (ngx.var.remote_addr or ""), true, conf.ip_ban_duration or 600) end
                 vdict:delete(vkey)
-                write_log("ip_ban", "auto ban after " .. tostring(newval) .. " blocks")
+                write_log("ip_ban", "auto ban after " .. tostring(newval) .. " violations")
             end
         end
     end
+    if mode == "alert" then return end
     ngx.status = 403
     ngx.header.content_type = "text/html; charset=utf-8"
     local ip = ngx.var.remote_addr or ""
@@ -214,12 +191,12 @@ local function to_hex(s)
 end
 
 local function cc_hmac(conf, data)
-    return to_hex(ngx.hmac_sha1(conf.cc_secret or "", data))
+    return to_hex(ngx.hmac_sha1(conf.cc_secret or "", site_scope .. data))
 end
 
 -- 校验放行 Cookie:kun_cc=<hmac(ip|issue)>.<issue>
 local function cc_cookie_valid(conf)
-    local val = string.match(ngx.var.http_cookie or "", "kun_cc=([^;]+)")
+    local val = ngx.var["cookie_" .. cc_cookie_name]
     if not val then return false end
     local sig, issue = string.match(val, "^([%x]+)%.?(%d*)$")
     if not sig or sig == "" then return false end
@@ -273,12 +250,12 @@ local function serve_challenge(conf, kind)
             '<div class="ring"></div>'
         script = '<script>(function(){var s=5,tok="' .. sig .. '",is=' .. issue .. ';var e=document.getElementById("kcc-s");' ..
             'var t=setInterval(function(){s--;if(e)e.textContent=s;if(s<=0){clearInterval(t);' ..
-            'document.cookie="kun_cc="+tok+"."+is+";Path=/;Max-Age=" + (Number(' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ')||3600) + ";SameSite=Lax";' ..
+            'document.cookie="' .. cc_cookie_name .. '="+tok+"."+is+";Path=/;Max-Age=" + (Number(' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ')||3600) + ";SameSite=Lax";' ..
             'location.replace("' .. host_uri .. '");}},1000);})();</script>'
     elseif kind == "click" then
         local sig = cc_hmac(conf, ip .. "|" .. issue)
         inner = '<h1>继续访问前请确认</h1><p>检测到异常请求频率,点击按钮完成人机验证</p>' ..
-            '<button class="btn" onclick="document.cookie=\'kun_cc=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ';SameSite=Lax\';location.replace(\'' .. host_uri .. '\')">我已了解,继续访问</button>'
+            '<button class="btn" onclick="document.cookie=\'' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ';SameSite=Lax\';location.replace(\'' .. host_uri .. '\')">我已了解,继续访问</button>'
     elseif kind == "cf" then
         -- Cloudflare 风格无感验证:全屏 Verifying 动画页,停留约 1.2 秒后自动颁发 Cookie 回跳
         local sig = cc_hmac(conf, ip .. "|" .. issue)
@@ -300,7 +277,7 @@ local function serve_challenge(conf, kind)
             '<div class="cf-spin"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>' ..
             '<div class="cf-t">Verifying…</div>' ..
             '<div class="cf-f"><b>CLOUDFLARE 风格</b><span>KunPanel WAF · 人机验证</span></div>'
-        script = '<script>setTimeout(function(){document.cookie="kun_cc=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. ttl .. ';SameSite=Lax";location.replace("' .. host_uri .. '")},1200);</script>' ..
+        script = '<script>setTimeout(function(){document.cookie="' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. ttl .. ';SameSite=Lax";location.replace("' .. host_uri .. '")},1200);</script>' ..
             '<noscript><meta http-equiv="refresh" content="3"></noscript>'
     elseif kind == "slider" then
         -- 滑块验证:拖动滑块到最右侧完成人机验证(真人拖动 ≥0.3s,服务端强制停留 ≥1s)
@@ -320,7 +297,7 @@ local function serve_challenge(conf, kind)
             'function dn(e){mx();drag=true;sx=(e.touches?e.touches[0].clientX:e.clientX)-cur;h.style.cursor="grabbing";if(p)p.style.opacity=0;e.preventDefault();}' ..
             'function mv(e){if(!drag)return;var x=(e.touches?e.touches[0].clientX:e.clientX)-sx;if(x<0)x=0;if(x>max)x=max;cur=x;h.style.left=x+"px";f.style.width=(x+h.offsetWidth)+"px";if(x>=max)done();}' ..
             'function up(){if(!drag)return;drag=false;if(cur<max){cur=0;h.style.left="0px";f.style.width="0px";}}' ..
-            'function done(){drag=false;document.cookie="kun_cc=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. ttl .. ';SameSite=Lax";location.replace("' .. host_uri .. '");}' ..
+            'function done(){drag=false;document.cookie="' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. ttl .. ';SameSite=Lax";location.replace("' .. host_uri .. '");}' ..
             'h.addEventListener("mousedown",dn);h.addEventListener("touchstart",dn);' ..
             'document.addEventListener("mousemove",mv);document.addEventListener("touchmove",mv);' ..
             'document.addEventListener("mouseup",up);document.addEventListener("touchend",up);' ..
@@ -328,7 +305,7 @@ local function serve_challenge(conf, kind)
     else -- js 无感验证
         local sig = cc_hmac(conf, ip .. "|" .. issue)
         inner = '<h1>安全验证中</h1><p>正在验证浏览器环境,请稍候…</p><div class="ring"></div>'
-        script = '<script>document.cookie="kun_cc=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ';SameSite=Lax";location.replace("' .. host_uri .. '");</script>' ..
+        script = '<script>document.cookie="' .. cc_cookie_name .. '=' .. sig .. '.' .. issue .. ';Path=/;Max-Age=' .. (tonumber(conf.cc_clear_ttl) or 3600) .. ';SameSite=Lax";location.replace("' .. host_uri .. '");</script>' ..
             '<noscript><meta http-equiv="refresh" content="3"></noscript>'
     end
 
@@ -357,7 +334,7 @@ local function cc_captcha_verify(conf)
     if tonumber(ans) ~= tonumber(a) + tonumber(b) then return end
     -- 通过:颁发 HttpOnly 放行 Cookie 并跳回
     local val = cc_hmac(conf, ip .. "|" .. issue)
-    ngx.header["Set-Cookie"] = "kun_cc=" .. val .. "." .. issue .. "; Path=/; Max-Age=" .. (tonumber(conf.cc_clear_ttl) or 3600) .. "; HttpOnly; SameSite=Lax"
+    ngx.header["Set-Cookie"] = cc_cookie_name .. "=" .. val .. "." .. issue .. "; Path=/; Max-Age=" .. (tonumber(conf.cc_clear_ttl) or 3600) .. "; HttpOnly; SameSite=Lax"
     local host_uri = string.match(uri, "^([^?]*)") or "/"
     return ngx.redirect(host_uri)
 end
@@ -375,7 +352,7 @@ local function url_rate_check(conf)
             if string.sub(uri, 1, #prefix) == prefix then
                 local window = tonumber(rule.window) or 60
                 local bucket = math.floor(ngx.now() / window)
-                local key = "ur:" .. ip .. ":" .. bucket .. ":" .. prefix
+                local key = site_scope .. "ur:" .. ip .. ":" .. bucket .. ":" .. prefix
                 local newval = dict:incr(key, 1, 0, window * 3)
                 if newval and newval > (tonumber(rule.limit) or 10) then
                     write_log("url_rate", prefix .. " " .. newval .. "/" .. window .. "s")
@@ -398,7 +375,7 @@ local function dirscan_check(conf)
     local window = tonumber(conf.dirscan_window) or 60
     local threshold = tonumber(conf.dirscan_threshold) or 30
     local bucket = math.floor(ngx.now() / window)
-    local base = "ds:" .. ip .. ":" .. bucket
+    local base = site_scope .. "ds:" .. ip .. ":" .. bucket
     local uri_key = base .. ":" .. ngx.md5(uri)
     if not dict:get(uri_key) then
         dict:set(uri_key, 1, window * 3)
@@ -409,7 +386,7 @@ local function dirscan_check(conf)
             if conf.mode ~= "monitor" then
                 local bd = ngx.shared.kunwaf_ban
                 if bd and conf.ip_ban_enable then
-                    bd:set("b:" .. ip, true, conf.ip_ban_duration or 600)
+                    bd:set(site_scope .. "b:" .. ip, true, conf.ip_ban_duration or 600)
                 end
                 ngx.status = 403
                 ngx.header.content_type = "text/plain"
@@ -443,7 +420,7 @@ local function cc_check(conf)
     local window = tonumber(conf.cc_interval) or 10
     local limit = tonumber(conf.cc_limit) or 120
     local bucket = math.floor(ngx.now() / window)
-    local key = ip .. "|" .. bucket
+    local key = site_scope .. ip .. "|" .. window .. "|" .. bucket
     local newval = dict:incr(key, 1, 0, window * 3)
     local ccmode = conf.cc_mode or "rate"
     if ccmode ~= "rate" then
@@ -502,11 +479,27 @@ local ua = ngx.var.http_user_agent or ""
 local host = ngx.var.host
 
 -- Explicit choices are scoped to the selected Nginx virtual server.
-local site_waf = ngx.var.kunpanel_site_waf
+local site_waf = ngx.var.kunpanel_site_waf or ""
 if site_waf == "0" then return end
-if site_waf ~= "1" and type(conf.site_off) == "table" then
+local state, site_id, encoded_policy = string.match(site_waf, "^([1i]):([%w_.-]+):([%w+/=]+)$")
+if (state or site_waf) ~= "1" and type(conf.site_off) == "table" then
     for _, off in ipairs(conf.site_off) do
         if off == host then return end
+    end
+end
+if encoded_policy then
+    local encoded = ngx.decode_base64(encoded_policy)
+    local policy = encoded and json.decode(encoded)
+    if type(policy) == "table" then
+        if type(policy.rule_groups) == "table" and type(conf.rule_groups) == "table" then
+            setmetatable(policy.rule_groups, { __index = conf.rule_groups })
+        end
+        conf = setmetatable(policy, { __index = conf })
+        site_scope = "site:" .. site_id .. ":"
+        cc_cookie_name = "kun_cc_" .. ngx.md5(site_id)
+        if conf.cc_mode ~= "rate" and #(conf.cc_secret or "") < 32 then
+            policy.cc_mode = "rate"
+        end
     end
 end
 
@@ -516,7 +509,7 @@ if conf.honeypot_enable and type(conf.honeypot_paths) == "table" then
     for _, hp in ipairs(conf.honeypot_paths) do
         if hp ~= "" and string.sub(uri, 1, #hp) == hp then
             local hb = ngx.shared.kunwaf_ban
-            if hb then hb:set("b:" .. ip, true, 86400) end
+            if hb then hb:set(site_scope .. "b:" .. ip, true, 86400) end
             write_log("honeypot", uri)
             ngx.status = 404
             ngx.header.content_type = "text/html; charset=utf-8"
@@ -623,7 +616,7 @@ end
 
 -- IP 临时封禁检查(alert 模式下积累的封禁)
 local banDict = ngx.shared.kunwaf_ban
-if banDict and banDict:get("b:" .. ip) then
+if banDict and banDict:get(site_scope .. "b:" .. ip) then
     write_log("ip_ban", "banned ip request")
     ngx.status = 403
     ngx.header.content_type = "text/plain"
@@ -721,15 +714,12 @@ if method == "POST" or method == "PUT" then
         if body and #body <= BODY_MAX then
             -- 危险上传文件名拦截:.php/.phtml/.php5/.jsp/.asp/.aspx/.exe 等
             -- (在 multipart Content-Disposition filename= 字段中检测)
-            for fn in string.gmatch(body, 'filename%s*=%s*"([^"]*)"') do
-                local ext = string.match(string.lower(fn), "%.([%a%d]+)$")
-                if ext and DangerousUploadExt[ext] then
-                    write_log("upload_block", fn)
-                    block_or_alert(conf, "upload_block", "filename: " .. string.sub(fn, 1, 200))
-                    ngx.status = 403
-                    ngx.header.content_type = "text/plain"
-                    ngx.say("403 Forbidden (dangerous file upload blocked)")
-                    return ngx.exit(403)
+            if conf.upload_enabled ~= false then
+                for fn in string.gmatch(body, 'filename%s*=%s*"([^"]*)"') do
+                    local ext = string.match(string.lower(fn), "%.([%a%d]+)$")
+                    if ext and DangerousUploadExt[ext] then
+                        block_or_alert(conf, "upload_block", "filename: " .. string.sub(fn, 1, 200))
+                    end
                 end
             end
             targets[#targets + 1] = body

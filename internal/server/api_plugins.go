@@ -178,6 +178,43 @@ func (s *Server) handleWafSites(w http.ResponseWriter, r *http.Request) {
 	OK(w, map[string]any{"global_enabled": settings.Enabled, "sites": rows})
 }
 
+func (s *Server) handleWafSiteSettings(w http.ResponseWriter, r *http.Request) {
+	id, ok := safeID(r.PathValue("id"))
+	if !ok {
+		Fail(w, http.StatusBadRequest, "无效的网站标识")
+		return
+	}
+	if r.Method == http.MethodPut {
+		r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+		var policy websites.SiteWAFPolicy
+		if err := readJSON(r, &policy); err != nil {
+			Fail(w, http.StatusBadRequest, "无效的站点 WAF 设置")
+			return
+		}
+		if err := plugins.SetWafSitePolicy(id, policy); err != nil {
+			Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	site, err := websites.GetSite(id)
+	if err != nil {
+		Fail(w, http.StatusNotFound, err.Error())
+		return
+	}
+	settings := plugins.GetWafSettings()
+	policy := site.WAFPolicy
+	if policy == nil {
+		policy = &websites.SiteWAFPolicy{}
+	}
+	OK(w, map[string]any{"policy": policy, "defaults": map[string]any{
+		"rule_groups": settings.RuleGroups, "upload_enabled": true,
+		"cc_enable": settings.CcEnable, "cc_mode": settings.CcMode, "cc_limit": settings.CcLimit,
+		"cc_interval": settings.CcInterval, "cc_clear_ttl": settings.CcClearTTL,
+		"ip_ban_enable": settings.IpBanEnable, "ip_ban_threshold": settings.IpBanThreshold,
+		"ip_ban_duration": settings.IpBanDuration,
+	}})
+}
+
 func wafInstalledNow() bool {
 	for _, p := range plugins.List() {
 		if p.Key == "waf" && p.Status == "installed" {
