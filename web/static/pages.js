@@ -7132,7 +7132,7 @@ PAGES.plugins = {
       var on = !st.rule_groups || st.rule_groups[g[0]] !== false;
       return '<div class="waf-rule-item"><label><b>' + g[1] + '</b><span class="settings-hint">' + g[2] + '</span></label><span class="switch' + (on ? " on" : "") + '" data-grp="' + g[0] + '"></span></div>';
     }).join("");
-    var navDef = [["basic", "shield2", "基础防护"], ["rules", "search", "检测规则"], ["enhance", "bolt", "增强防护"], ["autoban", "stop", "自动封禁"], ["ratelimit", "pulse", "限速防护"], ["method", "tool", "方法管控"], ["spider", "globe", "蜘蛛白名单"]];
+    var navDef = [["basic", "shield2", "基础防护"], ["rules", "search", "检测规则"], ["enhance", "bolt", "增强防护"], ["autoban", "ban", "自动封禁"], ["ratelimit", "pulse", "限速防护"], ["method", "tool", "方法管控"], ["spider", "globe", "蜘蛛白名单"]];
     var nav = navDef.map(function(n) { return '<a data-sec="' + n[0] + '">' + I(n[1]) + n[2] + "</a>"; }).join("");
     body.innerHTML =
       '<div class="waf-set-wrap"><div class="waf-set-nav">' + nav + '</div><div class="waf-set-body">' +
@@ -7154,7 +7154,7 @@ PAGES.plugins = {
       '<div class="settings-row" style="margin-top:14px"><label style="align-items:flex-start;min-width:170px">蜜罐诱捕<div class="settings-hint" style="margin:0">访问伪装路径(假后台/备份文件)的 IP 立即封禁 24 小时并返回伪装 404<br>每行一条路径,须以 / 开头,最多 50 条,如 /admin.zip</div></label>' +
       '<div style="flex:1;max-width:520px"><label style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="switch' + (st.honeypot_enable ? " on" : "") + '" id="sw-honeypot"></span><span class="settings-hint" style="margin:0">启用蜜罐</span></label>' +
       '<textarea class="textarea mono" id="honeypot-paths" rows="3" style="width:100%;font-size:12px" placeholder="/admin.zip\n/.env_bak\n/backup.sql">' + esc((st.honeypot_paths || []).join("\n")) + "</textarea></div></div></div>" +
-      '<div class="waf-set-sec" data-sec="autoban"><div class="waf-sec-head">' + I("stop") + '自动封禁<span class="settings-hint" style="margin:0 0 0 4px">24h 内违规达阈值的 IP 自动进持久黑名单,每日巡检,上限 500</span></div>' +
+      '<div class="waf-set-sec" data-sec="autoban"><div class="waf-sec-head">' + I("ban") + '自动封禁<span class="settings-hint" style="margin:0 0 0 4px">24h 内违规达阈值的 IP 自动进持久黑名单,每日巡检,上限 500</span></div>' +
       '<div class="waf-params-row"><label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.auto_ban_enable ? " on" : "") + '" id="sw-autoban"></span><span>启用</span></label>' +
       '<span class="waf-param">阈值 <input class="input" id="autoban-threshold" type="number" value="' + (st.auto_ban_threshold || 50) + '"> 次 / 24h</span>' +
       '<button class="btn btn-sm btn-plain" id="autoban-clear">清空清单</button></div>' +
@@ -7327,7 +7327,7 @@ PAGES.plugins = {
       '<div class="waf-set-sec"><div class="waf-sec-head">' + I("shield2") + '触发后的验证方式<span class="settings-hint" style="margin:0 0 0 4px">选择人机验证模式后立即生效:首次访问先验证,通过后免验;真人可完成、脚本工具被拦</span></div>' +
       '<div class="waf-mode-grid cc-grid">' + modeCards + "</div>" +
       '<div class="waf-params-row" style="margin-top:14px"><span class="waf-param"><b>验证有效期</b> <input class="input" id="cc-ttl" type="number" value="' + Math.round((st.cc_clear_ttl || 3600) / 60) + '"> 分钟<span class="settings-hint" style="margin:0">(通过验证后该 IP 在此期限内免验证)</span></span></div></div>' +
-      '<div class="waf-set-sec"><div class="waf-sec-head">' + I("stop") + 'IP 临时封禁<span class="settings-hint" style="margin:0 0 0 4px">触发 CC 或多次命中规则后临时封禁该 IP</span></div>' +
+      '<div class="waf-set-sec"><div class="waf-sec-head">' + I("ban") + 'IP 临时封禁<span class="settings-hint" style="margin:0 0 0 4px">触发 CC 或多次命中规则后临时封禁该 IP</span></div>' +
       '<div class="waf-params-row">' +
       '<label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.ip_ban_enable ? " on" : "") + '" id="sw-ban"></span><span>启用</span></label>' +
       '<span class="waf-param">触发 <input class="input" id="ban-thres" type="number" value="' + (st.ip_ban_threshold || 10) + '"> 次</span>' +
@@ -7369,7 +7369,7 @@ PAGES.plugins = {
     }
     body.innerHTML = '<div class="waf-set-body"><div class="waf-lists-grid" style="gap:14px">' +
       card("waf-ipw", "shield", "safe", "IP 白名单", "这些 IP 完全跳过检测;每行一条,支持单 IP、正则、CIDR 网段", "每行一条,支持正则,如 10\\.0\\.0\\.1", st.ip_white) +
-      card("waf-iph", "stop", "danger", "IP 黑名单", "命中直接 403;支持单 IP、正则、CIDR 网段(如 103.0.0.0/8)", "每行一条:支持单 IP、正则、CIDR 网段(如 103.0.0.0/8)", st.ip_black) +
+      card("waf-iph", "ban", "danger", "IP 黑名单", "命中直接 403;支持单 IP、正则、CIDR 网段(如 103.0.0.0/8)", "每行一条:支持单 IP、正则、CIDR 网段(如 103.0.0.0/8)", st.ip_black) +
       card("waf-urlw", "globe", "safe", "URL 白名单", "这些 URI 跳过检测(如支付回调地址);每行一条正则", "每行一条正则,如 ^/api/pay/notify", st.url_white) +
       card("waf-uab", "eye", "danger", "UA 黑名单", "命中 User-Agent 直接 403;每行一条正则", "每行一条正则,如 (curl|python-requests|sqlmap)", st.ua_black) +
       "</div>" +

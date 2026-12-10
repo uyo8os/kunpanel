@@ -140,6 +140,7 @@ const ICONS = {
   refresh: '<path d="M20 11a8 8 0 1 0-2.34 6.34M20 5v6h-6"/>',
   play: '<path d="M7.5 5.5l11 6.5-11 6.5v-13z"/>',
   stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="1.5"/>',
+  ban: '<circle cx="12" cy="12" r="9"/><path d="M5.65 5.65l12.7 12.7"/>',
   restart: '<path d="M4.5 12a7.5 7.5 0 1 1 2.2 5.3M4.5 13v4.5H9"/>',
   trash: '<path d="M4.5 6.5h15M9.5 6V4.5h5V6M6.5 6.5l1 13h9l1-13M10 10.5v5.5M14 10.5v5.5"/>',
   edit: '<path d="M4 20h4.5L20 8.5a2.1 2.1 0 0 0-3-3L5.5 17 4 20z"/><path d="M14.5 7l3 3"/>',
