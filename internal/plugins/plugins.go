@@ -919,6 +919,7 @@ type WafLogEntry struct {
 	Time      string `json:"time"`
 	IP        string `json:"ip"`
 	Host      string `json:"host"`
+	SiteID    string `json:"site_id,omitempty"`
 	Method    string `json:"method"`
 	URI       string `json:"uri"`
 	UA        string `json:"ua"`
@@ -936,6 +937,7 @@ type wafLogEvent struct {
 	Time      string `json:"time"`
 	IP        string `json:"ip"`
 	Host      string `json:"host"`
+	SiteID    string `json:"site_id"`
 	Rule      string `json:"rule"`
 	Label     string `json:"label"`
 	Action    string `json:"action"`
@@ -1086,6 +1088,20 @@ func wafLogTime(value string) time.Time {
 
 // Scan snapshots of retained log files without loading them into memory.
 func walkWafLogs(visit func(wafLogEvent)) error {
+	return walkWafLogFiles(func(file *os.File, size int64) error {
+		scan := bufio.NewScanner(io.LimitReader(file, size))
+		scan.Buffer(make([]byte, 16<<10), 256<<10)
+		for scan.Scan() {
+			var e wafLogEvent
+			if json.Unmarshal(scan.Bytes(), &e) == nil && e.Rule != "" {
+				visit(e)
+			}
+		}
+		return scan.Err()
+	})
+}
+
+func walkWafLogFiles(visit func(*os.File, int64) error) error {
 	paths, err := wafLogPaths()
 	if err != nil {
 		return err
@@ -1110,16 +1126,9 @@ func walkWafLogs(visit func(wafLogEvent)) error {
 			continue
 		}
 		previousPath, previousInfo = path, info
-		scan := bufio.NewScanner(io.LimitReader(file, info.Size()))
-		scan.Buffer(make([]byte, 16<<10), 256<<10)
-		for scan.Scan() {
-			var e wafLogEvent
-			if json.Unmarshal(scan.Bytes(), &e) == nil && e.Rule != "" {
-				visit(e)
-			}
-		}
+		err = visit(file, info.Size())
 		file.Close()
-		if err := scan.Err(); err != nil {
+		if err != nil {
 			return err
 		}
 	}

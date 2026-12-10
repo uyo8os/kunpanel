@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -228,7 +229,32 @@ func wafInstalledNow() bool {
 
 func (s *Server) handleWafLogs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	n := atoiDefault(r.URL.Query().Get("n"), 200)
+	values := r.URL.Query()
+	if values.Has("page") {
+		query := plugins.WafLogQuery{
+			Page: atoiDefault(values.Get("page"), 1), PageSize: atoiDefault(values.Get("page_size"), 100),
+			IP: values.Get("ip"), Rule: values.Get("rule"), SiteID: values.Get("site_id"),
+		}
+		query.Before, _ = strconv.ParseInt(values.Get("before"), 10, 64)
+		if query.SiteID != "" {
+			if _, ok := safeID(query.SiteID); !ok {
+				Fail(w, http.StatusBadRequest, "无效的网站标识")
+				return
+			}
+			if _, err := websites.GetSite(query.SiteID); err != nil {
+				Fail(w, http.StatusNotFound, err.Error())
+				return
+			}
+		}
+		page, err := plugins.QueryWafLogs(r.Context(), query)
+		if err != nil {
+			Fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		OK(w, page)
+		return
+	}
+	n := atoiDefault(values.Get("n"), 200)
 	list, err := plugins.WafLogs(n)
 	if err != nil {
 		Fail(w, http.StatusInternalServerError, err.Error())

@@ -25,6 +25,7 @@ for _, ext in ipairs({"php","php3","php4","php5","php7","phtml","pht","jsp","jsp
 end
 
 local site_scope, cc_cookie_name = "", "kun_cc"
+local site_id
 local violation_counted = false
 local active_mode = "block"
 
@@ -93,7 +94,7 @@ local function write_log(rule, detail, action, status)
         rotate_if_needed(path)
         local entry = json.encode({
             time = os.date("!%Y-%m-%dT%H:%M:%SZ", now),
-            ip = ip, host = ngx.var.host,
+            ip = ip, host = ngx.var.host, site_id = site_id,
             method = ngx.req.get_method(), uri = uri,
             ua = ngx.var.http_user_agent or "", request_id = ngx.var.request_id,
             rule = rule, label = RULE_LABELS[rule] or rule,
@@ -558,7 +559,8 @@ local ua = ngx.var.http_user_agent or ""
 local host = ngx.var.host
 
 -- Explicit choices are scoped to the selected Nginx virtual server.
-local state, site_id, encoded_policy = string.match(site_waf, "^([1i]):([%w_.-]+):([%w+/=]*)$")
+local state, encoded_policy
+state, site_id, encoded_policy = string.match(site_waf, "^([1i]):([%w_.-]+):([%w+/=]*)$")
 if (state or site_waf) ~= "1" and type(conf.site_off) == "table" then
     for _, off in ipairs(conf.site_off) do
         if off == host then return end

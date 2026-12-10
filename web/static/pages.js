@@ -7057,8 +7057,9 @@ PAGES.plugins = {
         { title: "防护开关", width: "100px", render: site => '<button type="button" role="switch" class="switch waf-site-switch' +
           (site.enabled ? " on" : "") + '" aria-checked="' + site.enabled + '" aria-label="' + esc(siteName(site) + " 的 WAF 防护") +
           '" data-waf-site="' + esc(site.id) + '"></button>' },
-        { title: "操作", width: "90px", render: site => '<button type="button" class="btn btn-sm btn-plain" data-waf-settings="' +
-          esc(site.id) + '">设置</button>' },
+        { title: "操作", width: "145px", render: site => '<button type="button" class="btn btn-sm btn-plain" data-waf-settings="' +
+          esc(site.id) + '">设置</button> <button type="button" class="btn btn-sm btn-plain" data-waf-site-logs="' +
+          esc(site.id) + '">日志</button>' },
       ], sites, "暂无站点", "globe");
 
     qsa("[data-waf-site]", panel).forEach(button => {
@@ -7081,6 +7082,18 @@ PAGES.plugins = {
       button.onclick = () => {
         const site = sites.find(row => row.id === button.dataset.wafSettings);
         this.sitePolicyDialog(site.id, siteName(site));
+      };
+    });
+    qsa("[data-waf-site-logs]", panel).forEach(button => {
+      button.onclick = () => {
+        const site = sites.find(row => row.id === button.dataset.wafSiteLogs);
+        const m = modal({
+          title: "WAF 防护日志 · " + siteName(site), width: 1160,
+          body: '<div data-site-waf-log></div>',
+          footer: '<button type="button" class="btn btn-plain" data-act="close">关闭</button>',
+        });
+        qs('[data-act="close"]', m.el).onclick = m.close;
+        this.tabLogs(qs("[data-site-waf-log]", m.el), site.id);
       };
     });
   },
@@ -7252,7 +7265,7 @@ PAGES.plugins = {
       '<div class="waf-params-row"><label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.auto_ban_enable ? " on" : "") + '" id="sw-autoban"></span><span>启用</span></label>' +
       '<span class="waf-param">阈值 <input class="input" id="autoban-threshold" type="number" value="' + (st.auto_ban_threshold || 50) + '"> 次 / 24h</span>' +
       '<button class="btn btn-sm btn-plain" id="autoban-run">立即巡检</button><button class="btn btn-sm btn-plain" id="autoban-clear">清空清单</button></div>' +
-      '<div class="settings-hint" style="margin-top:8px">立即巡检使用已保存的设置。</div>' +
+      '<div class="settings-hint" style="margin-top:8px">立即巡检使用已保存的设置和现存日志。已封禁的 IP 会保留在清单中。</div>' +
       '<div class="settings-hint" id="autoban-list" style="margin-top:10px">加载中…</div></div>' +
       '<div class="waf-set-sec" data-sec="ratelimit"><div class="waf-sec-head">' + I("pulse") + "限速防护</div>" +
       '<div class="settings-row"><label style="align-items:flex-start;min-width:170px">敏感路径限速<div class="settings-hint" style="margin:0">对指定 URL 前缀独立限频,防暴力破解登录/API<br>每行一条:路径 | 限制次数 | 窗口秒</div></label>' +
@@ -7497,56 +7510,48 @@ PAGES.plugins = {
   },
   /* ---- 防护日志 ---- */
   TAG_CLASS: { sql: "tag-sql", xss: "tag-xss", lfi: "tag-lfi", cmd: "tag-cmd", scan: "tag-scan", sensitive: "tag-sensitive", webshell: "tag-webshell", custom: "tag-custom", cc: "tag-cc", dirscan: "tag-dirscan", empty_ua: "tag-empty_ua", http10: "tag-http10", method: "tag-method", method_wl: "tag-method", upload_block: "tag-upload", url_rate: "tag-upload", ip_ban: "tag-dirscan", smuggle: "tag-cmd", honeypot: "tag-webshell", encoding: "tag-lfi", slider: "tag-custom" },
-  tabLogs(body) {
-    var self = this;
-    var all = [];
-    var m = '<div class="card-title" style="padding:0;margin-bottom:10px">防护日志<span class="settings-hint" id="waf-log-count" style="margin:0 0 0 6px"></span></div>' +
+  tabLogs(body, siteID = "") {
+    const self = this;
+    const panel = document.createElement("div");
+    let page = 1, before = 0, lastPage = 1, request = 0, timer;
+    panel.innerHTML = (siteID ? "" : '<div class="card-title" style="padding:0;margin-bottom:10px">防护日志</div>') +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">' +
-      '<select class="select" id="waf-log-type" style="max-width:150px"><option value="">全部类型</option></select>' +
-      '<input class="input" id="waf-log-ip" placeholder="按 IP 搜索" style="max-width:170px">' +
+      '<select class="select" id="waf-log-type" aria-label="防护日志类型" style="max-width:150px"><option value="">全部类型</option></select>' +
+      '<input class="input" id="waf-log-ip" aria-label="按 IP 搜索" placeholder="按 IP 搜索" style="max-width:170px">' +
       '<div class="spacer" style="flex:1"></div>' +
-      '<button class="btn btn-sm btn-plain" id="waf-log-refresh">' + I("refresh") + " 刷新</button>" +
-      '<button class="btn btn-sm btn-danger-plain" id="waf-log-clear">' + I("trash") + " 清空日志</button></div>" +
-      '<div id="waf-log-table">' + skeletonTable(8, 5) + "</div>";
-    body.innerHTML = m;
-    var load = async function() {
-      var box = qs("#waf-log-table", body);
-      if (!box) return;
-      var list;
-      try { list = (await api("/waf/logs?n=100")) || []; }
-      catch (e) { box.innerHTML = emptyState("warn", "加载失败", e.message); return; }
-      if (!box.isConnected) return;
-      all = list;
-      // 类型下拉去重填充(保留已选)
-      var sel = qs("#waf-log-type", body);
-      if (sel && sel.options.length <= 1) {
-        var seen = {};
-        list.forEach(function(e) { var lb = e.label || e.rule; if (lb && !seen[lb]) { seen[lb] = 1; sel.innerHTML += '<option value="' + esc(lb) + '">' + esc(lb) + "</option>"; } });
+      '<button class="btn btn-sm btn-plain" id="waf-log-refresh">' + I("refresh") + ' 刷新</button>' +
+      (siteID ? "" : '<button class="btn btn-sm btn-danger-plain" id="waf-log-clear">' + I("trash") + ' 清空日志</button>') + '</div>' +
+      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">' +
+      '<span class="settings-hint" id="waf-log-count" role="status" style="margin:0"></span><div style="flex:1"></div>' +
+      '<select class="select" id="waf-log-size" aria-label="每页条数" style="width:auto"><option value="50">50 条/页</option>' +
+      '<option value="100" selected>100 条/页</option><option value="200">200 条/页</option></select>' +
+      '<button type="button" class="btn btn-sm btn-plain" id="waf-log-prev" disabled>上一页</button>' +
+      '<input class="input" id="waf-log-page" type="number" aria-label="页码" min="1" max="1" value="1" style="width:70px" disabled>' +
+      '<span class="settings-hint" id="waf-log-last" style="margin:0">/ 1</span>' +
+      '<button type="button" class="btn btn-sm btn-plain" id="waf-log-next" disabled>下一页</button></div>' +
+      '<div id="waf-log-table">' + skeletonTable(8, 5) + '</div>';
+    body.replaceChildren(panel);
+    const box = qs("#waf-log-table", panel), count = qs("#waf-log-count", panel);
+    const typeSel = qs("#waf-log-type", panel), ipInput = qs("#waf-log-ip", panel), sizeSel = qs("#waf-log-size", panel);
+    const previous = qs("#waf-log-prev", panel), next = qs("#waf-log-next", panel);
+    const pageInput = qs("#waf-log-page", panel), pageLast = qs("#waf-log-last", panel);
+    const draw = function(list, filtered) {
+      if (!list.length) {
+        box.innerHTML = filtered
+          ? emptyState("search", "无匹配记录", "调整类型或 IP 关键字试试")
+          : emptyState("shield", "暂无防护记录");
+        return;
       }
-      draw();
-    };
-    var draw = function() {
-      var box = qs("#waf-log-table", body);
-      if (!box) return;
-      var tf = (qs("#waf-log-type", body) || {}).value || "";
-      var ipq = ((qs("#waf-log-ip", body) || {}).value || "").trim();
-      var list = all.filter(function(e) {
-        if (tf && (e.label || e.rule) !== tf) return false;
-        if (ipq && (e.ip || "").indexOf(ipq) < 0) return false;
-        return true;
-      });
-      var cnt = qs("#waf-log-count", body);
-      if (cnt) cnt.textContent = all.length ? "共 " + all.length + " 条" + (list.length !== all.length ? ",筛选出 " + list.length + " 条" : "") : "";
-      if (!all.length) { box.innerHTML = emptyState("shield", "暂无防护记录"); return; }
-      if (!list.length) { box.innerHTML = emptyState("search", "无匹配记录", "调整类型或 IP 关键字试试"); return; }
-      box.innerHTML = '<div class="table-wrap"><table class="table waf-log-table"><thead><tr><th style="width:170px">时间</th><th style="width:150px">IP</th><th style="width:150px">类型</th><th>处理</th><th>路径</th><th>详情</th><th style="width:90px">操作</th></tr></thead><tbody>' +
+      box.innerHTML = '<div class="table-wrap"><table class="table waf-log-table"><thead><tr><th style="width:170px">时间</th><th style="width:150px">IP</th><th style="width:140px">域名</th><th style="width:150px">类型</th><th>处理</th><th>路径</th><th>详情</th><th style="width:90px">操作</th></tr></thead><tbody>' +
         list.map(function(e) {
           var tc = self.TAG_CLASS[e.rule] || "tag-danger";
           var time = e.time && e.time.includes("T") ? new Date(e.time).toLocaleString() : e.time;
           var action = { block: "拦截", alert: "告警放行", monitor: "仅记录", notice: "提示", challenge: "人机验证" }[e.action] || "拦截";
           if (e.rule === "rule_error") action = "规则异常";
           if (e.status) action += " · " + e.status;
-          return '<tr><td class="waf-nowrap">' + esc(time) + '</td><td class="mono waf-nowrap">' + esc(e.ip) + '</td><td><span class="tag ' + tc + '">' + esc(e.label || e.rule) + "</span></td><td>" + esc(action) + "</td>" +
+          return '<tr><td class="waf-nowrap">' + esc(time) + '</td><td class="mono waf-nowrap">' + esc(e.ip) + '</td>' +
+            '<td class="fm-ellipsis" style="max-width:140px" title="' + esc(e.host || "") + '">' + esc(e.host || "—") + '</td>' +
+            '<td><span class="tag ' + tc + '">' + esc(e.label || e.rule) + "</span></td><td>" + esc(action) + "</td>" +
             '<td class="mono fm-ellipsis" style="max-width:260px" title="' + esc(e.method + " " + e.uri) + '">' + esc(e.method + " " + e.uri) + '</td>' +
             '<td class="fm-ellipsis" style="max-width:200px" title="' + esc(e.detail || "") + '">' + esc(e.detail || "-") + '</td>' +
             '<td style="width:90px"><button class="btn btn-xs btn-danger-plain" data-waf-ban="' + esc(e.ip) + '">封禁</button></td></tr>';
@@ -7554,7 +7559,7 @@ PAGES.plugins = {
       qsa("[data-waf-ban]", box).forEach(function(b) {
         b.onclick = async function() {
           var ip = b.getAttribute("data-waf-ban");
-          if (!(await confirmDlg("将 IP <b class=mono>" + esc(ip) + "</b> 加入 WAF IP 黑名单?<br><span style='font-size:12px;color:var(--text-3)'>加入后该 IP 的所有请求直接 403;若误封自己的出口 IP 将无法访问面板(可在黑名单中移除)。</span>", { danger: true }))) return;
+          if (!(await confirmDlg("将 IP <b class=mono>" + esc(ip) + "</b> 加入全局 WAF IP 黑名单？", { danger: true }))) return;
           try {
             var st2 = (await api("/waf")).settings;
             var bl = st2.ip_black || [];
@@ -7567,16 +7572,80 @@ PAGES.plugins = {
         };
       });
     };
-    load();
-    var typeSel = qs("#waf-log-type", body), ipInput = qs("#waf-log-ip", body);
-    if (typeSel) typeSel.onchange = draw;
-    if (ipInput) ipInput.oninput = draw;
-    qs("#waf-log-refresh", body).onclick = load;
-    qs("#waf-log-clear", body).onclick = async function() {
+    const load = async function() {
+      if (!panel.isConnected) return;
+      const current = ++request;
+      const rule = typeSel.value, ip = ipInput.value.trim();
+      const params = new URLSearchParams({ page, page_size: sizeSel.value });
+      if (ip) params.set("ip", ip);
+      if (rule) params.set("rule", rule);
+      if (siteID) params.set("site_id", siteID);
+      if (before) params.set("before", before);
+      previous.disabled = next.disabled = pageInput.disabled = true;
+      box.setAttribute("aria-busy", "true");
+      let result;
+      try { result = await api("/waf/logs?" + params); }
+      catch (e) {
+        if (current === request && panel.isConnected) {
+          count.textContent = "";
+          box.removeAttribute("aria-busy");
+          box.innerHTML = emptyState("warn", "加载失败", e.message);
+        }
+        return;
+      }
+      if (current !== request || !panel.isConnected) return;
+      before = result.before;
+      lastPage = Math.max(1, Math.ceil(result.total / result.page_size));
+      if (page > lastPage) {
+        page = lastPage;
+        return load();
+      }
+      const oldLabel = typeSel.selectedOptions[0]?.textContent;
+      typeSel.replaceChildren(new Option("全部类型", ""));
+      for (const type of result.types) {
+        typeSel.add(new Option(type.label, type.rule));
+      }
+      if (rule && !result.types.some(type => type.rule === rule)) typeSel.add(new Option(oldLabel || rule, rule));
+      typeSel.value = rule;
+      count.textContent = "共 " + result.total + " 条";
+      pageInput.value = page;
+      pageInput.max = lastPage;
+      pageLast.textContent = "/ " + lastPage;
+      pageInput.disabled = lastPage <= 1;
+      previous.disabled = page <= 1;
+      next.disabled = page >= lastPage;
+      box.removeAttribute("aria-busy");
+      draw(result.items, Boolean(ip || rule));
+    };
+    const reset = function() {
+      clearTimeout(timer);
+      page = 1;
+      before = 0;
+      load();
+    };
+    typeSel.onchange = reset;
+    sizeSel.onchange = reset;
+    ipInput.oninput = function() {
+      request++;
+      previous.disabled = next.disabled = pageInput.disabled = true;
+      clearTimeout(timer);
+      timer = setTimeout(reset, 250);
+    };
+    previous.onclick = function() { if (page > 1) { page--; load(); } };
+    next.onclick = function() { if (page < lastPage) { page++; load(); } };
+    pageInput.onchange = function() {
+      page = Math.min(lastPage, Math.max(1, Math.trunc(Number(pageInput.value)) || 1));
+      load();
+    };
+    pageInput.onkeydown = function(e) { if (e.key === "Enter") pageInput.blur(); };
+    qs("#waf-log-refresh", panel).onclick = reset;
+    const clear = qs("#waf-log-clear", panel);
+    if (clear) clear.onclick = async function() {
       if (!(await confirmDlg("确定清空全部防护日志吗？", { danger: true }))) return;
-      try { await api("/waf/logs/clear", { method: "POST", body: {} }); toast("日志已清空"); load(); }
+      try { await api("/waf/logs/clear", { method: "POST", body: {} }); toast("日志已清空"); reset(); }
       catch (e) { toast(e.message, "error"); }
     };
+    load();
   },
   async save(body) {
     try {
