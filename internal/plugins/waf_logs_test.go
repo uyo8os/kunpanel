@@ -64,7 +64,8 @@ func TestWafLogsKeepOriginalDetailAndOnlyCountBlocks(t *testing.T) {
 	var log bytes.Buffer
 	enc := json.NewEncoder(&log)
 	for _, e := range []WafLogEntry{
-		{Time: now, Rule: "custom", Action: "block", URI: "/notes?key=example", Detail: "example", UA: "example"},
+		{Time: now, Rule: "cc", Action: "challenge", Status: 200},
+		{Time: now, Rule: "custom", Action: "block", Status: 403, URI: "/notes?key=example", Detail: "example", UA: "example"},
 		{Time: now, Rule: "custom", Action: "alert", URI: "/notes", Detail: "请求体 | ordinary text"},
 		{Time: now, Rule: "custom", Action: "monitor"},
 		{Time: now, Rule: "rule_error", Action: "block"},
@@ -83,14 +84,17 @@ func TestWafLogsKeepOriginalDetailAndOnlyCountBlocks(t *testing.T) {
 	if total := WafDailyDigest().Total; total != 1 {
 		t.Fatalf("digest counted %d blocks, want 1", total)
 	}
-	events, err := WafLogs(5)
-	if err != nil || len(events) != 5 {
+	events, err := WafLogs(6)
+	if err != nil || len(events) != 6 {
 		t.Fatalf("logs: len=%d err=%v", len(events), err)
 	}
 	old := events[4]
 	if old.URI != "/notes?key=example" || old.Detail != "example" || old.UA != "example" ||
 		events[3].Detail != "请求体 | ordinary text" {
 		t.Fatalf("log details were overwritten: legacy=%+v current=%+v", old, events[3])
+	}
+	if old.Status != 403 || events[5].Action != "challenge" || events[5].Status != 200 {
+		t.Fatalf("log responses were lost: block=%+v challenge=%+v", old, events[5])
 	}
 }
 
@@ -207,6 +211,20 @@ func TestWafUpdatesLegacyBuiltInRules(t *testing.T) {
 	}
 	if !slices.Equal(updated.CustomRules, legacy.CustomRules) {
 		t.Fatal("updating built-in rules modified the custom rule")
+	}
+}
+
+func TestWafLegacySpiderListKeepsWhitelistDisabled(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	if err := os.MkdirAll(wafDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wafSettingsPath(), []byte("{\"enabled\":true}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := loadWafConfig()
+	if got.SpiderWhiteEnable || !slices.Equal(got.SpiderWhite, defaultWafConfig().SpiderWhite) {
+		t.Fatal("adding the default crawler list changed the whitelist switch")
 	}
 }
 

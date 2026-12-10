@@ -455,7 +455,6 @@ func loadWafConfig() *wafConfigFile {
 			}
 			if c.SpiderWhite == nil {
 				c.SpiderWhite = def.SpiderWhite
-				c.SpiderWhiteEnable = true
 				migrated = true
 			}
 			if c.MethodBlockList == nil {
@@ -927,6 +926,7 @@ type WafLogEntry struct {
 	Label     string `json:"label"`
 	Detail    string `json:"detail"`
 	Action    string `json:"action,omitempty"`
+	Status    int    `json:"status,omitempty"`
 	RequestID string `json:"request_id,omitempty"`
 }
 

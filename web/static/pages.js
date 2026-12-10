@@ -7543,8 +7543,9 @@ PAGES.plugins = {
         list.map(function(e) {
           var tc = self.TAG_CLASS[e.rule] || "tag-danger";
           var time = e.time && e.time.includes("T") ? new Date(e.time).toLocaleString() : e.time;
-          var action = { block: "拦截", alert: "告警放行", monitor: "仅记录", notice: "提示" }[e.action] || "拦截";
+          var action = { block: "拦截", alert: "告警放行", monitor: "仅记录", notice: "提示", challenge: "人机验证" }[e.action] || "拦截";
           if (e.rule === "rule_error") action = "规则异常";
+          if (e.status) action += " · " + e.status;
           return '<tr><td class="waf-nowrap">' + esc(time) + '</td><td class="mono waf-nowrap">' + esc(e.ip) + '</td><td><span class="tag ' + tc + '">' + esc(e.label || e.rule) + "</span></td><td>" + esc(action) + "</td>" +
             '<td class="mono fm-ellipsis" style="max-width:260px" title="' + esc(e.method + " " + e.uri) + '">' + esc(e.method + " " + e.uri) + '</td>' +
             '<td class="fm-ellipsis" style="max-width:200px" title="' + esc(e.detail || "") + '">' + esc(e.detail || "-") + '</td>' +

@@ -32,7 +32,7 @@ local RULE_LABELS = {
     sql = "SQL 注入", xss = "XSS 跨站脚本", lfi = "文件包含/穿越",
     cmd = "命令执行", scan = "扫描器", cc = "CC 攻击",
     ip_black = "IP 黑名单", ua_black = "UA 黑名单", ip_ban = "IP 临时封禁",
-    sensitive = "敏感文件", method = "危险方法", custom = "自定义规则",
+    sensitive = "敏感文件", method = "危险方法", method_wl = "方法白名单", custom = "自定义规则",
     empty_ua = "空 UA 拦截", http10 = "HTTP/1.0 拦截", slider = "滑块验证",
     smuggle = "请求走私", honeypot = "蜜罐诱捕", webshell = "Webshell 木马",
     encoding = "编码攻击", upload_block = "危险上传",
@@ -86,7 +86,7 @@ local function rotate_if_needed(path)
     end
 end
 
-local function write_log(rule, detail, action)
+local function write_log(rule, detail, action, status)
     pcall(function()
         local now = ngx.time()
         local path = LOG_DIR .. "/waf-" .. os.date("!%Y%m%d%H", now) .. ".log"
@@ -97,7 +97,7 @@ local function write_log(rule, detail, action)
             method = ngx.req.get_method(), uri = uri,
             ua = ngx.var.http_user_agent or "", request_id = ngx.var.request_id,
             rule = rule, label = RULE_LABELS[rule] or rule,
-            detail = detail or "", action = action or "block",
+            detail = detail or "", action = action or "block", status = status,
             mode = MODE_LABELS[active_mode],
         })
         if entry then
@@ -112,7 +112,7 @@ local function rule_match(value, pat)
     local ok, from, to, err = pcall(ngx.re.find, value, pat, "ijo")
     if not ok or err then
         local bad_rules = cached.bad_rules
-        if not bad_rules[pat] then bad_rules[pat] = true; write_log("rule_error", pat) end
+        if not bad_rules[pat] then bad_rules[pat] = true; write_log("rule_error", pat, "notice") end
         return false
     end
     return from
@@ -238,7 +238,7 @@ local function block_page(rule_label, ip)
 end
 
 local function block_or_alert(conf, rule, detail)
-    write_log(rule, detail, active_mode)
+    write_log(rule, detail, active_mode, active_mode == "block" and 403 or nil)
     if active_mode == "monitor" then return end
     -- 违规升级封禁:拦截/告警模式下,同一 IP 连续命中达阈值即自动临时封禁
     if conf.ip_ban_enable and not violation_counted then
@@ -269,7 +269,7 @@ local function block_or_alert(conf, rule, detail)
 end
 
 local function policy_response(rule, detail, status, message)
-    write_log(rule, detail, active_mode)
+    write_log(rule, detail, active_mode, active_mode == "block" and status or nil)
     if active_mode ~= "block" then return end
     ngx.status = status
     ngx.header.content_type = "text/plain"
@@ -421,6 +421,7 @@ local function serve_challenge(conf, kind, return_to)
             '<noscript><meta http-equiv="refresh" content="3"></noscript>'
     end
 
+    write_log("cc", kind, "challenge", 200)
     ngx.header.content_type = "text/html; charset=utf-8"
     ngx.header["Cache-Control"] = "no-store"
     ngx.status = 200
@@ -458,25 +459,27 @@ end
 -- ===== 敏感路径限速:对指定 URL 前缀做独立 IP 频率限制 =====
 local function url_rate_check(conf)
     local rules = conf.url_rate_rules
-    if type(rules) ~= "table" then return end
+    if type(rules) ~= "table" or #rules == 0 then return end
     local dict = ngx.shared.kunwaf_cc
     if not dict then return end
+    local seen, violation = {}, nil
     for _, rule in ipairs(rules) do
         if rule.path and rule.limit and rule.limit > 0 then
             local prefix = rule.path
             local path = prefix:find("?", 1, true) and uri or request_path
-            if string.sub(path, 1, #prefix) == prefix then
+            if not seen[prefix] and string.sub(path, 1, #prefix) == prefix then
+                seen[prefix] = true
                 local window = tonumber(rule.window) or 60
                 local bucket = math.floor(ngx.now() / window)
-                local key = site_scope .. "ur:" .. ip .. ":" .. bucket .. ":" .. prefix
+                local key = site_scope .. "ur:" .. ip .. ":" .. window .. ":" .. bucket .. ":" .. prefix
                 local newval = dict:incr(key, 1, 0, window * 3)
-                if newval and newval > (tonumber(rule.limit) or 10) then
-                    return policy_response("url_rate", prefix .. " " .. newval .. "/" .. window .. "s", 429, "429 Too Many Requests")
+                if not violation and newval and newval > rule.limit then
+                    violation = prefix .. " " .. newval .. "/" .. window .. "s"
                 end
-                break
             end
         end
     end
+    if violation then return policy_response("url_rate", violation, 429, "429 Too Many Requests") end
 end
 
 -- ===== 目录扫描防御:统计窗口内不同 URI 数量,超高即判定为暴力枚举 =====
@@ -489,18 +492,19 @@ local function dirscan_check(conf)
     local bucket = math.floor(ngx.now() / window)
     local base = site_scope .. "ds:" .. ip .. ":" .. bucket
     local uri_key = base .. ":" .. ngx.md5(request_path)
+    local cnt_key = base .. ":count"
+    local newval
     if dict:add(uri_key, 1, window * 3) then
-        local cnt_key = base .. ":count"
-        local newval = dict:incr(cnt_key, 1, 0, window * 3)
-        if newval and newval > threshold then
-            if active_mode == "block" then
-                local bd = ngx.shared.kunwaf_ban
-                if bd and conf.ip_ban_enable then
-                    bd:set(site_scope .. "b:" .. ip, true, conf.ip_ban_duration or 600)
-                end
-            end
-            return policy_response("dirscan", newval .. " uris/" .. window .. "s", 403, "403 Forbidden (scanning detected)")
+        newval = dict:incr(cnt_key, 1, 0, window * 3)
+    else
+        newval = dict:get(cnt_key)
+    end
+    if newval and newval > threshold then
+        if active_mode == "block" and conf.ip_ban_enable then
+            local bd = ngx.shared.kunwaf_ban
+            if bd then bd:set(site_scope .. "b:" .. ip, true, conf.ip_ban_duration or 600) end
         end
+        return policy_response("dirscan", newval .. " uris/" .. window .. "s", 403, "403 Forbidden (scanning detected)")
     end
 end
 
@@ -593,16 +597,16 @@ do
     if h_cl then
         local n = select(2, string.gsub(h_cl, ",", ""))
         if string.match(h_cl, "^%s*%d+%s*$") == nil or n and n > 0 then
-            write_log("smuggle", "invalid Content-Length")
+            write_log("smuggle", "invalid Content-Length", "block", 400)
             return ngx.exit(400)
         end
     end
     if h_te and h_cl then
-        write_log("smuggle", "both TE and CL present")
+        write_log("smuggle", "both TE and CL present", "block", 400)
         return ngx.exit(400)
     end
     if h_te and not string.match(string.lower(h_te), "chunked") and not string.match(string.lower(h_te), "identity") then
-        write_log("smuggle", "unknown transfer-encoding")
+        write_log("smuggle", "unknown transfer-encoding", "block", 400)
         return ngx.exit(400)
     end
 end
@@ -728,8 +732,12 @@ end
 -- IP 临时封禁检查(alert 模式下积累的封禁)
 local banDict = ngx.shared.kunwaf_ban
 if banDict and banDict:get(site_scope .. "b:" .. ip) then
-    write_log("ip_ban", "banned ip request", active_mode == "monitor" and "monitor" or "block")
-    if active_mode ~= "monitor" then return ngx.exit(403) end
+    if active_mode == "monitor" then
+        write_log("ip_ban", "banned ip request", "monitor")
+    else
+        write_log("ip_ban", "banned ip request", "block", 403)
+        return ngx.exit(403)
+    end
 end
 
 -- IP 黑名单
@@ -749,7 +757,7 @@ end
 
 -- HTTP/1.0 拦截(大量扫描器/攻击工具使用 HTTP/1.0 规避日志与特征)
 if conf.http10_block and ngx.var.server_protocol == "HTTP/1.0" then
-    policy_response("http10", ngx.var.server_protocol, 405, "405 HTTP/1.0 Not Allowed")
+    policy_response("http10", ngx.var.server_protocol, 403, "403 Forbidden (HTTP/1.0)")
 end
 
 -- 危险 HTTP 方法拦截(TRACE/TRACK/CONNECT 等)
@@ -784,22 +792,25 @@ local function add_unique(value, source, raw)
     end
 end
 
-local function add_target(raw, source)
+local function add_target(raw, source, form_encoded)
     if not raw or raw == "" then return end
     add_unique(raw, source)
-    -- Valid percent-encoded text can contain a literal percent. Inspect
-    -- bounded decoded variants with the usual rules.
     local current = raw
+    if form_encoded then
+        -- In form data, raw plus signs stand for spaces, including when
+        -- there are no percent escapes. A decoded %2B is still a plus.
+        current = raw:gsub("%+", " ")
+        add_unique(current, source, raw)
+    end
     for _ = 1, 2 do
         local decoded = ngx.unescape_uri(current)
         if decoded == current then break end
         add_unique(decoded, source, raw)
-        add_unique((decoded:gsub("%+", " ")), source, raw)
         current = decoded
     end
 end
 add_target(ua, "User-Agent")
-add_target(ngx.var.args or "", "查询参数")
+add_target(ngx.var.args or "", "查询参数", true)
 add_target(uri, "请求 URI")
 add_target(ngx.var.http_referer or "", "Referer")
 
@@ -843,8 +854,9 @@ if body and body ~= "" then
         write_log("body_limit", limit_detail, "notice")
         body = body:sub(1, limit)
     end
-    local content_type = string.lower(ngx.var.content_type or "")
-    if conf.upload_enabled ~= false and content_type:find("^multipart/form%-data") then
+    local content_type = (ngx.var.content_type or ""):match("^%s*([^;%s]+)")
+    content_type = content_type and content_type:lower()
+    if conf.upload_enabled ~= false and content_type == "multipart/form-data" then
         for fn in string.gmatch(body, 'filename%s*=%s*"([^"]*)"') do
             local ext = string.match(string.lower(fn), "%.([%a%d]+)$")
             if ext and DangerousUploadExt[ext] then
@@ -852,11 +864,20 @@ if body and body ~= "" then
             end
         end
     end
-    add_unique(body, "请求体")
+    if content_type == "application/x-www-form-urlencoded" then
+        add_target(body, "请求体", true)
+    else
+        add_unique(body, "请求体")
+    end
 end
 
 local rg = conf.rule_groups or {}
 local rules = conf.rules or {}
+local raw_path = raw_uri:match("^[^?]*")
+local path_targets = {{value = request_path, source = "请求路径", raw = raw_path}}
+if raw_path ~= request_path then
+    path_targets[#path_targets + 1] = {value = raw_path, source = "请求路径", raw = raw_path}
+end
 local function log_detail(target, offset)
     local start = target.raw == target.value and math.max(1, offset - 100) or 1
     return target.source .. " | " .. target.raw:sub(start, start + 511)
@@ -864,7 +885,7 @@ end
 for group, pats in pairs(rules) do
     -- 规则组独立开关
     if rg[group] ~= false and type(pats) == "table" then
-        for _, target in ipairs(targets) do
+        for _, target in ipairs(group == "sensitive" and path_targets or targets) do
             local matched
             -- Scanner product names in documentation paths and search queries
             -- are ordinary content. Match these signatures in the client UA.
