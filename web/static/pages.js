@@ -7422,7 +7422,7 @@ PAGES.plugins = {
       '<div class="waf-set-sec"><div class="waf-sec-head">' + I("shield2") + '触发后的验证方式<span class="settings-hint" style="margin:0 0 0 4px">选择人机验证模式后立即生效:首次访问先验证,通过后免验;真人可完成、脚本工具被拦</span></div>' +
       '<div class="waf-mode-grid cc-grid">' + modeCards + "</div>" +
       '<div class="waf-params-row" style="margin-top:14px"><span class="waf-param"><b>验证有效期</b> <input class="input" id="cc-ttl" type="number" value="' + Math.round((st.cc_clear_ttl || 3600) / 60) + '"> 分钟<span class="settings-hint" style="margin:0">(通过验证后该 IP 在此期限内免验证)</span></span></div></div>' +
-      '<div class="waf-set-sec"><div class="waf-sec-head">' + I("ban") + 'IP 临时封禁<span class="settings-hint" style="margin:0 0 0 4px">触发 CC 或多次命中规则后临时封禁该 IP</span></div>' +
+      '<div class="waf-set-sec"><div class="waf-sec-head">' + I("ban") + 'IP 临时封禁<span class="settings-hint" style="margin:0 0 0 4px">同一站点内，按 IP 累计 CC 超限和规则命中次数。每个请求只计一次，达到阈值后临时封禁。</span></div>' +
       '<div class="waf-params-row">' +
       '<label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.ip_ban_enable ? " on" : "") + '" id="sw-ban"></span><span>启用</span></label>' +
       '<span class="waf-param">触发 <input class="input" id="ban-thres" type="number" value="' + (st.ip_ban_threshold || 10) + '"> 次</span>' +

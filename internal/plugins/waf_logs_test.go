@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,55 @@ import (
 	"testing"
 	"time"
 )
+
+func TestWafMultipleRotationsPerHour(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	dir := filepath.Dir(wafLogPath())
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	prefix := filepath.Join(dir, "waf-"+now.Format("2006010215"))
+	newer := "-1796600002000-" + strings.Repeat("a", 32) + ".log"
+	older := "-1796600001000-" + strings.Repeat("b", 32) + ".log"
+	for _, suffix := range []string{".log.old", older, newer, ".log"} {
+		appendWafLogTestEntries(t, prefix+suffix, WafLogEntry{
+			Time: now.Add(-time.Minute).Format(time.RFC3339), IP: "192.0.2.11",
+			SiteID: "site_a", Rule: "cc", Action: "block", RequestID: suffix,
+		})
+	}
+	expired := filepath.Join(dir, "waf-"+now.Add(-25*time.Hour).Format("2006010215")+older)
+	unrelated := prefix + "-1796600001000-not-an-archive.log"
+	for _, name := range []string{expired, unrelated} {
+		appendWafLogTestEntries(t, name, WafLogEntry{Rule: "custom"})
+	}
+	if err := PruneWafLogs(now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Fatalf("expired rotation still present: %v", err)
+	}
+	for i, want := range []string{".log", newer, older, ".log.old"} {
+		page, err := queryWafLogs(context.Background(), WafLogQuery{
+			Page: i + 1, PageSize: 1, SiteID: "site_a", IP: "192.0.2.11", Rule: "cc",
+		}, now, nil)
+		if err != nil || page.Total != 4 || len(page.Items) != 1 || page.Items[0].RequestID != want {
+			t.Fatalf("page %d = %+v, want %s, err=%v", i+1, page, want, err)
+		}
+	}
+	if WafStats()["total"] != 4 || WafDailyDigest().Total != 4 {
+		t.Fatal("not all rotations counted in statistics")
+	}
+	if added, _, err := scanWafAutoBan(4, nil); err != nil || !slices.Equal(added, []string{"192.0.2.11"}) {
+		t.Fatalf("auto-ban across rotations: %v, %v", added, err)
+	}
+	if err := ClearWafLogs(); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || files[0].Name() != filepath.Base(unrelated) {
+		t.Fatalf("unexpected files after clearing rotations: %v, %v", files, err)
+	}
+}
 
 func TestWafAutoBanScansRetainedLogs(t *testing.T) {
 	t.Setenv("KP_DATA_DIR", t.TempDir())

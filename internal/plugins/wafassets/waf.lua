@@ -81,7 +81,12 @@ local function rotate_if_needed(path)
             f = io.open(path, "r")
             if f then
                 size = f:seek("end"); f:close()
-                if size and size >= LOG_MAX then os.rename(path, path .. ".old") end
+                if size and size >= LOG_MAX then
+                    -- 归档按时间倒序读取。即使时钟回拨或 Nginx 重启，也用请求 ID 区分同一毫秒的轮转。
+                    local archive = path:sub(1, -5) .. string.format("-%013.0f-%s.log", ngx.now() * 1000, ngx.var.request_id)
+                    local ok, err = os.rename(path, archive)
+                    if not ok then ngx.log(ngx.ERR, "WAF log rotation failed: ", err) end
+                end
             end
         end
     end
@@ -238,24 +243,25 @@ local function block_page(rule_label, ip)
     return ngx.exit(403)
 end
 
-local function block_or_alert(conf, rule, detail)
-    write_log(rule, detail, active_mode, active_mode == "block" and 403 or nil)
-    if active_mode == "monitor" then return end
-    -- 违规升级封禁:拦截/告警模式下,同一 IP 连续命中达阈值即自动临时封禁
-    if conf.ip_ban_enable and not violation_counted then
-        violation_counted = true
-        local vdict = ngx.shared.kunwaf_viol
-        if vdict then
-            local vkey = site_scope .. "v:" .. ip
-            local newval = vdict:incr(vkey, 1, 0, 3600)
-            if newval and newval >= (conf.ip_ban_threshold or 10) then
-                local banDict2 = ngx.shared.kunwaf_ban
-                if banDict2 then banDict2:set(site_scope .. "b:" .. ip, true, conf.ip_ban_duration or 600) end
-                vdict:delete(vkey)
-            end
+-- 告警模式下同一请求可能先超出 CC 限额，再命中多条规则。每个请求只计一次。
+local function count_violation(conf)
+    if active_mode == "monitor" or not conf.ip_ban_enable or violation_counted then return end
+    violation_counted = true
+    local violations, bans = ngx.shared.kunwaf_viol, ngx.shared.kunwaf_ban
+    if not violations or not bans then return end
+    local key = site_scope .. "v:" .. ip
+    local count = violations:incr(key, 1, 0, 3600)
+    if count and count >= (conf.ip_ban_threshold or 10) then
+        if bans:set(site_scope .. "b:" .. ip, true, conf.ip_ban_duration or 600) then
+            violations:delete(key)
         end
     end
-    if active_mode == "alert" then return end
+end
+
+local function block_or_alert(conf, rule, detail)
+    write_log(rule, detail, active_mode, active_mode == "block" and 403 or nil)
+    count_violation(conf)
+    if active_mode ~= "block" then return end
     ngx.status = 403
     ngx.header.content_type = "text/html; charset=utf-8"
     ngx.say('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>请求被拦截</title>' ..
@@ -536,6 +542,7 @@ local function cc_check(conf)
     local newval = dict:incr(key, 1, 0, window * 3)
     local exceeded = newval and newval > limit
     if exceeded then
+        count_violation(conf)
         return policy_response("cc", newval .. "/" .. window .. "s", 403, "403 Too Many Requests")
     end
     if active_mode == "block" and conf.cc_mode ~= "rate" and browser_method and not cc_cookie_valid(conf) then

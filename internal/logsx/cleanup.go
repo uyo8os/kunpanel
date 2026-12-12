@@ -62,6 +62,7 @@ var (
 	taskLogMu     sync.Mutex
 	rotated       = regexp.MustCompile(`(?i)\.log(?:\.(?:[0-9]+|[0-9]{8}_[0-9]{6}|old)(?:\.(?:gz|xz|zst))?|\.(?:gz|xz|zst))$`)
 	webArchive    = regexp.MustCompile(`^nginx_[0-9]{8}_[0-9]{6}\.tar\.gz$`)
+	wafHourly     = regexp.MustCompile(`^waf-([0-9]{10})(?:-[0-9]{13}-[0-9a-f]{32}\.log|\.log(?:\.old)?)$`)
 	systemArchive = regexp.MustCompile(`^(?:syslog|messages|kern\.log|dpkg\.log)\.[0-9]+(?:\.(?:gz|xz|zst))?$`)
 )
 
@@ -141,17 +142,13 @@ func classifyWAFLog(name string) logAction {
 	}
 }
 
-// WAFLogHour recognizes both generations of a UTC hourly WAF log.
+// WAFLogHour recognizes live UTC logs, timestamped rotations and legacy .old files.
 func WAFLogHour(name string) (time.Time, bool) {
-	name, ok := strings.CutPrefix(name, "waf-")
-	if !ok {
+	match := wafHourly.FindStringSubmatch(name)
+	if match == nil {
 		return time.Time{}, false
 	}
-	name, ok = strings.CutSuffix(strings.TrimSuffix(name, ".old"), ".log")
-	if !ok {
-		return time.Time{}, false
-	}
-	hour, err := time.Parse("2006010215", name)
+	hour, err := time.Parse("2006010215", match[1])
 	return hour, err == nil
 }
 

@@ -1048,12 +1048,9 @@ func wafLogPaths() ([]string, error) {
 		}
 	}
 	sort.Slice(paths, func(i, j int) bool {
-		a := strings.TrimSuffix(paths[i], ".old")
-		b := strings.TrimSuffix(paths[j], ".old")
-		if a == b {
-			return len(paths[i]) < len(paths[j])
-		}
-		return a > b
+		// For each hour: .log first, then -<millis>-<request ID>.log
+		// newest first, then any pre-upgrade .log.old file.
+		return strings.TrimSuffix(paths[i], ".log.old") > strings.TrimSuffix(paths[j], ".log.old")
 	})
 	return append(paths, legacy, legacy+".old"), nil
 }
@@ -1151,13 +1148,36 @@ func walkWafLogs(visit func(wafLogEvent)) error {
 }
 
 func walkWafLogFiles(visit func(*os.File, int64) error) error {
+	// Pin the live file before listing archives. A rotation between ReadDir
+	// and Open would otherwise hide an entire segment from this scan.
+	livePath := filepath.Join(filepath.Dir(wafLogPath()), "waf-"+time.Now().UTC().Format("2006010215")+".log")
+	live, err := openWafLog(livePath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var liveInfo os.FileInfo
+	if live != nil {
+		defer live.Close()
+		liveInfo, err = live.Stat()
+		if err != nil {
+			return err
+		}
+	}
 	paths, err := wafLogPaths()
 	if err != nil {
 		return err
 	}
+	if live != nil {
+		if err := visit(live, liveInfo.Size()); err != nil {
+			return err
+		}
+	}
 	var previousPath string
 	var previousInfo os.FileInfo
 	for _, path := range paths {
+		if live != nil && path == livePath {
+			continue
+		}
 		file, err := openWafLog(path)
 		if os.IsNotExist(err) {
 			continue
@@ -1170,7 +1190,8 @@ func walkWafLogFiles(visit func(*os.File, int64) error) error {
 			file.Close()
 			return err
 		}
-		if previousInfo != nil && path == previousPath+".old" && os.SameFile(previousInfo, info) {
+		if (liveInfo != nil && os.SameFile(liveInfo, info)) ||
+			(previousInfo != nil && path == previousPath+".old" && os.SameFile(previousInfo, info)) {
 			file.Close()
 			continue
 		}
