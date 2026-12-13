@@ -10,7 +10,7 @@ on:
         description: Stable version tag (vX.Y.Z)
         required: true
         type: string
-        default: v3.0.5
+        default: v3.0.6
 
 permissions:
   contents: write

@@ -11,7 +11,7 @@ import (
 )
 
 // version 是项目版本的权威来源。
-var version = "v3.0.5"
+var version = "v3.0.6"
 
 //go:embed all:web
 var webFS embed.FS
