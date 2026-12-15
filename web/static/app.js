@@ -405,8 +405,13 @@ const App = {
     PAGES.terminal.cleanup && PAGES.terminal.cleanup();
 
     const rawKey = (location.hash || "#/dashboard").replace(/^#\//, "").split("?")[0] || "dashboard";
-    const key = ROUTE_ALIAS[rawKey] || rawKey;
-    const page = PAGES[key] || PAGES.dashboard;
+    let key = ROUTE_ALIAS[rawKey] || rawKey;
+    // 登录后可能仍停在 #/login。先统一路由，避免概览把首屏响应当成过期数据。
+    if (!Object.prototype.hasOwnProperty.call(PAGES, key)) {
+      key = "dashboard";
+      history.replaceState(history.state, "", "#/dashboard");
+    }
+    const page = PAGES[key];
     qsa(".menu-item").forEach((n) => n.classList.toggle("active", n.dataset.key === key));
     const titleEl = qs("#page-title");
     if (titleEl) titleEl.textContent = page.title;
@@ -442,29 +447,31 @@ const App = {
   },
 
   /* ---------- 顶栏监控 ---------- */
+  updateMonitor(s, panelName) {
+    const cpu = qs("#mc-cpu"), mem = qs("#mc-mem");
+    if (!cpu || !mem) return;
+    cpu.textContent = (s.cpu_percent || 0).toFixed(1) + "%";
+    mem.textContent = (s.mem_percent || 0).toFixed(1) + "%";
+    const rx = qs("#mc-rx"), tx = qs("#mc-tx");
+    if (rx) rx.textContent = fmtSpeed(s.net_rx_speed || 0);
+    if (tx) tx.textContent = fmtSpeed(s.net_tx_speed || 0);
+    if (panelName) {
+      this.panelName = panelName;
+      const lt = qs(".logo-text");
+      if (lt && lt.textContent !== panelName) lt.textContent = panelName;
+    }
+  },
   startMonitor() {
     this.stopMonitor();
     let busy = false;
     const tick = async () => {
       if (busy || document.visibilityState === "hidden") return; // 后台标签页暂停轮询;上一拍未返回不叠加
       // 概览页有自己的 timer 在拉 /dashboard,避免同一时刻双倍请求
-      if (location.hash === "#/" || location.hash === "#/dashboard") return;
+      if (qs("#content")?.dataset.route === "dashboard") return;
       busy = true;
       try {
         const d = await api("/system/quick");
-        const s = d.system;
-        const cpu = qs("#mc-cpu"), mem = qs("#mc-mem");
-        if (!cpu) { this.stopMonitor(); return; }
-        cpu.textContent = (s.cpu_percent || 0).toFixed(1) + "%";
-        mem.textContent = (s.mem_percent || 0).toFixed(1) + "%";
-        const rx = qs("#mc-rx"), tx = qs("#mc-tx");
-        if (rx) rx.textContent = fmtSpeed(s.net_rx_speed || 0);
-        if (tx) tx.textContent = fmtSpeed(s.net_tx_speed || 0);
-        if (d.panel_name) {
-          this.panelName = d.panel_name;
-          const lt = qs(".logo-text");
-          if (lt && lt.textContent !== d.panel_name) lt.textContent = d.panel_name;
-        }
+        this.updateMonitor(d.system, d.panel_name);
       } catch (e) { /* silent */ } finally { busy = false; }
     };
     tick();

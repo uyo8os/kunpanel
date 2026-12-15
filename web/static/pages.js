@@ -234,19 +234,31 @@ PAGES.dashboard = {
     el.innerHTML = '<div class="kpi-strip">' + Array(6).fill('<div class="card kpi-card"><div class="sk" style="height:40px"></div></div>').join("") + "</div>" +
       '<div class="dash-hero"><div class="sk" style="height:22px;width:200px;margin:6px 0 14px;' + skLight + '"></div><div class="sk" style="height:13px;width:320px;max-width:75%;' + skLight + '"></div></div>' +
       '<div class="dash-info">' + skeletonTable(4, 2, 110) + skeletonTable(5, 2, 110) + skeletonTable(4, 2, 110) + "</div>";
-    var results = await Promise.all([
-      api("/dashboard"),
-      api("/websites").catch(function() { return []; }),
-      api("/db/instances").catch(function() { return []; }),
-      api("/crons").catch(function() { return []; }),
-      api("/uptime/monitors").catch(function() { return []; }),
-      api("/ssl/certs").catch(function() { return []; }),
-      api("/settings").catch(function() { return {}; }),
-    ]);
-    if (el.dataset.route !== "dashboard") return;
+    // 快速切走再返回时，旧请求也可能看到 dashboard，只更新本次加载的页面。
+    const loading = el.firstElementChild;
+    let results;
+    try {
+      results = await Promise.all([
+        api("/dashboard"),
+        api("/websites").catch(function() { return []; }),
+        api("/db/instances").catch(function() { return []; }),
+        api("/crons").catch(function() { return []; }),
+        api("/uptime/monitors").catch(function() { return []; }),
+        api("/ssl/certs").catch(function() { return []; }),
+        api("/settings").catch(function() { return {}; }),
+      ]);
+    } catch (e) {
+      if (!loading.isConnected) return;
+      el.innerHTML = emptyState("warn", "概览加载失败", e.message,
+        '<button class="btn btn-sm btn-plain" id="dash-retry">' + I("refresh") + ' 重试</button>');
+      qs("#dash-retry", el).onclick = () => App.route();
+      return;
+    }
+    if (!loading.isConnected) return;
     var d = results[0], sites = results[1] || [], dbs = results[2] || [], crons = results[3] || [],
         ups = results[4] || [], certs = results[5] || [], st = results[6] || {};
     var s = d.system, p = d.panel, dk = d.docker;
+    App.updateMonitor(s, p.panelName);
     var disk = s.disks && s.disks[0] ? s.disks[0] : { used: 0, total: 0, free: 0, usage_percent: 0 };
     var upDown = 0;
     ups.forEach(function(m) { if (m.enabled && !m.up) upDown++; });
@@ -399,9 +411,10 @@ PAGES.dashboard = {
     })();
 
     // 24h 趋势(挂到概览底部;自适应 3/2/1 列)
+    const wrap = el.querySelector(".dash-wrap");
     fetch("/api/v1/mon/history?n=180", { headers: { "Authorization": "Bearer " + localStorage.getItem(TOKEN_KEY) } })
       .then(function(r) { return r.json() }).then(function(hist) {
-        if (el.dataset.route !== "dashboard") return;
+        if (!wrap.isConnected) return;
         hist = hist || [];
         if (hist.length < 2) return;
         function spark(data, label, color) {
@@ -413,8 +426,6 @@ PAGES.dashboard = {
             '<polygon points="0,' + h + " " + pts + " " + w + "," + h + '" fill="' + color + '" opacity=".10"/>' +
             '<polyline points="' + pts + '" fill="none" stroke="' + color + '" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg></div>';
         }
-        var wrap = el.querySelector(".dash-wrap");
-        if (!wrap) return;
         wrap.insertAdjacentHTML("beforeend", '<div class="card card-hover"><div class="card-title">24 小时监控趋势</div><div class="dash-trend">' +
           spark(hist.map(function(p2){return p2.cpu}), "CPU %", "#3b82f6") +
           spark(hist.map(function(p2){return p2.mem}), "内存 %", "#22c55e") +
@@ -426,14 +437,15 @@ PAGES.dashboard = {
       });
 
     // 实时字段局部刷新(不重建页面,避免闪烁)
+    let fetching = false;
     setPageTimer(async function() {
-      if (el.dataset.route !== "dashboard" || document.visibilityState === "hidden") return;
-      if (window.__dashFetching) return;
-      window.__dashFetching = true;
+      if (!wrap.isConnected || document.visibilityState === "hidden" || fetching) return;
+      fetching = true;
       try {
         var d2 = await api("/dashboard");
-        if (el.dataset.route !== "dashboard") return;
+        if (!wrap.isConnected) return;
         var s2 = d2.system;
+        App.updateMonitor(s2, d2.panel.panelName);
         var pairs = [["live-cpu", (s2.cpu_percent || 0).toFixed(1) + "%"], ["live-mem", (s2.mem_percent || 0).toFixed(1) + "%"],
           ["live-swap", (s2.swap_percent || 0).toFixed(1) + "%"],
           ["live-load", Math.min(100, (s2.load1 / Math.max(1, s2.cpu_cores)) * 100).toFixed(1) + "%"],
@@ -453,7 +465,7 @@ PAGES.dashboard = {
           }
         });
       } catch (e) {}
-      finally { window.__dashFetching = false; }
+      finally { fetching = false; }
     }, 5000);
   },
 };
