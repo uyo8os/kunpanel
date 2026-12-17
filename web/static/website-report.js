@@ -7,7 +7,8 @@ const WebsiteReport = (() => {
     ["error", "错误日志"], ["access", "网站日志"],
   ];
   const periods = [["today", "今日"], ["yesterday", "昨日"], ["7d", "近 7 天"], ["30d", "近 30 天"], ["custom", "自定义"]];
-  const openGeoIPRelease = "https://github.com/opengeoip/databases/releases/latest";
+  const geoIPRepo = "https://github.com/Loyalsoldier/geoip";
+  const countryMMDBDownload = geoIPRepo + "/releases/download/202612170015/Country.mmdb";
   const number = new Intl.NumberFormat("zh-CN");
   const fmt = n => number.format(n || 0);
   const dateTime = t => t ? t.slice(0, 19).replace("T", " ") : "—";
@@ -233,14 +234,15 @@ const WebsiteReport = (() => {
           });
           break;
         }
-        case "ip":
+        case "ip": {
+          const geoAction = data.geo_ready ? "更新地区库" : "导入地区库";
           view.innerHTML = '<div class="wr-section-head wr-geo"><div><p class="help" data-wr-geo-status role="status">' +
-            (data.geo_ready ? "使用本地 MMDB 地区库统计" : "下载后直接导入 .mmdb 文件，即可统计公网 IP 地区。") + '</p>' +
-            '<div class="wr-geo-downloads help"><span>OpenGeoIP 免注册下载</span>' +
-            `<a href="${openGeoIPRelease}/download/opengeoip-city.mmdb" target="_blank" rel="noopener noreferrer">City 城市库</a>` +
-            `<a href="${openGeoIPRelease}/download/opengeoip-country.mmdb" target="_blank" rel="noopener noreferrer">Country 国家库</a>` +
-            `<a href="${openGeoIPRelease}" target="_blank" rel="noopener noreferrer">发布页与校验文件</a></div></div>` +
-            '<label class="btn btn-sm btn-plain">' + (data.geo_ready ? "更新地区库" : "导入地区库") +
+            (data.geo_ready ? "使用本地 MMDB 地区库统计" : "导入 MMDB 地区库后即可统计公网 IP 地区") + '</p>' +
+            '<div class="wr-geo-downloads help">' +
+            `<a href="${geoIPRepo}" target="_blank" rel="noopener noreferrer">Loyalsoldier/geoip</a>` +
+            `<a href="${countryMMDBDownload}" target="_blank" rel="noopener noreferrer">下载 Country.mmdb</a>` +
+            '<span>下载后点击「' + geoAction + '」选择该文件。</span></div></div>' +
+            '<label class="btn btn-sm btn-plain">' + geoAction +
             '<input type="file" accept=".mmdb" data-wr-geo aria-label="导入 MMDB 地区库"></label></div>' +
             '<div class="wr-grid">' + rankTable("地区排行", report.regions, "地区") +
             '<section class="wr-card"><h4>IP 排行</h4>' + tableHTML([
@@ -265,6 +267,7 @@ const WebsiteReport = (() => {
             }
           };
           break;
+        }
         case "clients":
           view.innerHTML = '<div class="wr-grid">' + rankTable("浏览器", report.browsers, "浏览器") +
             rankTable("操作系统", report.systems, "系统") + rankTable("设备", report.devices, "设备") + '</div>';
