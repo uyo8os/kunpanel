@@ -6926,6 +6926,7 @@ PAGES.plugins = {
     { key: "sites", label: "站点配置" },
     { key: "cc", label: "CC 防御" },
     { key: "lists", label: "黑白名单" },
+    { key: "bans", label: "封禁管理" },
     { key: "logs", label: "防护日志" },
   ],
   RULE_LABELS: { sql: "SQL 注入", xss: "XSS 跨站", lfi: "文件包含", cmd: "命令执行", scan: "扫描器" },
@@ -7018,7 +7019,7 @@ PAGES.plugins = {
     this.renderTab(qs("#waf-body", el));
   },
   renderTab(body) {
-    var map = { overview: "tabOverview", global: "tabGlobal", sites: "tabSites", cc: "tabCC", lists: "tabLists", logs: "tabLogs" };
+    var map = { overview: "tabOverview", global: "tabGlobal", sites: "tabSites", cc: "tabCC", lists: "tabLists", bans: "tabBans", logs: "tabLogs" };
     if (this[map[this.tab]]) this[map[this.tab]](body);
   },
   async tabSites(body) {
@@ -7253,11 +7254,12 @@ PAGES.plugins = {
       '<div class="settings-row" style="margin-top:14px"><label style="align-items:flex-start;min-width:170px">蜜罐诱捕<div class="settings-hint" style="margin:0">访问伪装路径(假后台/备份文件)的 IP 立即封禁 24 小时并返回伪装 404<br>每行一条路径,须以 / 开头,最多 50 条,如 /admin.zip</div></label>' +
       '<div style="flex:1;max-width:520px"><label style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="switch' + (st.honeypot_enable ? " on" : "") + '" id="sw-honeypot"></span><span class="settings-hint" style="margin:0">启用蜜罐</span></label>' +
       '<textarea class="textarea mono" id="honeypot-paths" rows="3" style="width:100%;font-size:12px" placeholder="/admin.zip\n/.env_bak\n/backup.sql">' + esc((st.honeypot_paths || []).join("\n")) + "</textarea></div></div></div>" +
-      '<div class="waf-set-sec" data-sec="autoban"><div class="waf-sec-head">' + I("ban") + '自动封禁<span class="settings-hint" style="margin:0 0 0 4px">每日巡检最近 24 小时内保留的日志，清单最多 500 个 IP</span></div>' +
+      '<div class="waf-set-sec" data-sec="autoban"><div class="waf-sec-head">' + I("ban") + '自动封禁<span class="settings-hint" style="margin:0 0 0 4px">每分钟巡检最近 24 小时的违规次数，全局最多封禁 500 个 IP</span></div>' +
       '<div class="waf-params-row"><label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.auto_ban_enable ? " on" : "") + '" id="sw-autoban"></span><span>启用</span></label>' +
       '<span class="waf-param">阈值 <input class="input" id="autoban-threshold" type="number" value="' + (st.auto_ban_threshold || 50) + '"> 次 / 24h</span>' +
-      '<button class="btn btn-sm btn-plain" id="autoban-run">立即巡检</button><button class="btn btn-sm btn-plain" id="autoban-clear">清空清单</button></div>' +
-      '<div class="settings-hint" style="margin-top:8px">立即巡检使用已保存的设置和现存日志。已封禁的 IP 会保留在清单中。</div>' +
+      '<span class="waf-param">封禁 <input class="input" id="autoban-hours" type="number" min="1" max="8760" value="' + (st.auto_ban_hours || 24) + '"> 小时</span>' +
+      '<button class="btn btn-sm btn-plain" id="autoban-run">立即巡检</button><button class="btn btn-sm btn-plain" id="autoban-clear">清空自动封禁</button></div>' +
+      '<div class="settings-hint" style="margin-top:8px">巡检使用已保存的设置。时长只对新增封禁生效。清空防护日志不影响违规计数。可在「封禁管理」逐条解除。</div>' +
       '<div class="settings-hint" id="autoban-list" style="margin-top:10px">加载中…</div></div>' +
       '<div class="waf-set-sec" data-sec="ratelimit"><div class="waf-sec-head">' + I("pulse") + "限速防护</div>" +
       '<div class="settings-row"><label style="align-items:flex-start;min-width:170px">敏感路径限速<div class="settings-hint" style="margin:0">对指定 URL 前缀独立限频,防暴力破解登录/API<br>每行一条:路径 | 限制次数 | 窗口秒</div></label>' +
@@ -7352,7 +7354,7 @@ PAGES.plugins = {
     qs("#waf-enable", body).onchange = function() { self.st.enabled = this.checked; };
     function showAutoBanList(list) {
       var el = qs("#autoban-list", body);
-      if (el) el.textContent = list && list.length ? list.slice(0, 20).join(", ") + (list.length > 20 ? " …共 " + list.length + " 个" : "") : "暂无封禁 IP";
+      if (el) el.textContent = "当前自动封禁 " + (list || []).length + " / 500 个 IP" + ((list || []).length >= 500 ? "，清单已满，无法新增封禁" : "");
     }
     (async function() {
       try {
@@ -7400,6 +7402,7 @@ PAGES.plugins = {
       self.st.http10_block = qs("#sw-http10", body).classList.contains("on");
       self.st.auto_ban_enable = qs("#sw-autoban", body).classList.contains("on");
       self.st.auto_ban_threshold = Number(qs("#autoban-threshold", body).value) || 50;
+      self.st.auto_ban_hours = Number(qs("#autoban-hours", body).value) || 24;
       self.st.url_rate_rules = (qs("#url-rules", body).value || "").split("\n").map(function(line) {
         var parts = line.split("|").map(function(x) { return x.trim(); });
         if (!parts[0]) return null;
@@ -7500,6 +7503,102 @@ PAGES.plugins = {
       self.save(body);
     };
   },
+  tabBans(body) {
+    const panel = document.createElement("div");
+    panel.innerHTML = '<div class="waf-params-row" style="margin-bottom:12px">' +
+      '<select class="select" aria-label="封禁来源" style="width:auto"><option value="">全部来源</option>' +
+      '<option value="temporary">临时封禁</option><option value="auto">自动封禁</option><option value="manual">手动黑名单</option></select>' +
+      '<input class="input" type="search" aria-label="搜索 IP 或站点" placeholder="搜索 IP 或站点" style="max-width:220px">' +
+      '<span class="settings-hint" role="status" style="flex:1;margin:0"></span>' +
+      '<button class="btn btn-sm btn-plain" data-refresh>' + I("refresh") + ' 刷新</button></div>' +
+      '<div class="help" data-note style="margin-bottom:12px"></div><div data-list></div>' +
+      '<div class="waf-params-row" data-pages style="justify-content:flex-end;margin-top:12px">' +
+      '<button class="btn btn-sm btn-plain" data-prev>上一页</button><span></span>' +
+      '<button class="btn btn-sm btn-plain" data-next>下一页</button></div>';
+    body.replaceChildren(panel);
+    const kind = qs("select", panel), query = qs("input", panel), box = qs("[data-list]", panel);
+    const prev = qs("[data-prev]", panel), next = qs("[data-next]", panel), refresh = qs("[data-refresh]", panel);
+    const source = { manual: "手动黑名单", auto: "自动封禁", temporary: "临时封禁" };
+    const reasons = { ...this.RULE_LABELS, cc: "CC 超限", dirscan: "目录扫描", honeypot: "蜜罐诱捕", sensitive: "敏感文件", custom: "自定义规则", upload_block: "文件上传" };
+    const stamp = value => value ? new Date(value * 1000).toLocaleString("zh-CN", { hour12: false }) : "时间未知";
+    const site = row => row.kind === "temporary" ? row.host || row.scope : "全局";
+    let items = [], page = 1, seq = 0, receivedAt = 0, serverTime = 0;
+    const draw = () => {
+      const now = serverTime + (Date.now() - receivedAt) / 1000;
+      const text = query.value.trim().toLowerCase();
+      const rows = items.filter(row => (!row.expires || row.expires > now) && (!kind.value || kind.value === row.kind) &&
+        (!text || (row.ip + " " + site(row) + " " + (row.scope || "")).toLowerCase().includes(text)));
+      const pages = Math.max(1, Math.ceil(rows.length / 50));
+      page = Math.min(pages, Math.max(1, page));
+      qs('[role="status"]', panel).textContent = "共 " + rows.length + " 条";
+      qs("[data-pages]", panel).style.display = pages > 1 ? "flex" : "none";
+      qs("[data-pages] span", panel).textContent = page + " / " + pages;
+      prev.disabled = page === 1;
+      next.disabled = page === pages;
+      const visible = rows.slice((page - 1) * 50, page * 50);
+      box.innerHTML = tableHTML([
+        { title: "IP / 规则", render: r => '<span class="mono" style="overflow-wrap:anywhere">' + esc(r.ip) + '</span>' },
+        { title: "封禁来源", render: r => esc(source[r.kind]) + (r.reason ? ' · ' + esc(reasons[r.reason] || r.reason) : "") },
+        { title: "生效范围", render: r => esc(site(r)) },
+        { title: "封禁时间", render: r => stamp(r.start) },
+        { title: "解除时间", render: r => r.expires ? stamp(r.expires) : "手动解除" },
+        { title: "操作", render: () => '<button class="btn btn-xs btn-plain" data-release>解除</button>' }
+      ], visible, "没有符合条件的封禁记录");
+      qsa("[data-release]", box).forEach((button, index) => {
+        const row = visible[index];
+        button.onclick = async () => {
+          const msg = "确认解除 <b>" + esc(row.ip) + "</b> 的" + source[row.kind] + "？<br>" +
+            (row.kind === "manual" ? "将从全局黑名单移除整条 IP、网段或正则规则。" :
+             row.kind === "auto" ? "该 IP 的自动封禁次数将重新累计。" : "仅解除本站的临时封禁。") +
+            "其他封禁仍然生效。";
+          if (!await confirmDlg(msg, { danger: true })) return;
+          button.disabled = true;
+          try {
+            await api("/waf/bans/release", { method: "POST", body: row });
+            if (row.kind === "manual") this.st.ip_black = (this.st.ip_black || []).filter(ip => ip !== row.ip);
+            toast(row.kind === "temporary" ? "临时封禁已解除" : "已解除，网关将在约 5 秒内生效");
+          } catch (e) { toast(e.message, "error"); }
+          if (panel.isConnected) load();
+        };
+      });
+    };
+    const load = async () => {
+      const request = ++seq;
+      refresh.disabled = true;
+      try {
+        const data = await api("/waf/bans");
+        if (!panel.isConnected || request !== seq) return;
+        items = data.items || [];
+        receivedAt = Date.now();
+        serverTime = data.now;
+        const notes = [];
+        if (!data.enabled) notes.push("全局防护已关闭，清单仅供查看。");
+        else if (data.mode === "monitor") notes.push("监控模式下，封禁只记录不拦截。");
+        else if (data.mode === "alert") notes.push("告警模式下，仅临时封禁执行拦截。");
+        if (data.runtime_error) notes.push(data.runtime_error + "，列表可能不完整。");
+        if (data.last_run) notes.push("上次自动巡检 " + new Date(data.last_run).toLocaleString("zh-CN", { hour12: false }) + "。");
+        notes.push("同一 IP 可有多条封禁，需分别解除。");
+        qs("[data-note]", panel).textContent = notes.join(" ");
+        draw();
+      } catch (e) { toast(e.message, "error"); }
+      finally { if (request === seq) refresh.disabled = false; }
+    };
+    kind.onchange = query.oninput = () => { page = 1; draw(); };
+    prev.onclick = () => { page--; draw(); };
+    next.onclick = () => { page++; draw(); };
+    refresh.onclick = load;
+    load();
+    const tick = () => {
+      if (!panel.isConnected) return;
+      const now = serverTime + (Date.now() - receivedAt) / 1000;
+      if (items.some(r => r.expires && r.expires <= now)) {
+        items = items.filter(r => !r.expires || r.expires > now);
+        draw();
+      }
+      setTimeout(tick, 1000);
+    };
+    setTimeout(tick, 1000);
+  },
   /* ---- 防护日志 ---- */
   TAG_CLASS: { sql: "tag-sql", xss: "tag-xss", lfi: "tag-lfi", cmd: "tag-cmd", scan: "tag-scan", sensitive: "tag-sensitive", webshell: "tag-webshell", custom: "tag-custom", cc: "tag-cc", dirscan: "tag-dirscan", empty_ua: "tag-empty_ua", http10: "tag-http10", method: "tag-method", method_wl: "tag-method", upload_block: "tag-upload", url_rate: "tag-upload", ip_ban: "tag-dirscan", smuggle: "tag-cmd", honeypot: "tag-webshell", encoding: "tag-lfi", slider: "tag-custom" },
   tabLogs(body, siteID = "") {
@@ -7559,6 +7658,7 @@ PAGES.plugins = {
             bl.push(ip);
             st2.ip_black = bl;
             await api("/waf/settings", { method: "POST", body: st2 });
+            self.st.ip_black = bl;
             toast("IP " + ip + " 已加入黑名单");
           } catch (e) { toast(e.message, "error"); }
         };
@@ -7633,7 +7733,7 @@ PAGES.plugins = {
     qs("#waf-log-refresh", panel).onclick = reset;
     const clear = qs("#waf-log-clear", panel);
     if (clear) clear.onclick = async function() {
-      if (!(await confirmDlg("确定清空全部防护日志吗？", { danger: true }))) return;
+      if (!(await confirmDlg("清空全部防护日志后将无法查看这些记录，已有封禁和独立计数会保留。确定清空吗？", { danger: true }))) return;
       try { await api("/waf/logs/clear", { method: "POST", body: {} }); toast("日志已清空"); reset(); }
       catch (e) { toast(e.message, "error"); }
     };

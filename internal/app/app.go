@@ -126,19 +126,24 @@ func Run(o Options) error {
 
 	srv := server.New(server.Options{Version: o.Version, WebFS: webSub})
 
-	// WAF 每日巡检和威胁摘要
+	// WAF 封禁巡检、日志保留和每日威胁摘要
 	go func() {
 		defer recoverPanic("waf-digest")
 		maintain := func(now time.Time) {
-			if err := plugins.PruneWafLogs(now); err != nil {
-				log.Printf("[WAF 日志保留] %v", err)
-			}
 			if err := plugins.RunScheduledWafAutoBan(now); err != nil {
 				log.Printf("[WAF 自动封禁] %v", err)
 			}
 		}
 		maintain(time.Now())
-		maintenance := time.NewTicker(15 * time.Minute)
+		prune := func(now time.Time) {
+			if err := plugins.PruneWafLogs(now); err != nil {
+				log.Printf("[WAF 日志保留] %v", err)
+			}
+		}
+		prune(time.Now())
+		cleanup := time.NewTicker(15 * time.Minute)
+		defer cleanup.Stop()
+		maintenance := time.NewTicker(time.Minute)
 		defer maintenance.Stop()
 		t := time.NewTicker(24 * time.Hour)
 		defer t.Stop()
@@ -148,6 +153,8 @@ func Run(o Options) error {
 				return
 			case now := <-maintenance.C:
 				maintain(now)
+			case now := <-cleanup.C:
+				prune(now)
 			case <-t.C:
 				d := plugins.WafDailyDigest()
 				if d.Total > 0 {

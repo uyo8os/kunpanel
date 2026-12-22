@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"kunpanel/internal/nativenginx"
@@ -55,7 +56,7 @@ func TestSyncNativeWafSnippetUpdatesServerHeader(t *testing.T) {
 		t.Fatalf("updating old WAF response header: %v", err)
 	}
 	want := prefix + "more_set_headers \"Server: WAF\";\n" + suffix
-	if got, err := os.ReadFile(path); err != nil || string(got) != want {
+	if got, err := os.ReadFile(path); err != nil || !strings.HasPrefix(string(got), want) || !strings.Contains(string(got), "unix:") || strings.Contains(string(got), "/usr/local/kunwaf/") {
 		t.Fatalf("unexpected WAF snippet: %q, %v", got, err)
 	}
 	if again, err := syncNativeWafSnippet(); err != nil || again != nil {

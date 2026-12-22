@@ -27,6 +27,7 @@ end
 local site_scope, cc_cookie_name = "", "kun_cc"
 local site_id
 local violation_counted = false
+local auto_counted = false
 local active_mode = "block"
 
 local RULE_LABELS = {
@@ -92,9 +93,26 @@ local function rotate_if_needed(path)
     end
 end
 
+-- Independent of the user-visible logs. Count each eligible request once,
+-- even when several rules fire in alert mode.
+local function record_auto_hit(now, rule, action)
+    if auto_counted or not cached.config or not cached.config.auto_ban_enable or
+        (action ~= "block" and action ~= "alert") or rule == "ip_ban" or
+        rule == "ip_black" or rule == "body_limit" or rule == "rule_error" then return end
+    auto_counted = true
+    local f = io.open(LOG_DIR .. "/hits-" .. os.date("!%Y%m%d%H", now) .. ".cnt", "a")
+    if f then
+        f:write(now, " ", ip, "\n")
+        f:close()
+    else
+        ngx.log(ngx.ERR, "WAF auto-ban counter unavailable")
+    end
+end
+
 local function write_log(rule, detail, action, status)
     pcall(function()
         local now = ngx.time()
+        record_auto_hit(now, rule, action or "block")
         local path = LOG_DIR .. "/waf-" .. os.date("!%Y%m%d%H", now) .. ".log"
         rotate_if_needed(path)
         local entry = json.encode({
@@ -244,7 +262,17 @@ local function block_page(rule_label, ip)
 end
 
 -- 告警模式下同一请求可能先超出 CC 限额，再命中多条规则。每个请求只计一次。
-local function count_violation(conf)
+local function ban_ip(conf, reason, duration)
+    local dict = ngx.shared.kunwaf_ban
+    if not dict then return end
+    local now = ngx.time()
+    local entry = json.encode({start = now, expires = now + duration, reason = reason,
+        host = ngx.var.host, cc = conf.cc_interval or 10, ds = conf.dirscan_window or 60,
+        id = ngx.var.request_id})
+    if entry then return dict:set(site_scope .. "b:" .. ip, entry, duration) end
+end
+
+local function count_violation(conf, rule)
     if active_mode == "monitor" or not conf.ip_ban_enable or violation_counted then return end
     violation_counted = true
     local violations, bans = ngx.shared.kunwaf_viol, ngx.shared.kunwaf_ban
@@ -252,7 +280,7 @@ local function count_violation(conf)
     local key = site_scope .. "v:" .. ip
     local count = violations:incr(key, 1, 0, 3600)
     if count and count >= (conf.ip_ban_threshold or 10) then
-        if bans:set(site_scope .. "b:" .. ip, true, conf.ip_ban_duration or 600) then
+        if ban_ip(conf, rule, conf.ip_ban_duration or 600) then
             violations:delete(key)
         end
     end
@@ -260,7 +288,7 @@ end
 
 local function block_or_alert(conf, rule, detail)
     write_log(rule, detail, active_mode, active_mode == "block" and 403 or nil)
-    count_violation(conf)
+    count_violation(conf, rule)
     if active_mode ~= "block" then return end
     ngx.status = 403
     ngx.header.content_type = "text/html; charset=utf-8"
@@ -508,8 +536,7 @@ local function dirscan_check(conf)
     end
     if newval and newval > threshold then
         if active_mode == "block" and conf.ip_ban_enable then
-            local bd = ngx.shared.kunwaf_ban
-            if bd then bd:set(site_scope .. "b:" .. ip, true, conf.ip_ban_duration or 600) end
+            ban_ip(conf, "dirscan", conf.ip_ban_duration or 600)
         end
         return policy_response("dirscan", newval .. " uris/" .. window .. "s", 403, "403 Forbidden (scanning detected)")
     end
@@ -542,7 +569,7 @@ local function cc_check(conf)
     local newval = dict:incr(key, 1, 0, window * 3)
     local exceeded = newval and newval > limit
     if exceeded then
-        count_violation(conf)
+        count_violation(conf, "cc")
         return policy_response("cc", newval .. "/" .. window .. "s", 403, "403 Too Many Requests")
     end
     if active_mode == "block" and conf.cc_mode ~= "rate" and browser_method and not cc_cookie_valid(conf) then
@@ -627,8 +654,7 @@ if conf.honeypot_enable and type(conf.honeypot_paths) == "table" then
     for _, hp in ipairs(conf.honeypot_paths) do
         if hp ~= "" and string.sub(uri, 1, #hp) == hp then
             if active_mode == "block" then
-                local hb = ngx.shared.kunwaf_ban
-                if hb then hb:set(site_scope .. "b:" .. ip, true, 86400) end
+                ban_ip(conf, "honeypot", 86400)
             end
             policy_response("honeypot", "访问蜜罐路径", 404, "404 Not Found")
             break
@@ -639,8 +665,9 @@ end
 -- 自动封禁黑名单:面板按违规频次自动维护,与手工 ip_black 分列
 local auto_black = conf.auto_black_list
 if type(auto_black) == "table" then
+    local expiry = conf.auto_ban_expires and conf.auto_ban_expires[ip]
     for _, ab in ipairs(auto_black) do
-        if ab == ip then
+        if ab == ip and (not expiry or expiry > ngx.time()) then
             policy_response("ip_ban", "auto blacklist", 403, "403 Forbidden")
             break
         end

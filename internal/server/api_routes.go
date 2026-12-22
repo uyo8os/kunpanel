@@ -397,6 +397,8 @@ func (s *Server) registerAPI() {
 	m.Handle("PUT /api/v1/waf/sites/{id}/settings", wrap(http.HandlerFunc(s.handleWafSiteSettings)))
 	m.Handle("POST /api/v1/waf/site-toggle", wrap(http.HandlerFunc(s.handleWafSiteToggle)))
 	m.Handle("GET /api/v1/waf/auto-ban", wrap(http.HandlerFunc(s.handleWafAutoBanStatus)))
+	m.Handle("GET /api/v1/waf/bans", wrap(http.HandlerFunc(s.handleWafBans)))
+	m.Handle("POST /api/v1/waf/bans/release", wrap(http.HandlerFunc(s.handleWafRelease)))
 	m.Handle("POST /api/v1/waf/auto-ban/run", wrap(http.HandlerFunc(s.handleWafAutoBanRun)))
 	m.Handle("POST /api/v1/waf/auto-ban/clear", wrap(http.HandlerFunc(s.handleWafAutoBanClear)))
 }

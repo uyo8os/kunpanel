@@ -141,6 +141,24 @@ func (s *Server) handleWafSettings(w http.ResponseWriter, r *http.Request) {
 	OK(w, map[string]any{"active": plugins.WafActive()})
 }
 
+func (s *Server) handleWafBans(w http.ResponseWriter, r *http.Request) {
+	OK(w, plugins.ListWafBans(r.Context()))
+}
+
+func (s *Server) handleWafRelease(w http.ResponseWriter, r *http.Request) {
+	var row plugins.WafBan
+	if err := readJSON(r, &row); err != nil {
+		Fail(w, http.StatusBadRequest, "无效的封禁条目")
+		return
+	}
+	if err := plugins.ReleaseWafBan(r.Context(), row); err != nil {
+		Fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	invalidateWafInfo()
+	OK(w, nil)
+}
+
 func (s *Server) handleWafSites(w http.ResponseWriter, r *http.Request) {
 	sites, err := websites.List()
 	if err != nil {

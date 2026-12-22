@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -31,7 +30,7 @@ import (
 	"kunpanel/internal/websites"
 )
 
-//go:embed wafassets/waf.lua wafassets/kunwaf.conf
+//go:embed wafassets/waf.lua wafassets/kunwaf.conf wafassets/control.conf
 var assets embed.FS
 
 // Info 插件描述(对外)
@@ -145,6 +144,12 @@ func syncContainerWafAsset(path string) (func() error, error) {
 	if err != nil {
 		return nil, err
 	}
+	if path == wafConfSnippet() {
+		data, err = withWafControl(data, false)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -251,7 +256,8 @@ type WafSettings struct {
 	// 自动封禁:24 小时内违规次数达阈值的 IP 自动加入持久黑名单(区别于手工维护的 ip_black)
 	AutoBanEnable    bool     `json:"auto_ban_enable"`
 	AutoBanThreshold int      `json:"auto_ban_threshold"` // 24h 违规次数阈值
-	AutoBlackList    []string `json:"auto_black_list"`    // 自动封禁的 IP(由面板维护,UI 只读)
+	AutoBanHours     int      `json:"auto_ban_hours"`
+	AutoBlackList    []string `json:"auto_black_list"` // 自动封禁的 IP(由面板维护,UI 只读)
 	// 蜜罐诱捕:访问 honeypot_paths 中路径(如假后台)的 IP 立即长期封禁
 	HoneypotEnable bool     `json:"honeypot_enable"`
 	HoneypotPaths  []string `json:"honeypot_paths"`
@@ -288,6 +294,11 @@ type wafConfigFile struct {
 	WafSettings
 	Rules          map[string][]string `json:"rules"`
 	AutoBanLastRun time.Time           `json:"auto_ban_last_run,omitzero"`
+	AutoBanStart   map[string]int64    `json:"auto_ban_start,omitempty"`
+	AutoBanExpires map[string]int64    `json:"auto_ban_expires,omitempty"`
+	ManualBanStart map[string]int64    `json:"manual_ban_start,omitempty"`
+	AutoReset      map[string]int64    `json:"auto_reset,omitempty"`
+	CountersReady  bool                `json:"counters_ready,omitempty"`
 }
 
 const (
@@ -404,12 +415,14 @@ func defaultRules() map[string][]string {
 func defaultWafConfig() *wafConfigFile {
 	return &wafConfigFile{
 		WafSettings: WafSettings{
-			Enabled:     true,
-			Mode:        "block",
-			CcEnable:    true,
-			CcLimit:     120,
-			CcInterval:  10,
-			BodyLimitMB: 1,
+			Enabled:          true,
+			Mode:             "block",
+			CcEnable:         true,
+			CcLimit:          120,
+			CcInterval:       10,
+			BodyLimitMB:      1,
+			AutoBanHours:     24,
+			AutoBanThreshold: 50,
 			// 蜘蛛白名单默认关闭:伪造 Googlebot UA 可豁免 CC;确需开启请在
 			// 设置里同时打开「反向 DNS 验证」(规则扫描与封禁不受白名单豁免)
 			SpiderWhiteEnable: false,
@@ -520,6 +533,10 @@ func loadWafConfig() *wafConfigFile {
 			}
 			if c.DirscanWindow <= 0 {
 				c.DirscanWindow = 60
+				migrated = true
+			}
+			if c.AutoBanHours <= 0 {
+				c.AutoBanHours = 24
 				migrated = true
 			}
 			if c.AutoBanThreshold <= 0 {
@@ -748,6 +765,12 @@ func SaveWafSettings(s WafSettings) error {
 	if s.AutoBanThreshold < 1 || s.AutoBanThreshold > 100000 {
 		s.AutoBanThreshold = 50
 	}
+	if s.AutoBanHours == 0 {
+		s.AutoBanHours = c.AutoBanHours
+	}
+	if s.AutoBanHours < 1 || s.AutoBanHours > 8760 {
+		return fmt.Errorf("自动封禁时长应在 1 到 8760 小时之间")
+	}
 	// 目录扫描防御参数归一(阈值过小会拦截正常浏览,窗口非法会破坏计数桶)
 	if s.DirscanThreshold < 2 || s.DirscanThreshold > 100000 {
 		s.DirscanThreshold = 30
@@ -806,6 +829,7 @@ func SaveWafSettings(s WafSettings) error {
 	}
 	s.AutoBlackList = c.AutoBlackList
 	previous := *c
+	c.trackManualBans(s.IpBlack, time.Now().Unix())
 	c.WafSettings = s
 	if c.RuleGroups == nil {
 		c.RuleGroups = DefaultRuleGroups()
@@ -889,7 +913,7 @@ func InstallWaf(w io.Writer) error {
 		}
 	}
 	// http 级指令(shared dict)注入 conf.d
-	if err := copyAsset("kunwaf.conf", wafConfSnippet()); err != nil {
+	if _, err := syncContainerWafAsset(wafConfSnippet()); err != nil {
 		return err
 	}
 	// 默认配置(已存在则保留用户设置)
@@ -949,18 +973,6 @@ func UninstallWaf(w io.Writer) error {
 	_ = os.RemoveAll(wafDir())
 	fmt.Fprintln(w, "✅ WAF 防火墙已卸载")
 	return nil
-}
-
-// ensureWafMount 老版本 OpenResty 的 compose 可能没有 waf 目录挂载,补上并重建容器
-// EnsureNginxMounts 确保面板管理的 nginx/openresty 容器挂载了 WAF 与 SSL 目录,
-// 缺失时(旧版本安装的实例)自动补挂载并重建容器
-
-func copyAsset(name, dst string) error {
-	b, err := assets.ReadFile("wafassets/" + name)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dst, b, 0o644)
 }
 
 // ---------- 拦截日志 / 统计 ----------
@@ -1057,6 +1069,9 @@ func wafLogPaths() ([]string, error) {
 
 // PruneWafLogs retains the hourly files that may contribute to the last 24 hours.
 func PruneWafLogs(now time.Time) error {
+	if err := pruneHits(now); err != nil {
+		return err
+	}
 	paths, err := wafLogPaths()
 	if err != nil {
 		return err
@@ -1260,7 +1275,7 @@ func ValidateRulePublic(pat string) error {
 	return validateRuleRegex(pat)
 }
 
-// RunWafAutoBan 扫描最近 24 小时的 WAF 日志并保存新增封禁，清单上限为 500 个 IP。
+// RunWafAutoBan 手动巡检最近 24 小时的违规计数。
 func RunWafAutoBan(threshold int) (added, list []string, err error) {
 	wafSettingsMu.Lock()
 	defer wafSettingsMu.Unlock()
@@ -1275,7 +1290,7 @@ func RunWafAutoBan(threshold int) (added, list []string, err error) {
 	if !conf.AutoBanEnable {
 		return nil, nil, fmt.Errorf("自动封禁未启用")
 	}
-	return scanAndSaveWafAutoBan(conf)
+	return scanAndSaveWafAutoBan(conf, time.Now())
 }
 
 // RunScheduledWafAutoBan runs a due scan and persists its time across restarts.
@@ -1286,19 +1301,48 @@ func RunScheduledWafAutoBan(now time.Time) error {
 		return nil
 	}
 	conf := loadWafConfig()
-	if !conf.Enabled || !conf.AutoBanEnable || now.Before(conf.AutoBanLastRun.Add(24*time.Hour)) {
+	if !conf.Enabled || !conf.AutoBanEnable {
+		hitBuckets = nil
+		if conf.expireBans(now.Unix()) {
+			return saveWafConfig(conf)
+		}
 		return nil
 	}
-	conf.AutoBanLastRun = now.UTC()
-	_, _, err := scanAndSaveWafAutoBan(conf)
+	if now.Truncate(time.Minute).Equal(conf.AutoBanLastRun.Truncate(time.Minute)) {
+		return nil
+	}
+	_, _, err := scanAndSaveWafAutoBan(conf, now)
 	return err
 }
 
-func scanAndSaveWafAutoBan(conf *wafConfigFile) (added, list []string, err error) {
-	added, conf.AutoBlackList, err = scanWafAutoBan(conf.AutoBanThreshold, conf.AutoBlackList)
+func scanAndSaveWafAutoBan(conf *wafConfigFile, now time.Time) (added, list []string, err error) {
+	conf.expireBans(now.Unix())
+	counts, err := readHitCounts(now, conf.AutoReset)
 	if err != nil {
 		return nil, nil, err
 	}
+	// One compatibility scan for installations upgraded from log-based counting.
+	if !conf.CountersReady {
+		if len(counts) == 0 {
+			counts, err = legacyBanCounts(now, conf.AutoReset)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		conf.CountersReady = true
+	}
+	added, conf.AutoBlackList = selectAutoBans(conf.AutoBanThreshold, conf.AutoBlackList, counts)
+	if conf.AutoBanStart == nil {
+		conf.AutoBanStart = map[string]int64{}
+	}
+	if conf.AutoBanExpires == nil {
+		conf.AutoBanExpires = map[string]int64{}
+	}
+	for _, ip := range added {
+		conf.AutoBanStart[ip] = now.Unix()
+		conf.AutoBanExpires[ip] = now.Add(time.Duration(conf.AutoBanHours) * time.Hour).Unix()
+	}
+	conf.AutoBanLastRun = now.UTC()
 	if err := saveWafConfig(conf); err != nil {
 		return nil, nil, err
 	}
@@ -1309,39 +1353,38 @@ func ClearWafAutoBan() error {
 	wafSettingsMu.Lock()
 	defer wafSettingsMu.Unlock()
 	conf := loadWafConfig()
+	now := time.Now().Unix()
+	for _, ip := range conf.AutoBlackList {
+		conf.resetHits(ip, now)
+	}
+	conf.AutoBanStart, conf.AutoBanExpires = nil, nil
 	conf.AutoBlackList = nil
 	return saveWafConfig(conf)
 }
 
 func scanWafAutoBan(threshold int, list []string) ([]string, []string, error) {
-	if threshold <= 0 {
-		threshold = 50
+	counts, err := legacyBanCounts(time.Now(), nil)
+	if err != nil {
+		return nil, nil, err
 	}
-	if list == nil {
-		list = []string{}
-	}
-	inList := func(ip string) bool {
-		for _, x := range list {
-			if x == ip {
-				return true
-			}
-		}
-		return false
-	}
-	now := time.Now()
+	added, list := selectAutoBans(threshold, list, counts)
+	return added, list, nil
+}
+
+func legacyBanCounts(now time.Time, reset map[string]int64) (map[string]int, error) {
 	cut := now.Add(-24 * time.Hour)
 	ipCnt := map[string]int{}
 	seen := map[string]bool{}
 	err := walkWafLogs(func(e wafLogEvent) {
-		if (!e.blocked() && e.Action != "alert") || e.Rule == "ip_ban" || e.Rule == "body_limit" {
+		if (!e.blocked() && e.Action != "alert") || e.Rule == "ip_ban" || e.Rule == "ip_black" || e.Rule == "body_limit" {
 			return
 		}
 		t := wafLogTime(e.Time)
-		if t.Before(cut) || t.After(now) {
+		if t.Before(cut) || t.After(now) || t.Unix() <= reset[e.IP] {
 			return
 		}
 		// 排除内网/环回地址:docker 网关、健康检查等内部流量不可自动拉黑(防误伤)
-		if ip := net.ParseIP(e.IP); e.IP == "" || ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		if _, ok := publicBanIP(e.IP); !ok {
 			return
 		}
 		if e.RequestID != "" {
@@ -1353,7 +1396,24 @@ func scanWafAutoBan(threshold int, list []string) ([]string, []string, error) {
 		ipCnt[e.IP]++
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("读取 WAF 巡检日志失败: %w", err)
+		return nil, fmt.Errorf("读取 WAF 巡检日志失败: %w", err)
+	}
+	return ipCnt, nil
+}
+
+func selectAutoBans(threshold int, list []string, ipCnt map[string]int) ([]string, []string) {
+	if threshold <= 0 {
+		threshold = 50
+	}
+	if list == nil {
+		list = []string{}
+	}
+	if len(list) >= 500 {
+		return nil, list
+	}
+	banned := make(map[string]bool, len(list))
+	for _, ip := range list {
+		banned[ip] = true
 	}
 	type pair struct {
 		ip string
@@ -1361,7 +1421,7 @@ func scanWafAutoBan(threshold int, list []string) ([]string, []string, error) {
 	}
 	var cands []pair
 	for ip, n := range ipCnt {
-		if n >= threshold && !inList(ip) {
+		if n >= threshold && !banned[ip] {
 			cands = append(cands, pair{ip, n})
 		}
 	}
@@ -1379,7 +1439,7 @@ func scanWafAutoBan(threshold int, list []string) ([]string, []string, error) {
 		list = append(list, c.ip)
 		added = append(added, c.ip)
 	}
-	return added, list, nil
+	return added, list
 }
 
 // WafDigest 24 小时威胁摘要(供消息中心每日推送)

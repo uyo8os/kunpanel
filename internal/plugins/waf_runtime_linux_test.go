@@ -28,6 +28,7 @@ func TestWafOpenRestyCCAndRotation(t *testing.T) {
 	}
 	conf := defaultWafConfig()
 	conf.CcLimit, conf.CcInterval = 5, 1
+	conf.AutoBanEnable, conf.AutoBanThreshold = true, 2
 	conf.IpBanEnable, conf.IpBanThreshold, conf.IpBanDuration = true, 2, 4
 	if err := saveWafConfig(conf); err != nil {
 		t.Fatal(err)
@@ -50,12 +51,19 @@ http {
     access_log off;
     server {
         listen unix:waf.sock;
+        set_real_ip_from unix:;
+        real_ip_header X-Real-IP;
         set $kunpanel_site_waf "1:${host}:";
         access_by_lua_file waf.lua;
         location / { content_by_lua_block { ngx.say("ok") } }
     }
 }`
-	if err := os.WriteFile(filepath.Join(dir, "nginx.conf"), []byte(config), 0600); err != nil {
+	control, err := withWafControl(nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configWithControl := strings.Replace(config, "http {", "http {\n"+string(control), 1)
+	if err := os.WriteFile(filepath.Join(dir, "nginx.conf"), []byte(configWithControl), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), bin, "-p", dir+"/", "-c", "nginx.conf")
@@ -80,7 +88,12 @@ http {
 	defer client.CloseIdleConnections()
 	request := func(host string, want int) {
 		t.Helper()
-		res, err := client.Get("http://" + host + "/")
+		req, err := http.NewRequest("GET", "http://"+host+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Real-IP", "192.0.2.19")
+		res, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,6 +101,9 @@ http {
 		if res.StatusCode != want {
 			t.Fatalf("site %s: got %d, want %d", host, res.StatusCode, want)
 		}
+	}
+	if got := ListWafBans(t.Context()); got.RuntimeError != "" || len(got.Items) != 0 {
+		t.Fatalf("expected empty ban list before traffic: %+v", got)
 	}
 	// Start near the beginning of a CC window.
 	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(1100 * time.Millisecond)))
@@ -139,4 +155,53 @@ http {
 	}
 	time.Sleep(time.Until(expires))
 	request("a.test", 200)
+	// Two sites can ban the same client independently. Clearing logs must
+	// not affect the list; releasing one site must also reset its counters.
+	for _, host := range []string{"a.test", "b.test"} {
+		time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(1050 * time.Millisecond)))
+		for range 5 {
+			request(host, 200)
+		}
+		request(host, 403)
+		request(host, 403)
+	}
+	if err := ClearWafLogs(); err != nil {
+		t.Fatal(err)
+	}
+	bans := ListWafBans(t.Context())
+	if len(bans.Items) != 2 || bans.RuntimeError != "" {
+		t.Fatalf("runtime bans: %+v", bans)
+	}
+	first := bans.Items[0]
+	if first.Reason != "cc" || first.Expires-first.Start != 4 || first.Scope != "site:"+first.Host+":" {
+		t.Fatalf("wrong ban: %+v", first)
+	}
+	if err := ReleaseWafBan(t.Context(), first); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReleaseWafBan(t.Context(), first); err == nil {
+		t.Fatal("stale release succeeded")
+	}
+	request(first.Host, 200)
+	request(bans.Items[1].Host, 403)
+	if got := ListWafBans(t.Context()); len(got.Items) != 1 || got.Items[0].Host == first.Host {
+		t.Fatalf("unexpected remaining bans: %+v", got)
+	}
+	if err := ClearWafLogs(); err != nil {
+		t.Fatal(err)
+	}
+	added, _, err := RunWafAutoBan(0)
+	if err != nil || len(added) != 1 || added[0] != "192.0.2.19" {
+		t.Fatalf("independent counts after log cleanup: %v %v", added, err)
+	}
+	time.Sleep(5100 * time.Millisecond)
+	request("third.test", 403)
+	if err := ClearWafAutoBan(); err != nil {
+		t.Fatal(err)
+	}
+	if _, remaining, err := RunWafAutoBan(0); err != nil || len(remaining) != 0 {
+		t.Fatalf("old hits restored after clear: %v %v", remaining, err)
+	}
+	time.Sleep(5100 * time.Millisecond)
+	request("third.test", 200)
 }

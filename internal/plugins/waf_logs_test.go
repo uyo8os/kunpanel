@@ -229,13 +229,13 @@ func TestWafScheduledAutoBanPersistsLastRun(t *testing.T) {
 	if err := saveWafConfig(config); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().UTC().Truncate(time.Second)
-	for _, offset := range []time.Duration{0, time.Hour, 24 * time.Hour} {
+	now := time.Now().UTC().Truncate(time.Minute)
+	for _, offset := range []time.Duration{0, 30 * time.Second, time.Minute, time.Hour, 24 * time.Hour} {
 		if err := RunScheduledWafAutoBan(now.Add(offset)); err != nil {
 			t.Fatal(err)
 		}
 		want := now
-		if offset >= 24*time.Hour {
+		if offset >= time.Minute {
 			want = now.Add(offset)
 		}
 		if got := loadWafConfig().AutoBanLastRun; !got.Equal(want) {

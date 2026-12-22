@@ -53,6 +53,10 @@ func syncNativeWafSnippet() (func() error, error) {
 	if !bytes.Contains(next, line) {
 		next = bytes.Join([][]byte{next, line, nil}, []byte("\n"))
 	}
+	next, err = withWafControl(next, true)
+	if err != nil {
+		return nil, err
+	}
 	return replaceWafFile(path, next)
 }
 
@@ -145,6 +149,10 @@ func installNativeWaf(w io.Writer) (err error) {
 		return err
 	}
 	snippet := []byte(websites.NativeWAFSnippetMarker + nativenginx.WAFLuaPaths + string(base))
+	snippet, err = withWafControl(snippet, true)
+	if err != nil {
+		return err
+	}
 	if err := nativenginx.ConfigureWAF(true, w, func(main string) error {
 		fmt.Fprintln(w, "为面板站点启用内置 WAF 并验证 Nginx 配置")
 		return websites.ApplyNativeWAF(main, snippet)
