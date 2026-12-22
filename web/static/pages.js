@@ -2282,34 +2282,43 @@ PAGES.websites = {
     }
     function renderConf() {
       body.innerHTML = '<div class="help" style="margin-bottom:8px">站点 Nginx 配置,保存前自动校验语法,失败会还原并提示</div>' +
-        '<textarea class="textarea mono" id="ws-conf" rows="20" spellcheck="false" style="font-size:12px;line-height:1.55">加载中…</textarea>' +
-        '<div style="margin-top:10px"><button class="btn btn-primary btn-sm" id="ws-conf-save">' + I("edit") + " 保存并重载</button></div>";
-      api("/websites/" + s.id + "/conf").then(function(d) {
-        var ta = qs("#ws-conf", body);
-        if (ta) {
-          ta.value = d.content || "";
-          var cm = cmUpgrade(ta, "nginx", { "Ctrl-S": function(c) { qs("#ws-conf-save", body).click(); } });
-          if (cm) {
-            m.setVeto(function() {
-              if (cm.isClean()) return false;
-              confirmDlg("配置文件有<b>未保存的修改</b>,确定放弃并关闭吗?", { danger: true }).then(function(ok) {
-                if (ok) { cm.markClean(); m.doClose(); }
-              });
-              return true;
+        '<textarea class="textarea mono" id="ws-conf" rows="20" readonly spellcheck="false" style="font-size:12px;line-height:1.55">加载中…</textarea>' +
+        '<div style="margin-top:10px"><button class="btn btn-primary btn-sm" id="ws-conf-save" disabled>' + I("edit") + " 保存并重载</button></div>";
+      const ta = qs("#ws-conf", body);
+      const save = qs("#ws-conf-save", body);
+      const url = "/websites/" + s.id + "/conf";
+      let revision;
+      api(url).then(function(d) {
+        if (!body.contains(ta)) return;
+        if (!d.revision) throw new Error("无法获取配置版本，请刷新页面");
+        revision = d.revision;
+        ta.value = d.content || "";
+        ta.readOnly = false;
+        const cm = cmUpgrade(ta, "nginx", { "Ctrl-S": () => save.click() });
+        if (cm) {
+          m.setVeto(function() {
+            if (cm.isClean()) return false;
+            confirmDlg("配置文件有<b>未保存的修改</b>,确定放弃并关闭吗?", { danger: true }).then(function(ok) {
+              if (ok) { cm.markClean(); m.doClose(); }
             });
-          }
+            return true;
+          });
         }
+        save.disabled = false;
       }).catch(function(e) {
-        var ta = qs("#ws-conf", body);
-        if (ta) ta.value = "加载失败: " + e.message;
+        ta.value = "加载失败: " + e.message;
       });
-      qs("#ws-conf-save", body).onclick = async function() {
+      save.onclick = async function() {
+        if (save.disabled || !revision) return;
+        const content = ta.value;
+        save.disabled = true;
         try {
-          await api("/websites/" + s.id + "/conf", { method: "POST", body: { content: qs("#ws-conf", body).value } });
-          var cm2 = qs("#ws-conf", body)._cm;
-          if (cm2) cm2.markClean();
+          const result = await api(url, { method: "POST", body: { content, revision } });
+          revision = result.revision;
+          if (ta._cm && ta.value === content) ta._cm.markClean();
           toast("配置已保存并重载 Nginx");
         } catch (e) { toast(e.message, "error", 6000); }
+        finally { save.disabled = false; }
       };
     }
     function renderAuth() {

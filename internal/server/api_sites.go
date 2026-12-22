@@ -387,7 +387,7 @@ func (s *Server) handleSiteConfGet(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	OK(w, map[string]string{"content": content})
+	OK(w, map[string]string{"content": content, "revision": websites.SiteConfRevision(content)})
 }
 
 // handleSiteConfSave 保存站点 nginx 配置(校验失败自动还原)
@@ -398,17 +398,23 @@ func (s *Server) handleSiteConfSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Content string `json:"content"`
+		Content  string `json:"content"`
+		Revision string `json:"revision"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		Fail(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if err := websites.SaveSiteConf(id, req.Content); err != nil {
+	revision, err := websites.SaveSiteConf(id, req.Content, req.Revision)
+	if errors.Is(err, websites.ErrSiteConfChanged) {
+		Fail(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	OK(w, nil)
+	OK(w, map[string]string{"revision": revision})
 }
 
 // handleSiteHotlink 站点防盗链开关

@@ -4,6 +4,7 @@ package websites
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,8 +69,18 @@ exit 0
 	if end < 0 {
 		t.Fatal("generated root location not closed")
 	}
+	original := conf
 	conf = conf[:start] + realIP + customProxy + conf[start+end+7:]
-	must(SaveSiteConf(a.ID, conf))
+	revision, err := SaveSiteConf(a.ID, conf, SiteConfRevision(original))
+	must(err)
+	if revision != SiteConfRevision(conf) {
+		t.Fatal("save returned the wrong revision")
+	}
+	for _, stale := range []string{"", SiteConfRevision(original)} {
+		if _, err := SaveSiteConf(a.ID, original, stale); !errors.Is(err, ErrSiteConfChanged) {
+			t.Fatalf("stale save was not rejected: %v", err)
+		}
+	}
 	current := func() string {
 		t.Helper()
 		got, err := GetSiteConf(a.ID)
@@ -86,6 +97,9 @@ exit 0
 		t.Fatal("changing another website modified the custom config")
 	}
 	must(SetSiteSSL(a.ID, "cert_a", true))
+	if _, err := SaveSiteConf(a.ID, conf, revision); !errors.Is(err, ErrSiteConfChanged) {
+		t.Fatalf("editor opened before SSL changes overwrote the new configuration: %v", err)
+	}
 	for _, want := range []string{"listen 443 ssl;", "ssl_certificate ", "return 301 https://$host$request_uri;"} {
 		if !strings.Contains(current(), want) {
 			t.Fatalf("HTTPS setting missing %q", want)
@@ -143,6 +157,9 @@ load_module waf/ngx_http_headers_more_filter_module.so;
 	if strings.Contains(current(), "access_by_lua_file") {
 		t.Fatal("WAF hook not removed")
 	}
+	must(EnsureSiteReportLogs())
+	must(EnsureNativeSiteProtection())
+	must(RefreshSiteConf(a.ID))
 	saved := current()
 	must(Toggle(a.ID, false))
 	if _, err := os.Stat(siteConfigPath(a)); !os.IsNotExist(err) {
@@ -155,6 +172,12 @@ load_module waf/ngx_http_headers_more_filter_module.so;
 		t.Fatal("stop/start replaced the site's configuration")
 	}
 	t.Setenv("REJECT_CONFIG", "1")
+	if _, err := SaveSiteConf(a.ID, original, SiteConfRevision(saved)); err == nil || errors.Is(err, ErrSiteConfChanged) {
+		t.Fatalf("expected rejection during reload: %v", err)
+	}
+	if current() != saved {
+		t.Fatal("editor save failed to roll back")
+	}
 	if err := SetSiteExtras(a.ID, false, false, nil, false, 0, true, false); err == nil {
 		t.Fatal("expected failed Nginx configuration check")
 	}

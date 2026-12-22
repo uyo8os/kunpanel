@@ -143,6 +143,35 @@ server {
 	}
 }
 
+func TestSiteSettingsManagedSubdomainAfterWAFChange(t *testing.T) {
+	const main = "server { listen 80; server_name example.test; }\n"
+	const sub = "server {\n    listen 80;\n    server_name sub.example.test;\n    root /srv/sub;\n}\n"
+	const hook = "    set $kunpanel_site_waf 0;\n    access_by_lua_file /usr/local/kunwaf/waf.lua;\n"
+	const custom = "    set_real_ip_from 188.68.52.230;\n"
+	live := strings.Replace(main, "listen", custom+"listen", 1)
+	withWAF := strings.Replace(sub, "    root", hook+"    root", 1)
+	got, err := ApplySiteSettings(live+sub, main+sub, main+withWAF)
+	if err != nil || !strings.Contains(got, "access_by_lua_file") {
+		t.Fatalf("enable WAF: %v\n%s", err, got)
+	}
+	if _, err := ApplySiteSettings(strings.Replace(got, "/srv/sub", "/srv/custom", 1), main+withWAF, main); err == nil {
+		t.Fatal("removed a subdomain containing manual changes")
+	}
+	clean, err := ApplySiteSettings(got, main+withWAF, main)
+	if err != nil || !strings.Contains(clean, custom) || strings.Contains(clean, "sub.example.test") {
+		t.Fatalf("removing managed subdomain after WAF update: %v\n%s", err, clean)
+	}
+}
+
+func TestSiteSettingsNeverPatchRedirectAsMainServer(t *testing.T) {
+	const main = "server { listen 443 ssl; server_name a.test; root /srv/site; }\n"
+	const redirect = "server { listen 80; server_name a.test; return 301 https://$host$request_uri; }\n"
+	next := strings.Replace(main, "root", "access_by_lua_file /waf.lua; root", 1)
+	if _, err := ApplySiteSettings(redirect, main+redirect, next+redirect); err == nil {
+		t.Fatal("patched the redirect instead of reporting the missing HTTPS vhost")
+	}
+}
+
 func TestApplySiteWAFRestoresMissingHookAndPreservesExtraDirectives(t *testing.T) {
 	const hook = "access_by_lua_file /usr/local/kunwaf/waf.lua;"
 	const manual = "add_header X-Custom keep; # keep comment\n"

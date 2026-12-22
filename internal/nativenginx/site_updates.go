@@ -89,7 +89,8 @@ func siteBlocks(conf string) ([]siteBlock, error) {
 	return blocks, nil
 }
 
-func matchingSiteBlock(blocks []siteBlock, expected siteBlock) (siteBlock, error) {
+func matchingSiteBlock(blocks, template []siteBlock, index int) (siteBlock, error) {
+	expected := template[index]
 	var nameMatches, roleMatches []siteBlock
 	for _, block := range blocks {
 		if block.names == expected.names {
@@ -103,6 +104,13 @@ func matchingSiteBlock(blocks []siteBlock, expected siteBlock) (siteBlock, error
 		return roleMatches[0], nil
 	}
 	if len(nameMatches) == 1 {
+		// A manually added TLS listener is OK for a single vhost. When the
+		// template also has an HTTP redirect, never reuse one for the other.
+		for i, other := range template {
+			if i != index && other.names == expected.names {
+				return siteBlock{}, fmt.Errorf("无法区分 %s 的 HTTPS 与 HTTP 跳转配置，请检查「配置文件」", expected.names)
+			}
+		}
 		return nameMatches[0], nil
 	}
 	return siteBlock{}, fmt.Errorf("无法在当前配置唯一定位站点 %s，请检查「配置文件」", expected.names)
@@ -246,7 +254,7 @@ func ApplySiteSettings(active, before, after string) (string, error) {
 		key := role(old, i)
 		updated, exists := remaining[key]
 		delete(remaining, key)
-		current, err := matchingSiteBlock(actual, prior)
+		current, err := matchingSiteBlock(actual, old, i)
 		if err != nil {
 			if exists && oldTree.value(prior.configDirective) == newTree.value(updated.configDirective) {
 				continue
@@ -257,12 +265,19 @@ func ApplySiteSettings(active, before, after string) (string, error) {
 		if exists && oldTree.value(prior.configDirective) == newTree.value(updated.configDirective) {
 			continue
 		}
-		if !exists {
-			if liveTree.value(current.configDirective) != oldTree.value(prior.configDirective) {
-				return "", fmt.Errorf("%s 的 server 块已手动修改，请在「配置文件」中调整", prior.names)
+		// Keep untouched auxiliary blocks byte-identical to the template.
+		// Otherwise whitespace from incremental edits looks like a manual
+		// modification when a subdomain or redirect is later removed.
+		if i != 0 && liveTree.value(current.configDirective) == oldTree.value(prior.configDirective) {
+			replacement := ""
+			if exists {
+				replacement = newTree.value(updated.configDirective)
 			}
-			merge.edits = append(merge.edits, configEdit{current.headerStart, current.end + 1, ""})
+			merge.edits = append(merge.edits, configEdit{current.headerStart, current.end + 1, replacement})
 			continue
+		}
+		if !exists {
+			return "", fmt.Errorf("%s 的 server 块已手动修改，请在「配置文件」中调整", prior.names)
 		}
 		if err := merge.scope(liveTree.blockIndex(current.configDirective), oldTree.blockIndex(prior.configDirective), newTree.blockIndex(updated.configDirective)); err != nil {
 			return "", fmt.Errorf("%s: %w", prior.names, err)
@@ -331,7 +346,7 @@ func ApplySiteFragment(active, before, after, oldFragment, newFragment, insertBe
 	if len(expected) == 0 {
 		return "", fmt.Errorf("无法定位站点配置")
 	}
-	main, err := matchingSiteBlock(actual, expected[0])
+	main, err := matchingSiteBlock(actual, expected, 0)
 	if err != nil {
 		return "", err
 	}

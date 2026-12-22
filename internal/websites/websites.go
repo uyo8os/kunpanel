@@ -1,6 +1,7 @@
 package websites
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -558,52 +559,60 @@ func GetSiteConf(id string) (string, error) {
 	return string(b), nil
 }
 
-// SaveSiteConf 保存站点 nginx 配置:先校验再落盘,失败自动还原
-func SaveSiteConf(id, content string) error {
+var ErrSiteConfChanged = errors.New("站点配置已更新，未覆盖新内容。请先复制你的修改，再重新打开配置文件核对后保存")
+
+func SiteConfRevision(content string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+}
+
+// SaveSiteConf compares and writes under the same lock as settings changes.
+// Return the revision of the actual file, including any injected protection.
+func SaveSiteConf(id, content, revision string) (string, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	site, err := getSiteLocked(id)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !site.Enabled {
-		return fmt.Errorf("请先启用站点，再保存并校验配置文件")
+		return "", fmt.Errorf("请先启用站点，再保存并校验配置文件")
+	}
+	path := siteConfigPath(site)
+	stat, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "", ErrSiteConfChanged
+	}
+	if err != nil {
+		return "", err
+	}
+	if !stat.Mode().IsRegular() {
+		return "", fmt.Errorf("站点配置不是普通文件")
+	}
+	old, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	if revision != SiteConfRevision(string(old)) {
+		return "", ErrSiteConfChanged
+	}
+	if strings.TrimSpace(content) == "" {
+		return "", fmt.Errorf("站点配置不能为空")
 	}
 	if DetectNginx().Target == ManagedNginxBinary() && site.Type != "proxy" {
 		content, err = nativenginx.ProtectSiteFiles(content)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
-	path := siteConfigPath(site)
-	old, err := os.ReadFile(path)
-	perm := os.FileMode(0o644)
-	if err == nil {
-		stat, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-		if !stat.Mode().IsRegular() {
-			return fmt.Errorf("站点配置不是普通文件")
-		}
-		perm = stat.Mode().Perm()
-	} else if !os.IsNotExist(err) {
-		return err
-	}
+	perm := stat.Mode().Perm()
 	if err := util.AtomicWrite(path, []byte(content), perm); err != nil {
-		return err
+		return "", err
 	}
 	if err := Reload(); err != nil {
-		// 校验失败还原
-		var restoreErr error
-		if old == nil {
-			restoreErr = os.Remove(path)
-		} else {
-			restoreErr = util.AtomicWrite(path, old, perm)
-		}
-		return errors.Join(fmt.Errorf("配置校验失败: %w", err), restoreErr, Reload())
+		restoreErr := util.AtomicWrite(path, old, perm)
+		return "", errors.Join(fmt.Errorf("配置校验失败: %w", err), restoreErr, Reload())
 	}
-	return nil
+	return SiteConfRevision(content), nil
 }
 
 // GetSite 按 ID 获取站点(导出供备份等使用)
