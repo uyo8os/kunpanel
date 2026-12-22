@@ -14,7 +14,6 @@ type siteField struct {
 const SiteWAFVariable = "$kunpanel_site_waf"
 
 var siteWAFState = siteField{name: "set " + SiteWAFVariable}
-var siteWAFHook = siteField{name: "access_by_lua_file"}
 
 type siteBlock struct {
 	configDirective
@@ -109,23 +108,108 @@ func matchingSiteBlock(blocks []siteBlock, expected siteBlock) (siteBlock, error
 	return siteBlock{}, fmt.Errorf("无法在当前配置唯一定位站点 %s，请检查「配置文件」", expected.names)
 }
 
-func siteFieldValues(conf string, ds []configDirective) []string {
+type configTree struct {
+	text       string
+	directives []configDirective
+	children   map[int][]int
+}
+
+func parseConfigTree(text string) (configTree, error) {
+	ds, err := configDirectives(text, "")
+	tree := configTree{text: text, directives: ds, children: make(map[int][]int)}
+	for i, d := range ds {
+		tree.children[d.parent] = append(tree.children[d.parent], i)
+	}
+	return tree, err
+}
+
+func (t configTree) value(d configDirective) string {
+	if d.block {
+		return t.text[d.headerStart : d.end+1]
+	}
+	return directiveValue(t.text, d)
+}
+
+func (t configTree) fields(parent int) (map[string][]configDirective, []string) {
+	fields := make(map[string][]configDirective)
+	var order []string
+	for _, i := range t.children[parent] {
+		d := t.directives[i]
+		if !d.block {
+			d.headerStart = d.start
+		}
+		if parent == -1 && d.name == "server" && d.block {
+			continue
+		}
+		key := d.name
+		switch {
+		case d.block:
+			key += " " + directiveValue(t.text, d)
+		case d.name == "listen" && slices.Contains(strings.Fields(directiveValue(t.text, d)), "ssl"):
+			key += " ssl"
+		case len(d.spans) > 1 && (d.name == "proxy_set_header" || d.name == "fastcgi_param" || d.name == "add_header" || d.name == "set"):
+			first := d.spans[0]
+			arg := strings.Trim(t.text[first[0]:first[1]], "'\"")
+			if d.name == "proxy_set_header" || d.name == "add_header" {
+				arg = strings.ToLower(arg)
+			}
+			key += " " + arg
+			d.spans = d.spans[1:]
+		case (d.name == "access_log" || d.name == "error_log") && len(d.spans) > 0:
+			d.spans = d.spans[:1]
+		}
+		if _, ok := fields[key]; !ok {
+			order = append(order, key)
+		}
+		fields[key] = append(fields[key], d)
+	}
+	return fields, order
+}
+
+func (t configTree) values(ds []configDirective) []string {
 	values := make([]string, 0, len(ds))
 	for _, d := range ds {
-		values = append(values, directiveValue(conf, d))
+		values = append(values, t.value(d))
 	}
 	return values
 }
 
-// ApplySiteSettings maps generated vhosts to the live vhosts before editing
-// their domain, port or runtime. Unrelated directives stay in place.
+func (t configTree) blockIndex(d configDirective) int {
+	for i, candidate := range t.directives {
+		if candidate.block && candidate.start == d.start {
+			return i
+		}
+	}
+	return -1
+}
+
+type siteConfigMerge struct {
+	live, before, after configTree
+	edits               []configEdit
+}
+
+// ApplySiteSettings applies changes in the generated configuration to the
+// active file. Unchanged directives and user-created blocks remain untouched.
 func ApplySiteSettings(active, before, after string) (string, error) {
-	if before == after {
+	if before == after || active == after {
 		return active, nil
 	}
 	if active == before {
 		return after, nil
 	}
+	liveTree, err := parseConfigTree(active)
+	if err != nil {
+		return "", err
+	}
+	oldTree, err := parseConfigTree(before)
+	if err != nil {
+		return "", err
+	}
+	newTree, err := parseConfigTree(after)
+	if err != nil {
+		return "", err
+	}
+	merge := siteConfigMerge{live: liveTree, before: oldTree, after: newTree}
 	old, err := siteBlocks(before)
 	if err != nil {
 		return "", err
@@ -138,114 +222,222 @@ func ApplySiteSettings(active, before, after string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(old) == 0 || len(next) == 0 || len(old)-len(next) > 1 || len(next)-len(old) > 1 {
-		return "", fmt.Errorf("站点配置结构已变化，请在「配置文件」中调整")
+	if len(old) == 0 || len(next) == 0 {
+		return "", fmt.Errorf("无法定位站点配置")
 	}
-	var edits []configEdit
-	for i := 0; i < min(len(old), len(next)); i++ {
-		prior, updated := old[i], next[i]
-		if before[prior.headerStart:prior.end+1] == after[updated.headerStart:updated.end+1] {
-			continue
+	// The main vhost can change its domain and TLS state. Match additional
+	// vhosts by domain, including the independent HTTP redirect.
+	role := func(blocks []siteBlock, i int) string {
+		if i == 0 {
+			return "main"
 		}
-		live, err := matchingSiteBlock(actual, prior)
+		if blocks[i].names == blocks[0].names {
+			return "redirect"
+		}
+		return "sub:" + blocks[i].names
+	}
+	remaining := make(map[string]siteBlock)
+	var addedBlocks strings.Builder
+	for i, block := range next {
+		remaining[role(next, i)] = block
+	}
+	matched := make(map[int]bool)
+	for i, prior := range old {
+		key := role(old, i)
+		updated, exists := remaining[key]
+		delete(remaining, key)
+		current, err := matchingSiteBlock(actual, prior)
 		if err != nil {
+			if exists && oldTree.value(prior.configDirective) == newTree.value(updated.configDirective) {
+				continue
+			}
 			return "", err
 		}
-		fields, err := patchSiteBlock(active, before, after, live, prior, updated)
-		if err != nil {
-			return "", err
+		matched[current.start] = true
+		if exists && oldTree.value(prior.configDirective) == newTree.value(updated.configDirective) {
+			continue
 		}
-		edits = append(edits, fields...)
-	}
-	if len(old) > len(next) {
-		redirect := old[len(old)-1]
-		live, err := matchingSiteBlock(actual, redirect)
-		if err != nil || active[live.headerStart:live.end+1] != before[redirect.headerStart:redirect.end+1] {
-			return "", fmt.Errorf("HTTP 跳转配置已手动修改，请在「配置文件」中调整")
+		if !exists {
+			if liveTree.value(current.configDirective) != oldTree.value(prior.configDirective) {
+				return "", fmt.Errorf("%s 的 server 块已手动修改，请在「配置文件」中调整", prior.names)
+			}
+			merge.edits = append(merge.edits, configEdit{current.headerStart, current.end + 1, ""})
+			continue
 		}
-		edits = append(edits, configEdit{live.headerStart, live.end + 1, ""})
-	} else if len(next) > len(old) {
-		redirect := next[len(next)-1]
-		edits = append(edits, configEdit{len(active), len(active), "\n\n" + after[redirect.headerStart:redirect.end+1] + "\n"})
+		if err := merge.scope(liveTree.blockIndex(current.configDirective), oldTree.blockIndex(prior.configDirective), newTree.blockIndex(updated.configDirective)); err != nil {
+			return "", fmt.Errorf("%s: %w", prior.names, err)
+		}
 	}
-	return editConfig(active, edits), nil
+	for i, block := range next {
+		if _, ok := remaining[role(next, i)]; !ok {
+			continue
+		}
+		for _, current := range actual {
+			if !matched[current.start] && current.names == block.names && current.tls == block.tls {
+				return "", fmt.Errorf("%s 的 server 块已存在，请在「配置文件」中调整", block.names)
+			}
+		}
+		addedBlocks.WriteString("\n\n" + newTree.value(block.configDirective) + "\n")
+	}
+	if err := merge.scope(-1, -1, -1); err != nil {
+		return "", err
+	}
+	if addedBlocks.Len() > 0 {
+		merge.edits = append(merge.edits, configEdit{len(active), len(active), addedBlocks.String()})
+	}
+	return editConfig(active, merge.edits), nil
 }
 
-func patchSiteBlock(active, before, after string, live, prior, updated siteBlock) ([]configEdit, error) {
-	wafChanged := !slices.Equal(siteFieldValues(before, prior.fields[siteWAFState]), siteFieldValues(after, updated.fields[siteWAFState]))
-	keys := make(map[siteField]bool)
-	for key := range prior.fields {
-		keys[key] = true
+// ApplySiteFragment keeps the exact text and order of user-supplied rewrite
+// rules. The generated parts of the vhost (including its default location)
+// are merged separately so a custom location is never silently replaced.
+func ApplySiteFragment(active, before, after, oldFragment, newFragment, insertBefore string) (string, error) {
+	if active == before {
+		return after, nil
 	}
-	for key := range updated.fields {
-		keys[key] = true
+	const marker = "# KunPanel fragment editing"
+	placeholder := marker + "\n"
+	for strings.Contains(active, placeholder) {
+		placeholder = "# " + placeholder
 	}
-	var edits []configEdit
-	for key := range keys {
-		oldFields, newFields, liveFields := prior.fields[key], updated.fields[key], live.fields[key]
-		was, now := siteFieldValues(before, oldFields), siteFieldValues(after, newFields)
-		wafField := wafChanged && (key == siteWAFState || key == siteWAFHook)
-		if !wafField && slices.Equal(was, now) {
-			continue
+	if oldFragment != "" {
+		if strings.Count(active, oldFragment) != 1 {
+			return "", fmt.Errorf("原规则已在「配置文件」中手动修改，请直接在该处调整")
 		}
-		got := siteFieldValues(active, liveFields)
-		if slices.Equal(got, now) {
-			continue
-		}
-		if wafField && len(newFields) == 1 && len(liveFields) == 0 {
-			field := newFields[0]
-			position := live.start + 1
-			edits = append(edits, configEdit{position, position, "\n    " + after[field.start:field.end+1] + "\n"})
-			continue
-		}
-		if key == siteWAFState && wafChanged && len(newFields) == 0 && len(liveFields) == 1 && slices.Equal(got, was) {
-			field := liveFields[0]
-			edits = append(edits, configEdit{field.start, field.end + 1, ""})
-			continue
-		}
-		log := key.name == "access_log" || key.name == "error_log"
-		matches := slices.Equal(got, was) || key.name == "server_name" && len(got) == 1 && len(was) == 1 && siteServerName(got[0]) == siteServerName(was[0])
-		if key == siteWAFState && len(got) == 1 && got[0] == "1" && len(was) == 1 &&
-			strings.HasPrefix(was[0], "1:") && strings.HasSuffix(was[0], ":") {
-			matches = true // Explicitly enabled vhosts from before site IDs.
-		}
-		if log && !matches {
-			continue // preserve the site's explicit logging choices
-		}
-		if matches && key.name == "listen" {
-			for i := 0; i < min(len(liveFields), len(newFields)); i++ {
-				edits = append(edits, siteSettingEdits(after, liveFields[i], newFields[i])...)
-			}
-			if len(liveFields) > len(newFields) {
-				for _, field := range liveFields[len(newFields):] {
-					edits = append(edits, configEdit{field.start, field.end + 1, ""})
-				}
-			} else if len(newFields) > len(liveFields) {
-				var extra strings.Builder
-				for _, field := range newFields[len(liveFields):] {
-					extra.WriteString("\n    " + after[field.start:field.end+1])
-				}
-				position := live.start + 1
-				if len(liveFields) > 0 {
-					position = liveFields[len(liveFields)-1].end + 1
-				}
-				edits = append(edits, configEdit{position, position, extra.String()})
-			}
-			continue
-		}
-		if !matches || len(oldFields) > 1 || len(newFields) > 1 {
-			return nil, fmt.Errorf("%s 的 %s 指令与面板设置冲突，请在「配置文件」中调整", prior.names, key.name)
-		}
-		switch {
-		case len(liveFields) == 1 && len(newFields) == 1 && len(liveFields[0].spans) != 0:
-			edits = append(edits, siteSettingEdits(after, liveFields[0], newFields[0])...)
-		default:
-			return nil, fmt.Errorf("无法保留手写配置并变更 %s，请在「配置文件」中调整", key.name)
+		active = strings.Replace(active, oldFragment, placeholder, 1)
+		before = strings.Replace(before, oldFragment, "", 1)
+	}
+	if newFragment != "" {
+		after = strings.Replace(after, newFragment, "", 1)
+	}
+	merged, err := ApplySiteSettings(active, before, after)
+	if err != nil {
+		return "", err
+	}
+	if oldFragment != "" {
+		return strings.Replace(merged, placeholder, newFragment, 1), nil
+	}
+	if newFragment == "" {
+		return merged, nil
+	}
+	expected, err := siteBlocks(after)
+	if err != nil {
+		return "", err
+	}
+	actual, err := siteBlocks(merged)
+	if err != nil {
+		return "", err
+	}
+	if len(expected) == 0 {
+		return "", fmt.Errorf("无法定位站点配置")
+	}
+	main, err := matchingSiteBlock(actual, expected[0])
+	if err != nil {
+		return "", err
+	}
+	position := main.end
+	if insertBefore != "" {
+		if i := strings.Index(merged[main.start:main.end], insertBefore); i >= 0 {
+			position = main.start + i
 		}
 	}
-	return edits, nil
+	return merged[:position] + "\n" + newFragment + merged[position:], nil
 }
 
+func (m *siteConfigMerge) scope(liveParent, oldParent, newParent int) error {
+	live, _ := m.live.fields(liveParent)
+	old, oldOrder := m.before.fields(oldParent)
+	next, order := m.after.fields(newParent)
+	keys := append([]string(nil), order...)
+	for _, key := range oldOrder {
+		if _, ok := next[key]; !ok {
+			keys = append(keys, key)
+		}
+	}
+	wafKey := "set " + SiteWAFVariable
+	wafChanged := !slices.Equal(m.before.values(old[wafKey]), m.after.values(next[wafKey]))
+	insertions := make(map[int]string)
+	for keyIndex, key := range keys {
+		prior, updated, current := old[key], next[key], live[key]
+		was, now, got := m.before.values(prior), m.after.values(updated), m.live.values(current)
+		wafField := wafChanged && (key == wafKey || key == "access_by_lua_file")
+		if (!wafField && slices.Equal(was, now)) || slices.Equal(got, now) {
+			continue
+		}
+		if len(prior) == 1 && len(updated) == 1 && len(current) == 1 && prior[0].block && updated[0].block && current[0].block {
+			if err := m.scope(m.live.blockIndex(current[0]), m.before.blockIndex(prior[0]), m.after.blockIndex(updated[0])); err != nil {
+				return err
+			}
+			continue
+		}
+		matches := slices.Equal(got, was) || key == "server_name" && len(got) == 1 && len(was) == 1 && siteServerName(got[0]) == siteServerName(was[0])
+		if key == wafKey && len(got) == 1 && got[0] == "1" && len(was) == 1 && strings.HasPrefix(was[0], "1:") && strings.HasSuffix(was[0], ":") {
+			matches = true
+		}
+		if (key == "access_log" || key == "error_log") && !matches {
+			continue
+		}
+		if !matches && !(wafField && len(current) == 0 && len(updated) == 1) {
+			return fmt.Errorf("%s 指令与手写配置冲突，请在「配置文件」中调整", key)
+		}
+		for i := 0; i < min(len(current), len(updated)); i++ {
+			a, b := current[i], updated[i]
+			if a.block || b.block || len(a.spans) == 0 {
+				m.edits = append(m.edits, configEdit{a.headerStart, a.end + 1, m.after.text[b.headerStart : b.end+1]})
+			} else {
+				m.edits = append(m.edits, siteSettingEdits(m.after.text, a, b)...)
+			}
+		}
+		for i := len(updated); i < len(current); i++ {
+			d := current[i]
+			m.edits = append(m.edits, configEdit{d.headerStart, d.end + 1, ""})
+		}
+		if len(updated) > len(current) {
+			// Keep new directives in template order.
+			position, indent := 0, ""
+			if liveParent >= 0 {
+				parent := m.live.directives[liveParent]
+				position = parent.end
+				indent = lineIndent(m.live.text, parent.headerStart) + "    "
+			}
+			text := ""
+			if len(current) > 0 {
+				position = current[len(current)-1].end + 1
+				indent = lineIndent(m.live.text, current[0].headerStart)
+				for _, d := range updated[len(current):] {
+					text += "\n" + indent + m.after.text[d.headerStart:d.end+1]
+				}
+			} else {
+				// Match the order of the generated configuration, including
+				// regex locations and the rewrite module's sequential rules.
+				for _, following := range keys[keyIndex+1:] {
+					if len(next[following]) > 0 && len(live[following]) > 0 {
+						position = live[following][0].headerStart
+						indent = lineIndent(m.live.text, position)
+						break
+					}
+				}
+				for _, d := range updated {
+					text += m.after.text[d.headerStart:d.end+1] + "\n" + indent
+				}
+				text = "\n" + indent + text
+			}
+			insertions[position] += text
+		}
+	}
+	for position, text := range insertions {
+		m.edits = append(m.edits, configEdit{position, position, text})
+	}
+	return nil
+}
+
+func lineIndent(conf string, position int) string {
+	line := conf[strings.LastIndex(conf[:position], "\n")+1 : position]
+	if strings.TrimSpace(line) == "" {
+		return line
+	}
+	return "    "
+}
 func siteSettingEdits(updated string, previous, next configDirective) []configEdit {
 	args := make([]string, 0, len(next.spans))
 	for _, span := range next.spans {

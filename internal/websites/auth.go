@@ -4,6 +4,7 @@ package websites
 import (
 	"crypto/sha1"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -54,60 +55,56 @@ func SetSiteAuth(id string, enabled bool, user, password string) error {
 		}
 	}
 	mu.Lock()
-	load()
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			site = &list[i]
-			break
-		}
+	defer mu.Unlock()
+	if _, err := getSiteLocked(id); err != nil {
+		return err
 	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
+	path := htpasswdPath(id)
+	previous, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
+	changedPassword := false
 	if enabled {
 		if err := validateAuthUser(user); err != nil {
-			mu.Unlock()
 			return err
 		}
 		if password == "" {
-			// 未填密码:必须已有密码文件
-			if _, err := os.Stat(htpasswdPath(id)); err != nil {
-				mu.Unlock()
+			if previous == nil {
 				return fmt.Errorf("请填写访问密码")
 			}
 		} else if len(password) < 4 {
-			mu.Unlock()
 			return fmt.Errorf("密码至少 4 位")
 		} else {
-			// 目录 0755 / 文件 0644:nginx worker(容器内非 root)需要按请求读取
 			if err := os.MkdirAll(authDir(), 0o755); err != nil {
-				mu.Unlock()
 				return err
 			}
-			if err := util.AtomicWrite(htpasswdPath(id), []byte(htpasswdSHA(user, password)+"\n"), 0o644); err != nil {
-				mu.Unlock()
+			if err := util.AtomicWrite(path, []byte(htpasswdSHA(user, password)+"\n"), 0o644); err != nil {
 				return err
 			}
+			changedPassword = true
 		}
-		site.AuthEnabled = true
+	}
+	_, err = updateSiteSettingsLocked(id, func(site *Site) error {
+		site.AuthEnabled = enabled
 		site.AuthUser = user
-	} else {
-		site.AuthEnabled = false
-		site.AuthUser = ""
-		_ = os.Remove(htpasswdPath(id))
+		if !enabled {
+			site.AuthUser = ""
+		}
+		return nil
+	})
+	if err != nil && changedPassword {
+		if previous == nil {
+			return errors.Join(err, os.Remove(path))
+		}
+		return errors.Join(err, util.AtomicWrite(path, previous, 0o644))
 	}
-	if err := save(); err != nil {
-		mu.Unlock()
-		return err
+	if err == nil && !enabled {
+		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
+			return removeErr
+		}
 	}
-	cp := *site // 解锁后写 conf 用副本
-	mu.Unlock()
-	if err := writeConf(&cp); err != nil {
-		return err
-	}
-	return Reload()
+	return err
 }
 
 // authConfLines 站点配置中的 Basic Auth 指令
@@ -128,19 +125,6 @@ func htpasswdRefPath(siteID string) string {
 
 // SetSiteHotlink 设置站点防盗链
 func SetSiteHotlink(id string, enabled bool, allow string) error {
-	mu.Lock()
-	load()
-	var site *Site
-	for i := range list {
-		if i < len(list) && list[i].ID == id {
-			site = &list[i]
-			break
-		}
-	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
-	}
 	// 允许的 referer 域名:去掉控制字符与换行,空格分隔
 	cleaned := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' || r == ',' || r == ';' {
@@ -149,21 +133,14 @@ func SetSiteHotlink(id string, enabled bool, allow string) error {
 		return r
 	}, allow)), " ")
 	if len(cleaned) > 500 {
-		mu.Unlock()
 		return fmt.Errorf("允许域名列表过长")
 	}
-	site.HotlinkProtect = enabled
-	site.HotlinkAllow = cleaned
-	if err := save(); err != nil {
-		mu.Unlock()
-		return err
-	}
-	cp := *site
-	mu.Unlock()
-	if err := writeConf(&cp); err != nil {
-		return err
-	}
-	return Reload()
+	_, err := updateSiteSettings(id, func(site *Site) error {
+		site.HotlinkProtect = enabled
+		site.HotlinkAllow = cleaned
+		return nil
+	})
+	return err
 }
 
 // hotlinkConfLines 站点配置中的防盗链指令:
@@ -195,55 +172,34 @@ func hotlinkConfLines(s *Site) string {
 
 // SetSiteExtras 保存 HTTPS 增强与默认文档(HTTP2/HSTS/自定义 index/静态缓存)
 func SetSiteExtras(id string, http2, hsts bool, indexFiles *string, browserCache bool, rateLimit int, maintenance, secHeaders bool) error {
-	mu.Lock()
-	load()
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			site = &list[i]
-			break
+	_, err := updateSiteSettings(id, func(site *Site) error {
+		if indexFiles != nil {
+			idx, err := normalizeSiteIndex(*indexFiles)
+			if err != nil {
+				return err
+			}
+			site.IndexFiles = idx
 		}
-	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
-	}
-	if indexFiles != nil {
-		idx, err := normalizeSiteIndex(*indexFiles)
-		if err != nil {
-			mu.Unlock()
-			return err
+		if hsts && site.SslCertID == "" {
+			hsts = false // 未启用 HTTPS 时 HSTS 无意义
 		}
-		site.IndexFiles = idx
-	}
-	if hsts && site.SslCertID == "" {
-		hsts = false // 未启用 HTTPS 时 HSTS 无意义
-	}
-	site.HTTP2 = http2 && site.SslCertID != ""
-	site.HSTS = hsts
-	site.BrowserCache = browserCache
-	if rateLimit < 0 {
-		rateLimit = 0
-	}
-	site.RateLimit = rateLimit
-	site.Maintenance = maintenance
-	site.SecHeaders = secHeaders
-	if browserCache {
-		if err := EnsureBrowserCacheMap(); err != nil {
-			mu.Unlock()
-			return err
+		site.HTTP2 = http2 && site.SslCertID != ""
+		site.HSTS = hsts
+		site.BrowserCache = browserCache
+		if rateLimit < 0 {
+			rateLimit = 0
 		}
-	}
-	if err := save(); err != nil {
-		mu.Unlock()
-		return err
-	}
-	cp := *site
-	mu.Unlock()
-	if err := writeConf(&cp); err != nil {
-		return err
-	}
-	return Reload()
+		site.RateLimit = rateLimit
+		site.Maintenance = maintenance
+		site.SecHeaders = secHeaders
+		if browserCache {
+			if err := EnsureBrowserCacheMap(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return err
 }
 
 // browserCacheConfLines 静态资源浏览器缓存(server 级 add_header + http 级 map 取值,
@@ -275,23 +231,6 @@ map $request_uri $kun_browser_cache {
 
 // SetSiteUpstreams 设置反向代理负载均衡后端(lines: 每行 "目标 [权重]"),空 = 恢复单后端
 func SetSiteUpstreams(id, raw string) error {
-	mu.Lock()
-	load()
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			site = &list[i]
-			break
-		}
-	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
-	}
-	if site.Type != "proxy" && site.Type != "php" {
-		mu.Unlock()
-		return fmt.Errorf("仅反向代理/PHP 站点支持负载均衡")
-	}
 	var ups []Upstream
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(strings.Map(func(r rune) rune {
@@ -317,20 +256,16 @@ func SetSiteUpstreams(id, raw string) error {
 		ups = append(ups, Upstream{Target: t, Weight: w})
 	}
 	if len(ups) > 16 {
-		mu.Unlock()
 		return fmt.Errorf("后端最多 16 个")
 	}
-	site.Upstreams = ups
-	if err := save(); err != nil {
-		mu.Unlock()
-		return err
-	}
-	cp := *site
-	mu.Unlock()
-	if err := writeConf(&cp); err != nil {
-		return err
-	}
-	return Reload()
+	_, err := updateSiteSettings(id, func(site *Site) error {
+		if site.Type != "proxy" && site.Type != "php" {
+			return fmt.Errorf("仅反向代理/PHP 站点支持负载均衡")
+		}
+		site.Upstreams = ups
+		return nil
+	})
+	return err
 }
 
 // GetSiteUpstreams 读取负载均衡后端(文本格式)

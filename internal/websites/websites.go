@@ -155,7 +155,15 @@ func storeFile() string {
 
 func load() {
 	if b, err := os.ReadFile(storeFile()); err == nil {
-		_ = json.Unmarshal(b, &list)
+		// JSON omits many optional fields. Decode into a fresh slice so a
+		// previously loaded site's PHP/WAF/SSL settings cannot leak into a
+		// different site occupying the same slice position.
+		var saved []Site
+		if json.Unmarshal(b, &saved) == nil {
+			list = saved
+		}
+	} else if os.IsNotExist(err) {
+		list = nil
 	}
 }
 
@@ -210,23 +218,32 @@ func wafAccessDirective(mode ReloadMode) string {
 	return ""
 }
 
-// RewriteAllConfs 按当前状态重新生成全部已启用站点配置并重载(WAF 启停时调用)
+// RewriteAllConfs 同步全部站点的 WAF 指令并重载，保留现有配置。
 func RewriteAllConfs() error {
 	mu.Lock()
+	defer mu.Unlock()
 	load()
-	sites := make([]Site, len(list))
-	copy(sites, list)
-	mu.Unlock()
-	for i := range sites {
-		if sites[i].Enabled {
-			if err := writeConf(&sites[i]); err != nil {
-				return err
-			}
-		} else {
-			_ = os.Remove(filepath.Join(confDir(), sites[i].ID+".conf"))
+	mode := DetectNginx()
+	var rollbacks []func() error
+	restore := func(err error) error {
+		for _, rollback := range rollbacks {
+			err = errors.Join(err, rollback())
+		}
+		return err
+	}
+	for _, site := range list {
+		rollback, err := syncSiteWAF(site, mode)
+		if err != nil {
+			return restore(err)
+		}
+		if rollback != nil {
+			rollbacks = append(rollbacks, rollback)
 		}
 	}
-	return Reload()
+	if err := Reload(); err != nil {
+		return errors.Join(restore(err), Reload())
+	}
+	return nil
 }
 
 // DetectNginx 探测可用的 nginx:面板管理的 openresty/nginx 容器 > 宿主机 nginx
@@ -528,10 +545,13 @@ func checkSiteDomainConflict(site Site) error {
 
 // GetSiteConf 读取站点 nginx 配置原文
 func GetSiteConf(id string) (string, error) {
-	if _, err := GetSite(id); err != nil {
+	mu.Lock()
+	defer mu.Unlock()
+	site, err := getSiteLocked(id)
+	if err != nil {
 		return "", err
 	}
-	b, err := os.ReadFile(filepath.Join(confDir(), id+".conf"))
+	b, err := os.ReadFile(siteConfigPath(site))
 	if err != nil {
 		return "", fmt.Errorf("配置文件不存在")
 	}
@@ -546,22 +566,42 @@ func SaveSiteConf(id, content string) error {
 	if err != nil {
 		return err
 	}
+	if !site.Enabled {
+		return fmt.Errorf("请先启用站点，再保存并校验配置文件")
+	}
 	if DetectNginx().Target == ManagedNginxBinary() && site.Type != "proxy" {
 		content, err = nativenginx.ProtectSiteFiles(content)
 		if err != nil {
 			return err
 		}
 	}
-	path := filepath.Join(confDir(), id+".conf")
-	old, _ := os.ReadFile(path)
-	if err := util.AtomicWrite(path, []byte(content), 0o644); err != nil {
+	path := siteConfigPath(site)
+	old, err := os.ReadFile(path)
+	perm := os.FileMode(0o644)
+	if err == nil {
+		stat, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !stat.Mode().IsRegular() {
+			return fmt.Errorf("站点配置不是普通文件")
+		}
+		perm = stat.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := util.AtomicWrite(path, []byte(content), perm); err != nil {
 		return err
 	}
 	if err := Reload(); err != nil {
 		// 校验失败还原
-		_ = util.AtomicWrite(path, old, 0o644)
-		_ = Reload()
-		return fmt.Errorf("配置校验失败已还原: %v", err)
+		var restoreErr error
+		if old == nil {
+			restoreErr = os.Remove(path)
+		} else {
+			restoreErr = util.AtomicWrite(path, old, perm)
+		}
+		return errors.Join(fmt.Errorf("配置校验失败: %w", err), restoreErr, Reload())
 	}
 	return nil
 }
@@ -595,25 +635,32 @@ func Toggle(id string, enabled bool) error {
 		if old.Enabled == enabled {
 			return nil
 		}
-		path := filepath.Join(confDir(), id+".conf")
-		previous, err := os.ReadFile(path)
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		restore := func() error {
-			if previous == nil {
-				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-					return err
-				}
-			} else if err := util.AtomicWrite(path, previous, 0o644); err != nil {
-				return err
-			}
-			return Reload()
-		}
 		next := old
 		next.Enabled = enabled
-		if err := writeConf(&next); err != nil {
+		from, to := siteConfigPath(old), siteConfigPath(next)
+		if _, err := os.Lstat(to); err == nil {
+			return fmt.Errorf("目标站点配置文件已存在: %s", to)
+		} else if !os.IsNotExist(err) {
 			return err
+		}
+		moved := false
+		if err := os.Rename(from, to); err == nil {
+			moved = true
+		} else if !os.IsNotExist(err) {
+			return err
+		} else if enabled {
+			if err := writeConf(&next); err != nil {
+				return err
+			}
+		}
+		restore := func() error {
+			if moved {
+				return errors.Join(os.Rename(to, from), Reload())
+			}
+			if enabled {
+				return errors.Join(os.Remove(to), Reload())
+			}
+			return Reload()
 		}
 		if err := Reload(); err != nil {
 			return errors.Join(err, restore())
@@ -696,10 +743,11 @@ func Delete(id string, removeFiles bool) error {
 		return err
 	}
 	cp := *target
-	mu.Unlock()
 	_ = os.Remove(filepath.Join(confDir(), id+".conf"))
+	_ = os.Remove(filepath.Join(confDir(), id+".conf.disabled"))
 	_ = os.Remove(RewritePath(id))
 	_ = os.Remove(ExtraPath(id)) // 保真迁移的自定义配置一并清理,避免孤儿文件
+	mu.Unlock()
 	var dirErr error
 	if removeFiles && strings.TrimSpace(cp.Root) != "" {
 		// 同步删除根目录(用户勾选):带安全护栏,失败不影响站点删除本身
@@ -757,6 +805,7 @@ func DeleteMany(ids []string, removeFiles bool) (int, error) {
 	}
 	for _, s := range removed {
 		_ = os.Remove(filepath.Join(confDir(), s.ID+".conf"))
+		_ = os.Remove(filepath.Join(confDir(), s.ID+".conf.disabled"))
 		_ = os.Remove(RewritePath(s.ID))
 		_ = os.Remove(ExtraPath(s.ID))
 	}
@@ -873,63 +922,31 @@ func SetSiteType(id, newType, target, phpKey, proxyHost string) error {
 	if newType != "static" && newType != "proxy" && newType != "php" {
 		return fmt.Errorf("不支持的目标类型: %s", newType)
 	}
-	mu.Lock()
-	load()
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			site = &list[i]
-			break
+	_, err := updateSiteSettings(id, func(site *Site) error {
+		if site.Type == newType {
+			return fmt.Errorf("站点已经是 %s 类型", newType)
 		}
-	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
-	}
-	if site.Type == newType {
-		mu.Unlock()
-		return fmt.Errorf("站点已经是 %s 类型", newType)
-	}
-	if err := checkSiteHasNoQueues(*site); err != nil {
-		mu.Unlock()
-		return err
-	}
-	old := *site
-	switch newType {
-	case "proxy":
-		target = strings.TrimSpace(target)
-		if target == "" {
-			mu.Unlock()
-			return fmt.Errorf("代理目标不能为空")
-		}
-		site.ProxyTo = target
-		site.DomainBindings = nil
-	case "php":
-		if err := bindSitePHP(site, phpKey); err != nil {
-			mu.Unlock()
+		if err := checkSiteHasNoQueues(*site); err != nil {
 			return err
 		}
-	}
-	site.Type = newType
-	site.ProxyHost = SanitizeProxyHost(proxyHost)
-	if err := save(); err != nil {
-		*site = old
-		mu.Unlock()
-		return err
-	}
-	cp := *site
-	mu.Unlock()
-	if cp.Type == "php" {
-		// 转为 PHP 站点时,自定义根目录需要挂进 PHP 容器
-		ensureSitePHPMount(&cp, io.Discard)
-	}
-	if err := writeConf(&cp); err != nil {
-		return restoreSiteAfterPHPChange(old, cp, err)
-	}
-	if err := Reload(); err != nil {
-		return restoreSiteAfterPHPChange(old, cp, err)
-	}
-	return nil
+		switch newType {
+		case "proxy":
+			target = strings.TrimSpace(target)
+			if target == "" {
+				return fmt.Errorf("代理目标不能为空")
+			}
+			site.ProxyTo = target
+			site.DomainBindings = nil
+		case "php":
+			if err := bindSitePHP(site, phpKey); err != nil {
+				return err
+			}
+		}
+		site.Type = newType
+		site.ProxyHost = SanitizeProxyHost(proxyHost)
+		return nil
+	})
+	return err
 }
 
 // siteDirBase 主域名转站点目录名:小写、剥通配符前缀、非法字符转连字符;
@@ -1030,13 +1047,15 @@ func otherConfHasDefault443(selfID string) bool {
 	return false
 }
 
-// writeConf 生成站点 nginx 配置
+// writeConf 为缺少配置的站点生成初始 nginx 配置，已有文件保持原样。
 func writeConf(s *Site) error {
-	path := filepath.Join(confDir(), s.ID+".conf")
+	path := siteConfigPath(*s)
+	if _, err := os.Lstat(path); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	if !s.Enabled {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return err
-		}
 		return nil
 	}
 	if err := os.MkdirAll(confDir(), 0o755); err != nil {
@@ -1048,8 +1067,11 @@ func writeConf(s *Site) error {
 	}
 	return util.AtomicWriteString(path, content, 0o644)
 }
-
 func renderSiteConf(site Site, mode ReloadMode) (string, error) {
+	return renderSiteConfWithWAF(site, mode, wafAccessDirective(mode))
+}
+
+func renderSiteConfWithWAF(site Site, mode ReloadMode, wafAccess string) (string, error) {
 	s := &site
 	var b strings.Builder
 	if s.Type == "proxy" && len(s.Upstreams) > 0 {
@@ -1065,7 +1087,6 @@ func renderSiteConf(site Site, mode ReloadMode) (string, error) {
 		}
 		b.WriteString("}\n\n")
 	}
-	wafAccess := wafAccessDirective(mode)
 	if wafAccess != "" {
 		directive, err := siteWAFDirective(site)
 		if err != nil {
@@ -1254,16 +1275,8 @@ func renderSiteConf(site Site, mode ReloadMode) (string, error) {
 		}
 	}
 	// 站点额外配置注入(保真迁移的自定义 location / 反代子目录 / websocket 等)
-	if strings.TrimSpace(extra) != "" {
-		b.WriteString("    # 站点自定义配置(迁移保真,面板原样注入)\n")
-		b.WriteString(extra)
-		if !strings.HasSuffix(extra, "\n") {
-			b.WriteString("\n")
-		}
-	}
-	if strings.TrimSpace(rewrite) != "" {
-		fmt.Fprintf(&b, "    # 伪静态/重写规则(由坤面板生成)\n    %s\n", strings.TrimRight(rewrite, "\n"))
-	}
+	b.WriteString(siteFragmentText(extraMarker, extra))
+	b.WriteString(siteFragmentText(rewriteMarker, rewrite))
 	b.WriteString("}\n")
 
 	// 子域名绑定:每个绑定生成独立 server 块(共享主站 root 与安全特性)
@@ -1406,34 +1419,13 @@ func SetSiteSSL(id, certID string, redirect bool) error {
 			}
 		}
 	}
-	mu.Lock()
-	load()
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			site = &list[i]
-			break
-		}
-	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
-	}
-	site.SslCertID = certID
-	site.SslRedirect = redirect && certID != ""
-	if err := save(); err != nil {
-		// 必须落盘:否则进程重启/后续磁盘重载会把证书绑定冲掉
-		mu.Unlock()
-		return err
-	}
-	cp := *site // 解锁后写 conf 用副本,避免与并发变更竞争
-	mu.Unlock()
-	if err := writeConf(&cp); err != nil {
-		return err
-	}
-	return Reload()
+	_, err := updateSiteSettings(id, func(site *Site) error {
+		site.SslCertID = certID
+		site.SslRedirect = redirect && certID != ""
+		return nil
+	})
+	return err
 }
-
 func fileExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
@@ -1533,25 +1525,18 @@ func GetRewrite(id string) (string, error) {
 	return string(b), nil
 }
 
-// RefreshSiteConf 按当前存储状态重写指定站点配置(不触发重载)。
-// 供批量迁移场景使用:extras/伪静态落盘后统一由调用方重载
+// RefreshSiteConf 确保站点配置存在(不触发重载)。
 func RefreshSiteConf(id string) error {
 	mu.Lock()
-	load()
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			cp := list[i]
-			site = &cp
-			break
-		}
+	defer mu.Unlock()
+	site, err := getSiteLocked(id)
+	if err != nil {
+		return err
 	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
+	if !site.Enabled {
+		return nil
 	}
-	mu.Unlock()
-	return writeConf(site)
+	return writeConf(&site)
 }
 
 // ExtraPath 站点原始额外配置文件路径(保真迁移用:自定义 location/include 等,
@@ -1572,20 +1557,13 @@ func GetSiteRawExtra(id string) string {
 	return string(b)
 }
 
-// SetSiteRawExtra 保存站点额外配置(空内容=删除);只写文件不重载,
-// 调用方(writeConf → Reload)负责校验生效
+// SetSiteRawExtra 保存并应用站点额外配置(空内容=清空)。
+// 批量迁移调用方负责统一校验并重载。
 func SetSiteRawExtra(id, content string) error {
 	if !idPattern2.MatchString(id) {
 		return fmt.Errorf("非法站点标识")
 	}
-	if strings.TrimSpace(content) == "" {
-		_ = os.Remove(ExtraPath(id))
-		return nil
-	}
-	if err := os.MkdirAll(extrasDir(), 0o755); err != nil {
-		return err
-	}
-	return util.AtomicWriteString(ExtraPath(id), content, 0o644)
+	return setSiteFragment(id, ExtraPath(id), content, false)
 }
 
 var idPattern2 = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
@@ -1593,47 +1571,10 @@ var idPattern2 = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 // SetRewrite 保存站点重写规则并校验+重载:
 // 内容会注入 server 块内,非法指令会导致 nginx -t 失败,此时自动回滚
 func SetRewrite(id, content string) error {
-	mu.Lock()
-	load()
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			site = &list[i]
-			break
-		}
-	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
-	}
-	cp := *site
-	mu.Unlock()
 	if strings.TrimSpace(content) != "" && len(content) > 64*1024 {
 		return fmt.Errorf("重写规则过大(>64KB)")
 	}
-	old, _ := GetRewrite(id)
-	if content == old {
-		return nil
-	}
-	if err := os.MkdirAll(rewriteDir(), 0o755); err != nil {
-		return err
-	}
-	if err := util.AtomicWrite(RewritePath(id), []byte(content), 0o644); err != nil {
-		return err
-	}
-	// 校验:写入失败自动回滚
-	if err := writeConf(&cp); err != nil {
-		_ = util.AtomicWrite(RewritePath(id), []byte(old), 0o644)
-		_ = writeConf(&cp)
-		return fmt.Errorf("规则校验失败,已回滚: %v", err)
-	}
-	if err := Reload(); err != nil {
-		_ = util.AtomicWrite(RewritePath(id), []byte(old), 0o644)
-		_ = writeConf(&cp)
-		_ = Reload()
-		return fmt.Errorf("重载失败,已回滚: %v", err)
-	}
-	return nil
+	return setSiteFragment(id, RewritePath(id), content, true)
 }
 
 // UpdateSitePhp switches the PHP binding and updates the corresponding vhost directives.
@@ -1708,87 +1649,46 @@ func SetSiteSubs(id string, subs []SiteSub) error {
 		seen[key] = true
 		clean = append(clean, sub)
 	}
-	mu.Lock()
-	load()
-	var site *Site
-	for i := range list {
-		if list[i].ID == id {
-			site = &list[i]
-			break
-		}
-	}
-	if site == nil {
-		mu.Unlock()
-		return fmt.Errorf("站点不存在")
-	}
-	oldSubs := site.Subs
-	site.Subs = clean
-	if err := save(); err != nil {
-		mu.Unlock()
-		return err
-	}
-	cp := *site
-	mu.Unlock()
-	// 默认创建子目录与欢迎页:目录不存在时绑定的子域名打开就是 404
-	// (站点根目录对网关/PHP 容器均可见,宿主机建目录即可)
-	if cp.Type != "proxy" && strings.TrimSpace(cp.Root) != "" {
-		for _, sub := range clean {
-			if sub.Dir == "" {
-				continue
-			}
-			dir := filepath.Join(cp.Root, sub.Dir)
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return fmt.Errorf("创建子目录失败: %v", err)
-			}
-			idx := filepath.Join(dir, "index.html")
-			if !fileExists(idx) {
-				_ = util.AtomicWrite(idx, []byte(fmt.Sprintf(`<!DOCTYPE html>
+	_, err := updateSiteSettings(id, func(site *Site) error {
+		site.Subs = clean
+		cp := *site
+		// 默认创建子目录与欢迎页:目录不存在时绑定的子域名打开就是 404
+		// (站点根目录对网关/PHP 容器均可见,宿主机建目录即可)
+		if cp.Type != "proxy" && strings.TrimSpace(cp.Root) != "" {
+			for _, sub := range clean {
+				if sub.Dir == "" {
+					continue
+				}
+				dir := filepath.Join(cp.Root, sub.Dir)
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return fmt.Errorf("创建子目录失败: %v", err)
+				}
+				idx := filepath.Join(dir, "index.html")
+				if !fileExists(idx) {
+					_ = util.AtomicWrite(idx, []byte(fmt.Sprintf(`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>%s</title></head>
 <body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:90vh">
 <h1>%s 部署成功 — 由坤面板驱动</h1>
 </body></html>
 `, sub.SubDomain, sub.SubDomain)), 0o644)
-			}
-			if cp.Type == "php" || cp.Type == "phpfpm" {
-				phpIdx := filepath.Join(dir, "index.php")
-				if !fileExists(phpIdx) {
-					_ = util.AtomicWrite(phpIdx, []byte(fmt.Sprintf(`<?php
+				}
+				if cp.Type == "php" || cp.Type == "phpfpm" {
+					phpIdx := filepath.Join(dir, "index.php")
+					if !fileExists(phpIdx) {
+						_ = util.AtomicWrite(phpIdx, []byte(fmt.Sprintf(`<?php
 // 由坤面板生成,可自行替换
 echo '<!DOCTYPE html><html><head><meta charset="utf-8"><title>%s</title></head>';
 echo '<body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:90vh">';
 echo '<h1>%s 部署成功 — PHP ' . PHP_VERSION . '</h1>';
 echo '</body></html>';
 `, sub.SubDomain, sub.SubDomain)), 0o644)
+					}
 				}
 			}
 		}
-	}
-	if err := writeConf(&cp); err != nil {
-		return err
-	}
-	if err := Reload(); err != nil {
-		// 回滚:恢复原子域名列表并重写配置,保持存储与生效配置一致
-		mu.Lock()
-		load()
-		var rb *Site
-		for i := range list {
-			if list[i].ID == id {
-				list[i].Subs = oldSubs
-				cp := list[i]
-				rb = &cp
-				break
-			}
-		}
-		if rb != nil {
-			_ = save() // 持锁落盘
-		}
-		mu.Unlock()
-		if rb != nil {
-			_ = writeConf(rb)
-		}
-		return fmt.Errorf("配置校验失败已回滚: %v", err)
-	}
-	return nil
+		return nil
+	})
+	return err
 }
 
 // AppendRemark 追加站点备注(保留原内容)

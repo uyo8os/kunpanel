@@ -16,7 +16,6 @@ import (
 	"kunpanel/internal/config"
 	"kunpanel/internal/nativenginx"
 	"kunpanel/internal/nativephp"
-	"kunpanel/internal/util"
 )
 
 type SiteSettings struct {
@@ -324,6 +323,10 @@ func ensureDirectoryMounts(site Site, mode ReloadMode) error {
 func updateSiteSettings(id string, change func(*Site) error) (SiteSettings, error) {
 	mu.Lock()
 	defer mu.Unlock()
+	return updateSiteSettingsLocked(id, change)
+}
+
+func updateSiteSettingsLocked(id string, change func(*Site) error) (SiteSettings, error) {
 	load()
 	for i, old := range list {
 		if old.ID != id {
@@ -340,16 +343,12 @@ func updateSiteSettings(id string, change func(*Site) error) (SiteSettings, erro
 		configBefore := old
 		configBefore.Remark = next.Remark
 		runtimeChanged := old.Root != next.Root || old.PhpKey != next.PhpKey || old.FpmPass != next.FpmPass
-		if old.Enabled && !reflect.DeepEqual(configBefore, next) {
+		if !reflect.DeepEqual(configBefore, next) {
 			rollback, err := applySiteSettingsConfig(old, next, mode)
 			if err != nil {
 				return SiteSettings{}, err
 			}
 			restore = rollback
-		} else if !old.Enabled && runtimeChanged {
-			if err := ensureDirectoryMounts(next, mode); err != nil {
-				return SiteSettings{}, err
-			}
 		}
 		list[i] = next
 		if err := save(); err != nil {
@@ -375,18 +374,6 @@ func updateSiteSettings(id string, change func(*Site) error) (SiteSettings, erro
 }
 
 func applySiteSettingsConfig(old, next Site, mode ReloadMode) (func() error, error) {
-	path := filepath.Join(confDir(), old.ID+".conf")
-	stat, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !stat.Mode().IsRegular() {
-		return nil, fmt.Errorf("站点配置不是普通文件")
-	}
-	active, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
 	before, err := renderSiteConf(old, mode)
 	if err != nil {
 		return nil, err
@@ -395,36 +382,10 @@ func applySiteSettingsConfig(old, next Site, mode ReloadMode) (func() error, err
 	if err != nil {
 		return nil, err
 	}
-	live := string(active)
-	if mode.Target == ManagedNginxBinary() && old.Type != "proxy" {
-		live, err = nativenginx.ProtectSiteFiles(live)
-		if err != nil {
-			return nil, err
-		}
-	}
-	content, err := nativenginx.ApplySiteSettings(live, before, after)
-	if err != nil {
-		return nil, err
-	}
-	if old.Root != next.Root || old.PhpKey != next.PhpKey {
+	if old.Root != next.Root || old.PhpKey != next.PhpKey || old.Type != next.Type {
 		if err := ensureDirectoryMounts(next, mode); err != nil {
 			return nil, err
 		}
 	}
-	if content == string(active) {
-		return nil, nil
-	}
-	if err := util.AtomicWriteString(path, content, stat.Mode().Perm()); err != nil {
-		return nil, err
-	}
-	restore := func() error {
-		if err := util.AtomicWrite(path, active, stat.Mode().Perm()); err != nil {
-			return err
-		}
-		return Reload()
-	}
-	if err := Reload(); err != nil {
-		return nil, errors.Join(err, restore())
-	}
-	return restore, nil
+	return patchSiteConfig(next, before, after, true)
 }

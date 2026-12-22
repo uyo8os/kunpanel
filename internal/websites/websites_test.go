@@ -1,20 +1,22 @@
 package websites
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestSanitizeProxyHost(t *testing.T) {
 	ok := map[string]string{
-		"":            "",         // 空 = 默认
-		"  ":          "",         // 空白 = 默认
-		"$http_host":  "$http_host",
+		"":                "", // 空 = 默认
+		"  ":              "", // 空白 = 默认
+		"$http_host":      "$http_host",
 		"api.example.com": "api.example.com",
-		"$host:8080":  "$host:8080",
-		"[::1]:9000":  "[::1]:9000",
+		"$host:8080":      "$host:8080",
+		"[::1]:9000":      "[::1]:9000",
 	}
 	for in, want := range ok {
 		if got := SanitizeProxyHost(in); got != want {
@@ -44,19 +46,60 @@ func TestProxyHostHeader(t *testing.T) {
 	}
 }
 
+func TestLoadDoesNotReusePreviousSiteOptionalFields(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	if err := os.MkdirAll(baseDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	previous := list
+	defer func() { list = previous }()
+	enabled := true
+	list = []Site{{ID: "old", PHPMode: "native", SslCertID: "old-cert", WAFEnabled: &enabled, ProxyHost: "old.test"}}
+	if err := os.WriteFile(storeFile(), []byte(`[{"id":"new","type":"proxy","enabled":true}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load()
+	if len(list) != 1 || list[0].ID != "new" || list[0].PHPMode != "" || list[0].SslCertID != "" || list[0].WAFEnabled != nil || list[0].ProxyHost != "" {
+		t.Fatalf("loaded stale site fields: %+v", list)
+	}
+}
+
 // 类型互转:static → proxy → php,状态与配置文件同步变化
 func TestSetSiteType(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses a Linux Nginx fixture")
+	}
 	dir := t.TempDir()
 	t.Setenv("KP_DATA_DIR", dir)
+	InvalidateNginxCache()
+	t.Cleanup(InvalidateNginxCache)
+	binary := ManagedNginxBinary()
+	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
-	s, err := Create(CreateOpts{Domain: "conv.test", SiteType: "static"})
+	s := &Site{ID: "site_convert", Domain: "conv.test", Type: "static", Enabled: true, Port: 80, Root: filepath.Join(rootsDir(), "conv.test")}
+	if err := os.MkdirAll(s.Root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal([]*Site{s})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// static → proxy。测试环境可能探测到宿主机 nginx(如 CI 运行器预装),
-	// Reload 以非 root 跑 nginx -t 会失败——但类型与配置在 Reload 前已落盘,
-	// 忽略该错误,以下断言只关心落盘结果
-	_ = SetSiteType(s.ID, "proxy", "http://127.0.0.1:8080", "", "")
+	if err := os.WriteFile(storeFile(), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeConf(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetSiteType(s.ID, "proxy", "http://127.0.0.1:8080", "", ""); err != nil {
+		t.Fatal(err)
+	}
 	got, err := GetSite(s.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -68,8 +111,9 @@ func TestSetSiteType(t *testing.T) {
 	if !strings.Contains(string(conf), "proxy_pass http://127.0.0.1:8080;") {
 		t.Errorf("conf 未按 proxy 生成:\n%s", conf)
 	}
-	// proxy → php(无 nginx 环境 Reload 会报错,状态与配置应已落盘)
-	_ = SetSiteType(s.ID, "php", "", "php82", "api.conv.test")
+	if err := SetSiteType(s.ID, "php", "", "php82", "api.conv.test"); err != nil {
+		t.Fatal(err)
+	}
 	got, _ = GetSite(s.ID)
 	if got.Type != "php" || got.PhpKey != "php82" {
 		t.Errorf("php 转换 type=%s php_key=%s", got.Type, got.PhpKey)
@@ -79,7 +123,9 @@ func TestSetSiteType(t *testing.T) {
 		t.Errorf("自定义 Host 未写入 conf:\n%s", conf)
 	}
 	// php → static
-	_ = SetSiteType(s.ID, "static", "", "", "")
+	if err := SetSiteType(s.ID, "static", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
 	got, _ = GetSite(s.ID)
 	if got.Type != "static" {
 		t.Errorf("static 转换 type=%s", got.Type)

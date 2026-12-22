@@ -26,6 +26,7 @@ func ApplyNativeWAF(main string, snippet []byte) error {
 	paths := []string{mainPath, snippetPath}
 	for _, site := range list {
 		paths = append(paths, filepath.Join(confDir(), site.ID+".conf"))
+		paths = append(paths, filepath.Join(confDir(), site.ID+".conf.disabled"))
 	}
 	type snapshot struct {
 		path   string
@@ -87,8 +88,9 @@ func ApplyNativeWAF(main string, snippet []byte) error {
 		return restore(err)
 	}
 	InvalidateNginxCache()
+	mode := DetectNginx()
 	for _, site := range list {
-		if err := writeConf(&site); err != nil {
+		if _, err := syncSiteWAF(site, mode); err != nil {
 			return restore(err)
 		}
 	}

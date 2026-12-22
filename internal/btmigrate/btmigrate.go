@@ -708,9 +708,7 @@ func migrateOneSite(s BtSite, fpms []BtFPM, opts ApplyOptions, pools map[string]
 		return "", err
 	}
 
-	// 2) 自定义配置落盘。SetSiteRawExtra 只写 extras 文件、不重新生成站点
-	//    conf——此前从未调用 RefreshSiteConf,extras 一直没进站点配置:
-	//    nginx -t 测的是不含 extras 的空壳(坏指令漏检),迁移的规则也不生效
+	// 2) 自定义配置落盘并注入站点配置。
 	if xerr == nil && strings.TrimSpace(extra) != "" {
 		if serr := saveExtras(siteID, extra); serr != nil {
 			fmt.Fprintf(w, "   自定义配置保存失败(%v),站点基础功能不受影响\n", serr)
@@ -723,14 +721,10 @@ func migrateOneSite(s BtSite, fpms []BtFPM, opts ApplyOptions, pools map[string]
 	// 3) 伪静态
 	if s.Rewrite != "" {
 		if rw, rerr := os.ReadFile(s.Rewrite); rerr == nil && len(strings.TrimSpace(string(rw))) > 0 {
-			if werr := util.AtomicWrite(filepath.Join("/opt/kunpanel/data/websites/rewrite", siteID+".conf"), rw, 0o644); werr != nil {
+			if werr := websites.SetRewrite(siteID, string(rw)); werr != nil {
 				fmt.Fprintf(w, "   伪静态写入失败(%v)\n", werr)
 			} else {
-				if rerr := websites.RefreshSiteConf(siteID); rerr != nil {
-					fmt.Fprintf(w, "   伪静态注入站点 conf 失败(%v)\n", rerr)
-				} else {
-					fmt.Fprintf(w, "   伪静态已迁移(%s)\n", filepath.Base(s.Rewrite))
-				}
+				fmt.Fprintf(w, "   伪静态已迁移(%s)\n", filepath.Base(s.Rewrite))
 			}
 		}
 	}
