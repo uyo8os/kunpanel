@@ -280,6 +280,14 @@ func Extract(src, dest string) error {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return err
 	}
+	if filepath.Clean(dest) == filepath.Dir(src) {
+		dir, err := os.OpenRoot(dest)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		return extractHere(archive, info.Size(), src, dir)
+	}
 	isZip := strings.EqualFold(filepath.Ext(src), ".zip")
 	return readArchive(archive, info.Size(), src, func(name string, mode os.FileMode, data io.Reader) error {
 		target := safeJoin(dest, name)

@@ -380,12 +380,7 @@ func (s *Server) handleFileExtract(w http.ResponseWriter, r *http.Request) {
 	}
 	dest := req.Dest
 	if dest == "" {
-		ext := filepath.Ext(req.Src)
-		name := strings.TrimSuffix(filepath.Base(req.Src), ext)
-		if strings.HasSuffix(strings.ToLower(name), ".tar") {
-			name = name[:len(name)-len(".tar")]
-		}
-		dest = filepath.Join(filepath.Dir(req.Src), name+"_extracted")
+		dest = filepath.Dir(req.Src)
 	}
 	var err error
 	site, ok := fileProject(w, r, req.Src)

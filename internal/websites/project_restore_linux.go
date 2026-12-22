@@ -28,7 +28,7 @@ func RestoreProjectBackup(site Site, archive *os.File, filename string, unwrap *
 		return err
 	}
 	defer parent.Close()
-	stage, cleanup, err := privateProjectStage(parent)
+	stage, cleanup, err := filemgr.PrivateStage(parent)
 	if err != nil {
 		return err
 	}

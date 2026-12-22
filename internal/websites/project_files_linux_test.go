@@ -270,6 +270,33 @@ func TestProjectUploadAndExtractionOwnOnlyPublishedFiles(t *testing.T) {
 	}
 }
 
+func TestProjectExtractInPlace(t *testing.T) {
+	site, worker := testProjectSite(t)
+	for _, dir := range []string{site.Root, filepath.Join(site.Root, "hostpanel")} {
+		existing := filepath.Join(dir, "public")
+		if err := os.MkdirAll(existing, 0755); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Stat(existing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := filepath.Join(dir, "site.tar.gz")
+		if err := os.WriteFile(src, projectArchive(t, "public/assets/app.js"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := ExtractProjectFile(site, src, dir); err != nil {
+			t.Fatal(err)
+		}
+		after, err := os.Stat(existing)
+		if err != nil || !os.SameFile(before, after) || after.Sys().(*syscall.Stat_t).Uid != before.Sys().(*syscall.Stat_t).Uid {
+			t.Fatal("existing directory replaced or ownership changed")
+		}
+		assertProjectOwner(t, filepath.Join(existing, "assets"), worker)
+		assertProjectOwner(t, filepath.Join(existing, "assets", "app.js"), worker)
+	}
+}
+
 func TestProjectArchiveImportUnwrapsIntoEmptyRoot(t *testing.T) {
 	site, worker := testProjectSite(t)
 	data := projectArchive(t, "source-main/public/index.php")

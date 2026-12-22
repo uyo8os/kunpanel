@@ -51,7 +51,7 @@ func importEmptyProject(site Site, fill func(*siteProjectFiles, *os.Root, *os.Ro
 	if err := verifyLeaf(); err != nil {
 		return err
 	}
-	stage, cleanup, err := privateProjectStage(parent)
+	stage, cleanup, err := filemgr.PrivateStage(parent)
 	if err != nil {
 		return err
 	}

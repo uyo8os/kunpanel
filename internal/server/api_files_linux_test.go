@@ -1,6 +1,7 @@
 package server
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"net/http"
@@ -15,6 +16,65 @@ import (
 	"kunpanel/internal/nativephp"
 	"kunpanel/internal/websites"
 )
+
+func TestExtractZipInCurrentDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("KP_DATA_DIR", dir)
+	if err := os.Mkdir(filepath.Join(dir, "dist"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(dir, "dist.zip")
+	extract := func(entries ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for _, path := range entries {
+			w, err := zw.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(path)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, buf.Bytes(), 0644); err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(fileOpReq{Src: name})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/files/extract", bytes.NewReader(body))
+		res := httptest.NewRecorder()
+		new(Server).handleFileExtract(res, req)
+		if data, err := os.ReadFile(name); err != nil || !bytes.Equal(data, buf.Bytes()) {
+			t.Fatalf("archive changed: %v", err)
+		}
+		return res
+	}
+	entries := []string{"index.html", "dist/assets/app.js", "dist/中文.css"}
+	if res := extract(entries...); res.Code != http.StatusOK || !bytes.Contains(res.Body.Bytes(), []byte(`"dest":"`+dir+`"`)) {
+		t.Fatalf("extract failed: %s", res.Body.String())
+	}
+	for _, path := range entries {
+		if data, err := os.ReadFile(filepath.Join(dir, path)); err != nil || string(data) != path {
+			t.Fatalf("%s: %q, %v", path, data, err)
+		}
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"dist/中文.css", "dist.zip", "link/file", "../outside"} {
+		if res := extract("a.txt", path); res.Code == http.StatusOK {
+			t.Fatalf("accepted conflict or unsafe entry %s", path)
+		}
+	}
+	for _, pattern := range []string{"dist_extracted", "a.txt", ".kunpanel-stage-*"} {
+		if matches, err := filepath.Glob(filepath.Join(dir, pattern)); err != nil || len(matches) != 0 {
+			t.Fatalf("unexpected files: %v, %v", matches, err)
+		}
+	}
+}
 
 func TestGlobalFileSaveUsesSiteAccount(t *testing.T) {
 	if os.Geteuid() != 0 {

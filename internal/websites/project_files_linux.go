@@ -3,7 +3,6 @@
 package websites
 
 import (
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -81,25 +80,6 @@ func (p *siteProjectFiles) publish(install func() error) error {
 		return install()
 	}
 	return fmt.Errorf("站点目录或 PHP 绑定在操作期间发生变化，请重试")
-}
-
-func privateProjectStage(parent *os.Root) (*os.Root, func(), error) {
-	name := ".kunpanel-stage-" + rand.Text()
-	if err := parent.Mkdir(name, 0o700); err != nil {
-		return nil, nil, err
-	}
-	stage, err := parent.OpenRoot(name)
-	if err != nil {
-		_ = parent.Remove(name)
-		return nil, nil, err
-	}
-	return stage, func() {
-		// Clean only through the pinned private directory. A writable parent
-		// must never redirect recursive cleanup to another directory.
-		_ = stage.RemoveAll("payload")
-		_ = stage.Close()
-		_ = parent.Remove(name)
-	}, nil
 }
 
 func publishProjectEntry(stage *os.Root, from string, dest *os.Root, to string, flags uint) error {
@@ -190,7 +170,7 @@ func writeProjectFile(site Site, directory, name string, contents io.Reader, edi
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	stage, cleanup, err := privateProjectStage(dest)
+	stage, cleanup, err := filemgr.PrivateStage(dest)
 	if err != nil {
 		return err
 	}
@@ -240,7 +220,7 @@ func MkdirProject(site Site, path string) error {
 				return err
 			}
 			defer dest.Close()
-			stage, cleanup, err := privateProjectStage(dest)
+			stage, cleanup, err := filemgr.PrivateStage(dest)
 			if err != nil {
 				return err
 			}
@@ -283,7 +263,8 @@ func ExtractProjectFile(site Site, source, target string) error {
 	if err != nil {
 		return err
 	}
-	if dst == "." {
+	inPlace := dst == filepath.Dir(src)
+	if dst == "." && !inPlace {
 		return fmt.Errorf("请选择新的解压目录")
 	}
 	archive, err := p.root.OpenFile(src, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
@@ -295,38 +276,47 @@ func ExtractProjectFile(site Site, source, target string) error {
 	if err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("请选择站点目录中的压缩文件")
 	}
-	dest, err := p.root.OpenRoot(filepath.Dir(dst))
+	parent := filepath.Dir(dst)
+	if inPlace {
+		parent = dst
+	}
+	dest, err := p.root.OpenRoot(parent)
 	if err != nil {
 		return err
 	}
 	defer dest.Close()
 	leaf := filepath.Base(dst)
-	if _, err := dest.Lstat(leaf); !os.IsNotExist(err) {
-		if err == nil {
+	if !inPlace {
+		if _, err := dest.Lstat(leaf); err == nil {
 			return fmt.Errorf("解压目录已存在：%s", leaf)
+		} else if !os.IsNotExist(err) {
+			return err
 		}
-		return err
 	}
-	stage, cleanup, err := privateProjectStage(dest)
+	stage, cleanup, err := filemgr.PrivateStage(dest)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	if err := stage.Mkdir("payload", 0o755); err != nil {
-		return err
-	}
-	files, err := stage.OpenRoot("payload")
+	files, err := filemgr.StageArchive(stage, archive, info.Size(), source)
 	if err != nil {
 		return err
 	}
 	defer files.Close()
-	if err := filemgr.ExtractStaged(archive, info.Size(), source, files); err != nil {
-		return err
-	}
 	if err := chownProjectTree(files, p.worker); err != nil {
 		return err
 	}
-	return p.publishFile(stage, dest, filepath.Dir(dst), leaf, true)
+	if !inPlace {
+		return p.publishFile(stage, dest, parent, leaf, true)
+	}
+	return p.publish(func() error {
+		current, err := p.root.Stat(dst)
+		opened, statErr := dest.Stat(".")
+		if err != nil || statErr != nil || !os.SameFile(current, opened) {
+			return fmt.Errorf("目标目录在操作期间发生变化，请重试")
+		}
+		return filemgr.MergeExtracted(files, dest)
+	})
 }
 
 func chownProjectTree(files *os.Root, worker phpWorkerIdentity) error {
