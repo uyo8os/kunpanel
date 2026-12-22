@@ -18,6 +18,7 @@ type WafBan struct {
 	IP      string `json:"ip"`
 	Scope   string `json:"scope,omitempty"`
 	Host    string `json:"host,omitempty"`
+	Port    int    `json:"port,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 	ID      string `json:"id,omitempty"`
 	Start   int64  `json:"start"`

@@ -151,8 +151,8 @@ func Run(o Options) error {
 			select {
 			case <-stop:
 				return
-			case now := <-maintenance.C:
-				maintain(now)
+			case <-maintenance.C:
+				maintain(time.Now())
 			case now := <-cleanup.C:
 				prune(now)
 			case <-t.C:

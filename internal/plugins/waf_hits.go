@@ -51,6 +51,7 @@ func publicBanIP(s string) (netip.Addr, bool) {
 // Protected by wafSettingsMu. Retain at most 25 hourly aggregates. A restart
 // rebuilds them from the compact files. Never cache a partial trailing record.
 type hitBucket struct {
+	future bool
 	file   os.FileInfo
 	offset int64
 	counts map[netip.Addr]int
@@ -77,7 +78,7 @@ func readHitCounts(now time.Time, reset map[string]int64) (map[string]int, error
 		if err != nil {
 			return nil, err
 		}
-		if !h.Before(start) {
+		if !h.Before(start) && !bucket.future {
 			current[path] = bucket
 		}
 		for ip, n := range bucket.counts {
@@ -100,27 +101,39 @@ func readHitBucket(f *os.File, b *hitBucket, h, cutoff, now time.Time, reset map
 		return b, nil
 	}
 	reader := bufio.NewReaderSize(io.NewSectionReader(f, b.offset, info.Size()-b.offset), 32<<10)
+	var skipped int64
 	for {
 		line, err := reader.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			// A counter is at most a timestamp and a single IP. Discard an
+			// oversized record, including its tail, without losing the next IP.
+			skipped += int64(len(line))
+			continue
+		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return nil, fmt.Errorf("读取 WAF 计数失败: %w", err)
 		}
+		b.offset += skipped + int64(len(line))
+		if skipped != 0 {
+			skipped = 0
+			continue
+		}
 		when, raw, ok := strings.Cut(string(line[:len(line)-1]), " ")
 		ts, parseErr := strconv.ParseInt(when, 10, 64)
 		if ok && parseErr == nil && ts >= h.Unix() && ts < h.Unix()+3600 && ts >= cutoff.Unix() {
-			// A worker can append after the scan starts but before Stat.
-			// Keep the offset at this record for the next scan.
+			// Concurrent workers can append out of timestamp order. Continue
+			// scanning and rebuild this hour next time to include deferred hits.
 			if ts > now.Unix() {
-				break
+				b.future = true
+				continue
 			}
 			if ip, valid := publicBanIP(raw); valid && ts > reset[ip.String()] {
 				b.counts[ip]++
 			}
 		}
-		b.offset += int64(len(line))
 	}
 	return b, nil
 }

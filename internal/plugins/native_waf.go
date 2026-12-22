@@ -99,7 +99,8 @@ func prepareNativeWafLogs() error {
 	for _, entry := range entries {
 		name := entry.Name()
 		_, hourly := logsx.WAFLogHour(name)
-		if !hourly && name != "waf.log" && name != "waf.log.old" {
+		_, counter := hitHour(name)
+		if !hourly && !counter && name != "waf.log" && name != "waf.log.old" {
 			continue
 		}
 		file, err := openWafLog(filepath.Join(dir, name))

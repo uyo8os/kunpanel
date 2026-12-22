@@ -15,7 +15,8 @@ import (
 )
 
 // Exercise the embedded Lua engine on a private socket when OpenResty is available.
-func TestWafOpenRestyCCAndRotation(t *testing.T) {
+func startWafEngine(t *testing.T, conf *wafConfigFile) func(string, string, string, int) {
+	t.Helper()
 	bin, err := exec.LookPath("openresty")
 	if err != nil {
 		t.Skip("requires OpenResty")
@@ -26,10 +27,6 @@ func TestWafOpenRestyCCAndRotation(t *testing.T) {
 	if err := os.MkdirAll(logs, 0755); err != nil {
 		t.Fatal(err)
 	}
-	conf := defaultWafConfig()
-	conf.CcLimit, conf.CcInterval = 5, 1
-	conf.AutoBanEnable, conf.AutoBanThreshold = true, 2
-	conf.IpBanEnable, conf.IpBanThreshold, conf.IpBanDuration = true, 2, 4
 	if err := saveWafConfig(conf); err != nil {
 		t.Fatal(err)
 	}
@@ -85,23 +82,33 @@ http {
 			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 		},
 	}}
-	defer client.CloseIdleConnections()
-	request := func(host string, want int) {
+	t.Cleanup(client.CloseIdleConnections)
+	return func(host, path, ip string, want int) {
 		t.Helper()
-		req, err := http.NewRequest("GET", "http://"+host+"/", nil)
+		req, err := http.NewRequest("GET", "http://"+host+path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("X-Real-IP", "192.0.2.19")
+		req.Header.Set("X-Real-IP", ip)
 		res, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		res.Body.Close()
 		if res.StatusCode != want {
-			t.Fatalf("site %s: got %d, want %d", host, res.StatusCode, want)
+			t.Fatalf("site %s%s (%s): got %d, want %d", host, path, ip, res.StatusCode, want)
 		}
 	}
+}
+
+func TestWafOpenRestyCCAndRotation(t *testing.T) {
+	conf := defaultWafConfig()
+	conf.CcLimit, conf.CcInterval = 5, 1
+	conf.AutoBanEnable, conf.AutoBanThreshold = true, 2
+	conf.IpBanEnable, conf.IpBanThreshold, conf.IpBanDuration = true, 2, 4
+	do := startWafEngine(t, conf)
+	logs := filepath.Dir(wafLogPath())
+	request := func(host string, want int) { do(host, "/", "192.0.2.19", want) }
 	if got := ListWafBans(t.Context()); got.RuntimeError != "" || len(got.Items) != 0 {
 		t.Fatalf("expected empty ban list before traffic: %+v", got)
 	}
@@ -196,6 +203,9 @@ http {
 	}
 	time.Sleep(5100 * time.Millisecond)
 	request("third.test", 403)
+	if got, err := WafLogs(1); err != nil || len(got) != 1 || got[0].Rule != "ip_auto_ban" {
+		t.Fatalf("expected global automatic ban event, got %+v, err=%v", got, err)
+	}
 	if err := ClearWafAutoBan(); err != nil {
 		t.Fatal(err)
 	}
@@ -204,4 +214,76 @@ http {
 	}
 	time.Sleep(5100 * time.Millisecond)
 	request("third.test", 200)
+}
+
+func TestWafOpenRestyShortBanAndRepeatedTriggers(t *testing.T) {
+	conf := defaultWafConfig()
+	conf.CcLimit, conf.CcInterval = 5, 3600
+	conf.IpBanEnable, conf.IpBanThreshold, conf.IpBanDuration = true, 1, 2
+	conf.DirscanEnable, conf.DirscanThreshold, conf.DirscanWindow = true, 2, 3600
+	conf.HoneypotEnable, conf.HoneypotPaths = true, []string{"/trap"}
+	conf.AutoBanEnable = true
+	conf.AutoBlackList = []string{"192.0.2.20"}
+	request := startWafEngine(t, conf)
+	const ip = "2001:db8::10"
+	request("a.test", "/", "::ffff:192.0.2.20", 403)
+	for range 5 {
+		request("a.test", "/", ip, 200)
+	}
+	request("a.test", "/", ip, 403)
+	request("a.test", "/trap", ip, 403)
+	request("b.test", "/one", ip, 200)
+	request("b.test", "/two", ip, 200)
+	request("b.test", "/three", ip, 403)
+	request("c.test", "/trap", ip, 404)
+	bans := ListWafBans(t.Context())
+	if len(bans.Items) != 4 {
+		t.Fatalf("unexpected bans: %+v", bans)
+	}
+	request("c.test", "/trap", ip, 403)
+	for _, row := range bans.Items {
+		if row.Host == "c.test" {
+			if row.Reason != "honeypot" || ReleaseWafBan(t.Context(), row) != nil {
+				t.Fatal("repeat hit replaced the original honeypot ban")
+			}
+		}
+	}
+	time.Sleep(2200 * time.Millisecond)
+	request("a.test", "/", ip, 200)
+	request("b.test", "/one", ip, 200)
+	request("b.test", "/two", ip, 200)
+	request("b.test", "/three", ip, 403)
+	request("c.test", "/", ip, 200)
+	counts, err := readHitCounts(time.Now(), nil)
+	if err != nil || counts[ip] != 4 || len(counts) != 1 {
+		t.Fatalf("expected four fresh events only, got %v: %v", counts, err)
+	}
+}
+
+func TestWafOpenRestyAlertAndMonitor(t *testing.T) {
+	for _, mode := range []string{"monitor", "alert"} {
+		t.Run(mode, func(t *testing.T) {
+			conf := defaultWafConfig()
+			conf.Mode, conf.AutoBanEnable = mode, true
+			conf.IpBanEnable, conf.IpBanThreshold, conf.IpBanDuration = true, 2, 60
+			conf.CustomRules = []CustomRule{{Pattern: "test-event", Label: "test"}}
+			conf.CcLimit, conf.CcInterval = 5, 3600
+			request := startWafEngine(t, conf)
+			const ip = "192.0.2.18"
+			for range 5 {
+				request("a.test", "/", ip, 200)
+			}
+			request("a.test", "/test-event", ip, 200)
+			request("a.test", "/test-event", ip, 200)
+			want, status := 0, 200
+			if mode == "alert" {
+				want, status = 2, 403
+			}
+			request("a.test", "/", ip, status)
+			counts, err := readHitCounts(time.Now(), nil)
+			if err != nil || counts[ip] != want {
+				t.Fatalf("counted multiple hits per request: %v, %v", counts, err)
+			}
+		})
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -217,26 +218,27 @@ func List() []Info {
 
 // WafSettings 面板侧可配置项
 type WafSettings struct {
-	Enabled        bool            `json:"enabled"`
-	Mode           string          `json:"mode"` // block / alert / monitor
-	CcEnable       bool            `json:"cc_enable"`
-	CcLimit        int             `json:"cc_limit"`
-	CcInterval     int             `json:"cc_interval"`
-	CcMode         string          `json:"cc_mode"`      // rate(默认限流403) / jump(5秒跳转) / js(JS无感) / cf(CF风格Verifying) / click(点击) / captcha(验证码)
-	CcSecret       string          `json:"cc_secret"`    // 挑战令牌签名密钥(自动生成)
-	CcClearTTL     int             `json:"cc_clear_ttl"` // 验证通过后的放行时长(秒)
-	IpBanEnable    bool            `json:"ip_ban_enable"`
-	IpBanThreshold int             `json:"ip_ban_threshold"`
-	IpBanDuration  int             `json:"ip_ban_duration"`
-	IpWhite        []string        `json:"ip_white"`
-	IpBlack        []string        `json:"ip_black"`
-	UrlWhite       []string        `json:"url_white"`
-	UaBlack        []string        `json:"ua_black"`
-	RuleGroups     map[string]bool `json:"rule_groups"`
-	TrustedProxies []string        `json:"trusted_proxies"`
-	RealIPHeader   string          `json:"real_ip_header"`
-	BodyLimitMB    int             `json:"body_limit_mb"`
-	BlockOverLimit bool            `json:"block_over_limit"`
+	SettingsVersion string          `json:"settings_version,omitempty"` // API 编辑版本，不写入配置文件
+	Enabled         bool            `json:"enabled"`
+	Mode            string          `json:"mode"` // block / alert / monitor
+	CcEnable        bool            `json:"cc_enable"`
+	CcLimit         int             `json:"cc_limit"`
+	CcInterval      int             `json:"cc_interval"`
+	CcMode          string          `json:"cc_mode"`      // rate(默认限流403) / jump(5秒跳转) / js(JS无感) / cf(CF风格Verifying) / click(点击) / captcha(验证码)
+	CcSecret        string          `json:"cc_secret"`    // 挑战令牌签名密钥(自动生成)
+	CcClearTTL      int             `json:"cc_clear_ttl"` // 验证通过后的放行时长(秒)
+	IpBanEnable     bool            `json:"ip_ban_enable"`
+	IpBanThreshold  int             `json:"ip_ban_threshold"`
+	IpBanDuration   int             `json:"ip_ban_duration"`
+	IpWhite         []string        `json:"ip_white"`
+	IpBlack         []string        `json:"ip_black"`
+	UrlWhite        []string        `json:"url_white"`
+	UaBlack         []string        `json:"ua_black"`
+	RuleGroups      map[string]bool `json:"rule_groups"`
+	TrustedProxies  []string        `json:"trusted_proxies"`
+	RealIPHeader    string          `json:"real_ip_header"`
+	BodyLimitMB     int             `json:"body_limit_mb"`
+	BlockOverLimit  bool            `json:"block_over_limit"`
 	// 蜘蛛白名单:启用的搜索引擎爬虫完全跳过检测(CC 验证也不会拦)
 	SpiderWhiteEnable bool     `json:"spider_white_enable"`
 	SpiderWhite       []string `json:"spider_white"`
@@ -420,6 +422,10 @@ func defaultWafConfig() *wafConfigFile {
 			CcEnable:         true,
 			CcLimit:          120,
 			CcInterval:       10,
+			IpBanThreshold:   10,
+			IpBanDuration:    600,
+			DirscanThreshold: 30,
+			DirscanWindow:    60,
 			BodyLimitMB:      1,
 			AutoBanHours:     24,
 			AutoBanThreshold: 50,
@@ -507,11 +513,11 @@ func loadWafConfig() *wafConfigFile {
 				c.CcInterval = 60
 				migrated = true
 			}
-			if c.IpBanThreshold <= 0 {
+			if c.IpBanThreshold <= 0 || c.IpBanThreshold > 100000 {
 				c.IpBanThreshold = 10
 				migrated = true
 			}
-			if c.IpBanDuration <= 0 {
+			if c.IpBanDuration <= 0 || c.IpBanDuration > 2147483647 {
 				c.IpBanDuration = 600
 				migrated = true
 			}
@@ -535,11 +541,11 @@ func loadWafConfig() *wafConfigFile {
 				c.DirscanWindow = 60
 				migrated = true
 			}
-			if c.AutoBanHours <= 0 {
+			if c.AutoBanHours <= 0 || c.AutoBanHours > 8760 {
 				c.AutoBanHours = 24
 				migrated = true
 			}
-			if c.AutoBanThreshold <= 0 {
+			if c.AutoBanThreshold <= 0 || c.AutoBanThreshold > 100000 {
 				c.AutoBanThreshold = 50
 				migrated = true
 			}
@@ -609,7 +615,22 @@ func saveWafConfig(c *wafConfigFile) error {
 func GetWafSettings() WafSettings {
 	wafSettingsMu.Lock()
 	defer wafSettingsMu.Unlock()
-	return loadWafConfig().WafSettings
+	c := loadWafConfig()
+	now := time.Now().Unix()
+	c.AutoBlackList = slices.DeleteFunc(c.AutoBlackList, func(ip string) bool {
+		until := c.AutoBanExpires[ip]
+		return until != 0 && until <= now
+	})
+	c.SettingsVersion = c.WafSettings.editVersion()
+	return c.WafSettings
+}
+
+// Only user-editable settings participate. A scheduled scan must not invalidate
+// an open form, but a manual release must not be undone by a stale form.
+func (s WafSettings) editVersion() string {
+	s.SettingsVersion, s.CcSecret, s.AutoBlackList = "", "", nil
+	data, _ := json.Marshal(s)
+	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
 var listEntryRe = regexp.MustCompile(`[\r\n\t\x00-\x1f]`)
@@ -662,6 +683,24 @@ func SaveWafSettings(s WafSettings) error {
 	wafSettingsMu.Lock()
 	defer wafSettingsMu.Unlock()
 	c := loadWafConfig()
+	if s.SettingsVersion != "" && s.SettingsVersion != c.WafSettings.editVersion() {
+		return fmt.Errorf("WAF 设置或黑名单已变更，请刷新后再保存")
+	}
+	s.SettingsVersion = ""
+	if !s.IpBanEnable {
+		if s.IpBanThreshold == 0 {
+			s.IpBanThreshold = c.IpBanThreshold
+		}
+		if s.IpBanDuration == 0 {
+			s.IpBanDuration = c.IpBanDuration
+		}
+	}
+	if s.IpBanThreshold < 1 || s.IpBanThreshold > 100000 {
+		return fmt.Errorf("临时封禁触发次数应在 1 到 100000 之间")
+	}
+	if s.IpBanDuration < 1 || s.IpBanDuration > 2147483647 {
+		return fmt.Errorf("临时封禁时长应在 1 到 2147483647 秒之间")
+	}
 	if s.CcLimit < 5 || s.CcLimit > 100000 {
 		return fmt.Errorf("CC 阈值应在 5-100000 之间")
 	}
@@ -761,9 +800,11 @@ func SaveWafSettings(s WafSettings) error {
 		s.MethodWlEnable = false
 	}
 
-	// 自动封禁阈值:归一到安全区间(0/负值会让封禁判定恒真,全量误封)
+	if !s.AutoBanEnable && s.AutoBanThreshold == 0 {
+		s.AutoBanThreshold = c.AutoBanThreshold
+	}
 	if s.AutoBanThreshold < 1 || s.AutoBanThreshold > 100000 {
-		s.AutoBanThreshold = 50
+		return fmt.Errorf("自动封禁阈值应在 1 到 100000 之间")
 	}
 	if s.AutoBanHours == 0 {
 		s.AutoBanHours = c.AutoBanHours
@@ -1280,12 +1321,15 @@ func RunWafAutoBan(threshold int) (added, list []string, err error) {
 	wafSettingsMu.Lock()
 	defer wafSettingsMu.Unlock()
 	conf := loadWafConfig()
+	if !conf.Enabled || conf.Mode == "monitor" {
+		return nil, nil, fmt.Errorf("全局防护已关闭或处于监控模式，自动封禁巡检已暂停")
+	}
+	if threshold < 0 || threshold > 100000 {
+		return nil, nil, fmt.Errorf("自动封禁阈值应在 1 到 100000 之间")
+	}
 	if threshold > 0 {
 		conf.AutoBanEnable = true
 		conf.AutoBanThreshold = threshold
-		if threshold > 100000 {
-			conf.AutoBanThreshold = 50
-		}
 	}
 	if !conf.AutoBanEnable {
 		return nil, nil, fmt.Errorf("自动封禁未启用")
@@ -1301,7 +1345,7 @@ func RunScheduledWafAutoBan(now time.Time) error {
 		return nil
 	}
 	conf := loadWafConfig()
-	if !conf.Enabled || !conf.AutoBanEnable {
+	if !conf.Enabled || !conf.AutoBanEnable || conf.Mode == "monitor" {
 		hitBuckets = nil
 		if conf.expireBans(now.Unix()) {
 			return saveWafConfig(conf)
@@ -1376,15 +1420,16 @@ func legacyBanCounts(now time.Time, reset map[string]int64) (map[string]int, err
 	ipCnt := map[string]int{}
 	seen := map[string]bool{}
 	err := walkWafLogs(func(e wafLogEvent) {
-		if (!e.blocked() && e.Action != "alert") || e.Rule == "ip_ban" || e.Rule == "ip_black" || e.Rule == "body_limit" {
+		if (!e.blocked() && e.Action != "alert") || e.Rule == "ip_ban" || e.Rule == "ip_auto_ban" || e.Rule == "ip_black" || e.Rule == "body_limit" || e.Rule == "rule_error" {
 			return
 		}
 		t := wafLogTime(e.Time)
-		if t.Before(cut) || t.After(now) || t.Unix() <= reset[e.IP] {
+		if t.Before(cut) || t.After(now) {
 			return
 		}
 		// 排除内网/环回地址:docker 网关、健康检查等内部流量不可自动拉黑(防误伤)
-		if _, ok := publicBanIP(e.IP); !ok {
+		ip, ok := publicBanIP(e.IP)
+		if !ok {
 			return
 		}
 		if e.RequestID != "" {
@@ -1393,7 +1438,9 @@ func legacyBanCounts(now time.Time, reset map[string]int64) (map[string]int, err
 			}
 			seen[e.RequestID] = true
 		}
-		ipCnt[e.IP]++
+		if t.Unix() > reset[ip.String()] {
+			ipCnt[ip.String()]++
+		}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("读取 WAF 巡检日志失败: %w", err)

@@ -35,8 +35,18 @@ func TestAutoBanDuringScan(t *testing.T) {
 	const ip = "198.51.100.25"
 	now := time.Now().UTC().Truncate(time.Hour).Add(5 * time.Minute)
 	recordHits(t, now, ip, 1)
-	recordHits(t, now.Add(time.Second), ip, 1)
-	for i, want := range []int{1, 2, 2} {
+	path := recordHits(t, now.Add(time.Second), ip, 1)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Invalid record with a valid-looking tail, followed by a late worker.
+	_, err = fmt.Fprintf(f, "%032768d%d %s\n%d %s\n", 0, now.Unix(), ip, now.Unix(), ip)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{2, 3, 3} {
 		counts, err := readHitCounts(now.Add(time.Duration(i)*time.Minute), nil)
 		if err != nil || counts[ip] != want {
 			t.Fatalf("scan %d: got %v want %d: %v", i, counts, want, err)
@@ -128,11 +138,68 @@ func TestManualBanReleaseKeepsOtherSources(t *testing.T) {
 	if len(rows.Items) != 3 || rows.Items[0].IP != ip || rows.Items[0].Kind != "manual" || rows.Items[0].Start == 0 {
 		t.Fatalf("%+v", rows)
 	}
+	stale := GetWafSettings()
 	if err := ReleaseWafBan(t.Context(), rows.Items[0]); err != nil {
 		t.Fatal(err)
+	}
+	stale.CcLimit++
+	if err := SaveWafSettings(stale); err == nil {
+		t.Fatal("an old CC settings form restored a released manual ban")
 	}
 	c = loadWafConfig()
 	if !slices.Equal(c.IpBlack, []string{"192.0.2.0/24"}) || !slices.Equal(c.AutoBlackList, []string{ip}) {
 		t.Fatalf("bad release: %v %v", c.IpBlack, c.AutoBlackList)
+	}
+}
+
+func TestWafBanSettingsAndMonitor(t *testing.T) {
+	t.Setenv("KP_DATA_DIR", t.TempDir())
+	c := defaultWafConfig()
+	c.AutoBanEnable, c.AutoBanThreshold, c.IpBanEnable = true, 2, true
+	if err := saveWafConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	const ip = "203.0.113.7"
+	now := time.Now().UTC().Truncate(time.Second)
+	recordHits(t, now, ip, 2)
+	form := GetWafSettings()
+	if _, _, err := RunWafAutoBan(0); err != nil {
+		t.Fatal(err)
+	}
+	form.Mode = "monitor"
+	if err := SaveWafSettings(form); err != nil {
+		t.Fatalf("background scan invalidated the form: %v", err)
+	}
+	if !slices.Equal(GetWafSettings().AutoBlackList, []string{ip}) {
+		t.Fatal("old form erased the automatic ban")
+	}
+	if err := os.MkdirAll(filepath.Dir(wafConfSnippet()), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wafConfSnippet(), []byte("# installed\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	recordHits(t, now, "203.0.113.8", 2)
+	if err := RunScheduledWafAutoBan(now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := RunWafAutoBan(0); err == nil || !slices.Equal(GetWafSettings().AutoBlackList, []string{ip}) {
+		t.Fatal("monitor mode allowed new bans")
+	}
+	if err := RunScheduledWafAutoBan(now.Add(25 * time.Hour)); err != nil || len(loadWafConfig().AutoBlackList) != 0 {
+		t.Fatalf("monitor mode did not expire bans: %v", err)
+	}
+	for _, change := range []func(*WafSettings){
+		func(s *WafSettings) { s.IpBanDuration = -1 },
+		func(s *WafSettings) { s.IpBanThreshold = 0 },
+		func(s *WafSettings) { s.IpBanThreshold = 100001 },
+		func(s *WafSettings) { s.AutoBanThreshold = 100001 },
+		func(s *WafSettings) { s.AutoBanHours = 8761 },
+	} {
+		s := GetWafSettings()
+		change(&s)
+		if err := SaveWafSettings(s); err == nil {
+			t.Fatal("accepted invalid ban settings")
+		}
 	}
 }

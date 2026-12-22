@@ -33,7 +33,7 @@ local active_mode = "block"
 local RULE_LABELS = {
     sql = "SQL 注入", xss = "XSS 跨站脚本", lfi = "文件包含/穿越",
     cmd = "命令执行", scan = "扫描器", cc = "CC 攻击",
-    ip_black = "IP 黑名单", ua_black = "UA 黑名单", ip_ban = "IP 临时封禁",
+    ip_black = "IP 黑名单", ua_black = "UA 黑名单", ip_ban = "IP 临时封禁", ip_auto_ban = "IP 自动封禁",
     sensitive = "敏感文件", method = "危险方法", method_wl = "方法白名单", custom = "自定义规则",
     empty_ua = "空 UA 拦截", http10 = "HTTP/1.0 拦截", slider = "滑块验证",
     smuggle = "请求走私", honeypot = "蜜罐诱捕", webshell = "Webshell 木马",
@@ -62,7 +62,10 @@ local function load_conf()
         if type(conf) == "table" and type(conf.enabled) == "boolean" and
                 (not conf.enabled or type(conf.rules) == "table") then
             if not conf.cc_mode or conf.cc_mode == "" then conf.cc_mode = "rate" end
-            cached.config, cached.bad_rules, cached.ip_entries = conf, {}, {}
+            cached.config, cached.bad_rules, cached.ip_entries, cached.auto_ips = conf, {}, {}, {}
+            if type(conf.auto_black_list) == "table" then
+                for _, addr in ipairs(conf.auto_black_list) do cached.auto_ips[addr] = true end
+            end
             return conf
         end
         err = read_err or decode_err or "invalid configuration fields"
@@ -96,14 +99,14 @@ end
 -- Independent of the user-visible logs. Count each eligible request once,
 -- even when several rules fire in alert mode.
 local function record_auto_hit(now, rule, action)
-    if auto_counted or not cached.config or not cached.config.auto_ban_enable or
+    if auto_counted or active_mode == "monitor" or not cached.config or not cached.config.auto_ban_enable or
         (action ~= "block" and action ~= "alert") or rule == "ip_ban" or
-        rule == "ip_black" or rule == "body_limit" or rule == "rule_error" then return end
+        rule == "ip_black" or rule == "ip_auto_ban" or rule == "body_limit" or rule == "rule_error" then return end
     auto_counted = true
     local f = io.open(LOG_DIR .. "/hits-" .. os.date("!%Y%m%d%H", now) .. ".cnt", "a")
     if f then
-        f:write(now, " ", ip, "\n")
-        f:close()
+        local written = f:write(now, " ", ip, "\n")
+        if not f:close() or not written then ngx.log(ngx.ERR, "WAF auto-ban counter write failed") end
     else
         ngx.log(ngx.ERR, "WAF auto-ban counter unavailable")
     end
@@ -261,17 +264,37 @@ local function block_page(rule_label, ip)
     return ngx.exit(403)
 end
 
--- 告警模式下同一请求可能先超出 CC 限额，再命中多条规则。每个请求只计一次。
+local function scan_bucket(window)
+    return site_scope .. "ds:" .. ip .. ":" .. window .. ":" .. math.floor(ngx.now() / window)
+end
+
 local function ban_ip(conf, reason, duration)
     local dict = ngx.shared.kunwaf_ban
     if not dict then return end
     local now = ngx.time()
     local entry = json.encode({start = now, expires = now + duration, reason = reason,
-        host = ngx.var.host, cc = conf.cc_interval or 10, ds = conf.dirscan_window or 60,
+        host = ngx.var.host, port = tonumber(ngx.var.server_port),
+        cc = conf.cc_interval or 10, ds = conf.dirscan_window or 60,
         id = ngx.var.request_id})
-    if entry then return dict:set(site_scope .. "b:" .. ip, entry, duration) end
+    if not entry then return end
+    -- Concurrent triggers must not replace a live ban or extend its deadline.
+    local added, err = dict:add(site_scope .. "b:" .. ip, entry, duration)
+    if not added then
+        if err ~= "exists" then ngx.log(ngx.ERR, "WAF temporary ban failed: ", err) end
+        return
+    end
+    -- Reset at creation so natural expiry also starts with a clean window.
+    ngx.shared.kunwaf_viol:delete(site_scope .. "v:" .. ip)
+    local cc = ngx.shared.kunwaf_cc
+    local window = conf.cc_interval or 10
+    cc:delete(site_scope .. ip .. "|" .. window .. "|" .. math.floor(ngx.now() / window))
+    if conf.dirscan_enable then
+        local ds = conf.dirscan_window or 60
+        cc:set(scan_bucket(ds) .. ":reset", ngx.var.request_id, ds)
+    end
 end
 
+-- 告警模式下同一请求可能先超出 CC 限额，再命中多条规则。每个请求只计一次。
 local function count_violation(conf, rule)
     if active_mode == "monitor" or not conf.ip_ban_enable or violation_counted then return end
     violation_counted = true
@@ -280,9 +303,7 @@ local function count_violation(conf, rule)
     local key = site_scope .. "v:" .. ip
     local count = violations:incr(key, 1, 0, 3600)
     if count and count >= (conf.ip_ban_threshold or 10) then
-        if ban_ip(conf, rule, conf.ip_ban_duration or 600) then
-            violations:delete(key)
-        end
+        ban_ip(conf, rule, conf.ip_ban_duration or 600)
     end
 end
 
@@ -524,8 +545,9 @@ local function dirscan_check(conf)
     if not dict then return end
     local window = tonumber(conf.dirscan_window) or 60
     local threshold = tonumber(conf.dirscan_threshold) or 30
-    local bucket = math.floor(ngx.now() / window)
-    local base = site_scope .. "ds:" .. ip .. ":" .. bucket
+    local base = scan_bucket(window)
+    local reset = dict:get(base .. ":reset")
+    if reset then base = base .. ":" .. reset end
     local uri_key = base .. ":" .. ngx.md5(request_path)
     local cnt_key = base .. ":count"
     local newval
@@ -624,6 +646,8 @@ if conf.cc_mode ~= "rate" and (type(conf.cc_secret) ~= "string" or #conf.cc_secr
     conf = setmetatable({ cc_mode = "rate" }, { __index = conf })
 end
 ip = client_ip(conf)
+-- Match netip.Addr.Unmap used by the automatic ban ledger.
+ip = ip:match("^::ffff:(%d+%.%d+%.%d+%.%d+)$") or ip
 
 -- HTTP 请求走私检测:CL/TE 头冲突、重复 Content-Length、未知 Transfer-Encoding
 -- (RE2 兼容写法;命中直接 400,此类请求无法被可靠路由,不提供放行模式)
@@ -650,6 +674,23 @@ end
 if ip_in_list(ip, conf.ip_white) then return end
 if in_list(uri, conf.url_white) then return end
 
+-- Check active bans before honeypots, spider DNS lookups and rate counters.
+if cached.auto_ips[ip] then
+    local expiry = conf.auto_ban_expires and conf.auto_ban_expires[ip]
+    if not expiry or expiry > ngx.time() then
+        policy_response("ip_auto_ban", "auto blacklist", 403, "403 Forbidden")
+    end
+end
+local banDict = ngx.shared.kunwaf_ban
+if banDict and banDict:get(site_scope .. "b:" .. ip) then
+    if active_mode == "monitor" then
+        write_log("ip_ban", "banned ip request", "monitor")
+    else
+        write_log("ip_ban", "banned ip request", "block", 403)
+        return ngx.exit(403)
+    end
+end
+
 if conf.honeypot_enable and type(conf.honeypot_paths) == "table" then
     for _, hp in ipairs(conf.honeypot_paths) do
         if hp ~= "" and string.sub(uri, 1, #hp) == hp then
@@ -657,18 +698,6 @@ if conf.honeypot_enable and type(conf.honeypot_paths) == "table" then
                 ban_ip(conf, "honeypot", 86400)
             end
             policy_response("honeypot", "访问蜜罐路径", 404, "404 Not Found")
-            break
-        end
-    end
-end
-
--- 自动封禁黑名单:面板按违规频次自动维护,与手工 ip_black 分列
-local auto_black = conf.auto_black_list
-if type(auto_black) == "table" then
-    local expiry = conf.auto_ban_expires and conf.auto_ban_expires[ip]
-    for _, ab in ipairs(auto_black) do
-        if ab == ip and (not expiry or expiry > ngx.time()) then
-            policy_response("ip_ban", "auto blacklist", 403, "403 Forbidden")
             break
         end
     end
@@ -762,17 +791,6 @@ local spider_skip_cc = false
 if conf.spider_white_enable and in_list(ua, conf.spider_white) then
     if not conf.spider_verify_dns or spider_dns_verified(ip, ua) then
         spider_skip_cc = true
-    end
-end
-
--- IP 临时封禁检查(alert 模式下积累的封禁)
-local banDict = ngx.shared.kunwaf_ban
-if banDict and banDict:get(site_scope .. "b:" .. ip) then
-    if active_mode == "monitor" then
-        write_log("ip_ban", "banned ip request", "monitor")
-    else
-        write_log("ip_ban", "banned ip request", "block", 403)
-        return ngx.exit(403)
     end
 end
 

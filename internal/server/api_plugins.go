@@ -138,7 +138,9 @@ func (s *Server) handleWafSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	invalidateWafInfo()
-	OK(w, map[string]any{"active": plugins.WafActive()})
+	current := plugins.GetWafSettings()
+	current.CcSecret = ""
+	OK(w, map[string]any{"active": current.Enabled, "settings": current})
 }
 
 func (s *Server) handleWafBans(w http.ResponseWriter, r *http.Request) {
@@ -156,6 +158,12 @@ func (s *Server) handleWafRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	invalidateWafInfo()
+	if row.Kind == "manual" {
+		current := plugins.GetWafSettings()
+		current.CcSecret = ""
+		OK(w, map[string]any{"settings": current})
+		return
+	}
 	OK(w, nil)
 }
 

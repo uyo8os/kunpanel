@@ -6990,9 +6990,11 @@ PAGES.plugins = {
       this.classList.toggle("on", st.enabled);
       var label = this.nextElementSibling;
       if (label) label.textContent = st.enabled ? "防护开启" : "防护关闭";
-      api("/waf/settings", { method: "POST", body: st }).then(function() {
+      api("/waf/settings", { method: "POST", body: st }).then(function(result) {
+        Object.assign(st, result.settings);
         toast(st.enabled ? "WAF 防护已开启" : "WAF 防护已关闭", st.enabled ? "success" : "warning");
         if (self.tab === "sites" && el.isConnected) self.tabSites(qs("#waf-body", el));
+        if (self.tab === "bans" && el.isConnected) self.tabBans(qs("#waf-body", el));
       }).catch(function(e) {
         toast(e.message, "error");
         st.enabled = !st.enabled;
@@ -7256,10 +7258,10 @@ PAGES.plugins = {
       '<textarea class="textarea mono" id="honeypot-paths" rows="3" style="width:100%;font-size:12px" placeholder="/admin.zip\n/.env_bak\n/backup.sql">' + esc((st.honeypot_paths || []).join("\n")) + "</textarea></div></div></div>" +
       '<div class="waf-set-sec" data-sec="autoban"><div class="waf-sec-head">' + I("ban") + '自动封禁<span class="settings-hint" style="margin:0 0 0 4px">每分钟巡检最近 24 小时的违规次数，全局最多封禁 500 个 IP</span></div>' +
       '<div class="waf-params-row"><label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.auto_ban_enable ? " on" : "") + '" id="sw-autoban"></span><span>启用</span></label>' +
-      '<span class="waf-param">阈值 <input class="input" id="autoban-threshold" type="number" value="' + (st.auto_ban_threshold || 50) + '"> 次 / 24h</span>' +
+      '<span class="waf-param">阈值 <input class="input" id="autoban-threshold" type="number" required min="1" max="100000" value="' + (st.auto_ban_threshold || 50) + '"> 次 / 24h</span>' +
       '<span class="waf-param">封禁 <input class="input" id="autoban-hours" type="number" min="1" max="8760" value="' + (st.auto_ban_hours || 24) + '"> 小时</span>' +
       '<button class="btn btn-sm btn-plain" id="autoban-run">立即巡检</button><button class="btn btn-sm btn-plain" id="autoban-clear">清空自动封禁</button></div>' +
-      '<div class="settings-hint" style="margin-top:8px">巡检使用已保存的设置。时长只对新增封禁生效。清空防护日志不影响违规计数。可在「封禁管理」逐条解除。</div>' +
+      '<div class="settings-hint" style="margin-top:8px">巡检使用已保存的设置。关闭自动封禁会停止新增，已有封禁仍按原时间到期。监控模式暂停巡检，告警模式仅执行临时封禁。清空日志不影响独立计数。</div>' +
       '<div class="settings-hint" id="autoban-list" style="margin-top:10px">加载中…</div></div>' +
       '<div class="waf-set-sec" data-sec="ratelimit"><div class="waf-sec-head">' + I("pulse") + "限速防护</div>" +
       '<div class="settings-row"><label style="align-items:flex-start;min-width:170px">敏感路径限速<div class="settings-hint" style="margin:0">对指定 URL 前缀独立限频,防暴力破解登录/API<br>每行一条:路径 | 限制次数 | 窗口秒</div></label>' +
@@ -7268,7 +7270,7 @@ PAGES.plugins = {
       '<div class="waf-params-row" style="margin-top:14px"><label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.dirscan_enable ? " on" : "") + '" id="sw-dirscan"></span><span><b style="font-size:13px">目录扫描防御</b></span></label>' +
       '<span class="waf-param">窗口期访问 <input class="input" id="dirscan-threshold" type="number" value="' + (st.dirscan_threshold || 30) + '"> 个不同 URI</span>' +
       '<span class="waf-param">统计窗口 <input class="input" id="dirscan-window" type="number" value="' + (st.dirscan_window || 60) + '"> 秒</span></div>' +
-      '<div class="settings-hint" style="margin-top:8px">超阈值自动封禁,防目录暴力枚举与扫描器</div></div>' +
+      '<div class="settings-hint" style="margin-top:8px">拦截模式下，超过阈值会拒绝请求。启用 IP 临时封禁后，还会立即封禁该站点的访问 IP。</div></div>' +
       '<div class="waf-set-sec" data-sec="method"><div class="waf-sec-head">' + I("tool") + "方法管控</div>" +
       '<div class="settings-row"><label style="align-items:flex-start;min-width:170px">方法白名单<div class="settings-hint" style="margin:0">仅放行列表内方法,其余 405(比黑名单更安全);每行一个,大写</div></label>' +
       '<div style="flex:1;max-width:520px"><label style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="switch' + (st.method_whitelist_enable ? " on" : "") + '" id="sw-mwl"></span><span class="settings-hint" style="margin:0">启用白名单</span></label>' +
@@ -7379,6 +7381,9 @@ PAGES.plugins = {
       catch (e) { toast(e.message, "error"); }
     };
     qs("#waf-save-global", body).onclick = function() {
+      for (const input of qsa("#autoban-threshold, #autoban-hours", body)) {
+        if (!input.value || !input.checkValidity()) return toast("自动封禁阈值应为 1–100000 次，时长应为 1–8760 小时，均需填写整数", "error");
+      }
       self.st.real_ip_header = qs("#waf-real-ip-header", body).value;
       self.st.trusted_proxies = qs("#waf-trusted-proxies", body).value.split("\n").map(function(x) { return x.trim(); }).filter(Boolean);
       self.st.body_limit_mb = Number(qs("#waf-body-limit", body).value) || 1;
@@ -7440,19 +7445,19 @@ PAGES.plugins = {
       '<div class="waf-set-sec"><div class="waf-sec-head">' + I("pulse") + 'CC 攻击防御<span class="settings-hint" style="margin:0 0 0 4px">限流模式超阈值即拒绝;人机验证模式选完即全站启用,首次访问先验证</span></div>' +
       '<div class="waf-params-row">' +
       '<label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.cc_enable ? " on" : "") + '" id="sw-cc"></span><span>启用</span></label>' +
-      '<span class="waf-param">统计窗口 <input class="input" id="cc-interval" type="number" value="' + (st.cc_interval || 60) + '"> 秒</span>' +
-      '<span class="waf-param">请求阈值 <input class="input" id="cc-limit" type="number" value="' + (st.cc_limit || 120) + '"> 次<span class="settings-hint" style="margin:0">(限流模式=触发上限;验证模式=已验证访客的频率上限,建议 60-600)</span></span>' +
+      '<span class="waf-param">统计窗口 <input class="input" id="cc-interval" type="number" min="1" max="3600" required value="' + (st.cc_interval || 10) + '"> 秒</span>' +
+      '<span class="waf-param">请求阈值 <input class="input" id="cc-limit" type="number" min="5" max="100000" required value="' + (st.cc_limit || 120) + '"> 次<span class="settings-hint" style="margin:0">验证通过后仍受此频率限制</span></span>' +
       "</div></div>" +
       '<div class="waf-set-sec"><div class="waf-sec-head">' + I("shield2") + '触发后的验证方式<span class="settings-hint" style="margin:0 0 0 4px">选择人机验证模式后立即生效:首次访问先验证,通过后免验;真人可完成、脚本工具被拦</span></div>' +
       '<div class="waf-mode-grid cc-grid">' + modeCards + "</div>" +
       '<div class="waf-params-row" style="margin-top:14px"><span class="waf-param"><b>验证有效期</b> <input class="input" id="cc-ttl" type="number" value="' + Math.round((st.cc_clear_ttl || 3600) / 60) + '"> 分钟<span class="settings-hint" style="margin:0">(通过验证后该 IP 在此期限内免验证)</span></span></div></div>' +
-      '<div class="waf-set-sec"><div class="waf-sec-head">' + I("ban") + 'IP 临时封禁<span class="settings-hint" style="margin:0 0 0 4px">同一站点内，按 IP 累计 CC 超限和规则命中次数。每个请求只计一次，达到阈值后临时封禁。</span></div>' +
+      '<div class="waf-set-sec"><div class="waf-sec-head">' + I("ban") + 'IP 临时封禁<span class="settings-hint" style="margin:0 0 0 4px">同一站点内，从首次违规起 1 小时内累计 CC 超限和检测规则命中次数。每个请求只计一次。关闭后不再新增，已有封禁可在「封禁管理」解除。</span></div>' +
       '<div class="waf-params-row">' +
       '<label style="display:flex;align-items:center;gap:8px"><span class="switch' + (st.ip_ban_enable ? " on" : "") + '" id="sw-ban"></span><span>启用</span></label>' +
-      '<span class="waf-param">触发 <input class="input" id="ban-thres" type="number" value="' + (st.ip_ban_threshold || 10) + '"> 次</span>' +
-      '<span class="waf-param">封禁 <input class="input" id="ban-dur" type="number" value="' + Math.round((st.ip_ban_duration || 600) / 60) + '"> 分钟</span>' +
+      '<span class="waf-param">触发 <input class="input" id="ban-thres" type="number" min="1" max="100000" required value="' + (st.ip_ban_threshold || 10) + '"> 次</span>' +
+      '<span class="waf-param">封禁 <input class="input" id="ban-dur" type="number" min="1" max="35791394" required value="' + Math.ceil((st.ip_ban_duration || 600) / 60) + '"> 分钟</span>' +
       "</div></div>" +
-      '<div class="waf-save-bar"><span class="settings-hint" style="margin:0">修改后需点击保存,自动重载 Nginx 生效</span><div class="spacer"></div>' +
+      '<div class="waf-save-bar"><span class="settings-hint" style="margin:0">保存后约 5 秒内生效</span><div class="spacer"></div>' +
       '<button class="btn btn-primary btn-sm" id="waf-save-cc">' + I("edit") + " 保存设置</button></div></div>";
     qsa("#sw-cc, #sw-ban", body).forEach(function(sw) {
       sw.onclick = function() { sw.classList.toggle("on"); };
@@ -7465,14 +7470,18 @@ PAGES.plugins = {
       };
     });
     qs("#waf-save-cc", body).onclick = function() {
+      for (const input of qsa("#cc-interval, #cc-limit, #ban-thres, #ban-dur", body)) {
+        if (!input.reportValidity()) return;
+      }
       self.st.cc_enable = qs("#sw-cc", body).classList.contains("on");
-      self.st.cc_interval = parseInt(qs("#cc-interval", body).value) || 60;
-      self.st.cc_limit = parseInt(qs("#cc-limit", body).value) || 120;
+      self.st.cc_interval = Number(qs("#cc-interval", body).value);
+      self.st.cc_limit = Number(qs("#cc-limit", body).value);
       self.st.cc_mode = self.st.cc_mode || "rate";
       self.st.cc_clear_ttl = (parseInt(qs("#cc-ttl", body).value) || 60) * 60;
       self.st.ip_ban_enable = qs("#sw-ban", body).classList.contains("on");
-      self.st.ip_ban_threshold = parseInt(qs("#ban-thres", body).value) || 10;
-      self.st.ip_ban_duration = (parseInt(qs("#ban-dur", body).value) || 10) * 60;
+      self.st.ip_ban_threshold = Number(qs("#ban-thres", body).value);
+      const duration = Number(qs("#ban-dur", body).value);
+      if (duration !== Math.ceil(st.ip_ban_duration / 60)) self.st.ip_ban_duration = duration * 60;
       self.save(body);
     };
   },
@@ -7521,7 +7530,7 @@ PAGES.plugins = {
     const source = { manual: "手动黑名单", auto: "自动封禁", temporary: "临时封禁" };
     const reasons = { ...this.RULE_LABELS, cc: "CC 超限", dirscan: "目录扫描", honeypot: "蜜罐诱捕", sensitive: "敏感文件", custom: "自定义规则", upload_block: "文件上传" };
     const stamp = value => value ? new Date(value * 1000).toLocaleString("zh-CN", { hour12: false }) : "时间未知";
-    const site = row => row.kind === "temporary" ? row.host || row.scope : "全局";
+    const site = row => row.kind === "temporary" ? (row.host || row.scope) + (row.port ? ":" + row.port : "") : "全局";
     let items = [], page = 1, seq = 0, receivedAt = 0, serverTime = 0;
     const draw = () => {
       const now = serverTime + (Date.now() - receivedAt) / 1000;
@@ -7549,13 +7558,13 @@ PAGES.plugins = {
         button.onclick = async () => {
           const msg = "确认解除 <b>" + esc(row.ip) + "</b> 的" + source[row.kind] + "？<br>" +
             (row.kind === "manual" ? "将从全局黑名单移除整条 IP、网段或正则规则。" :
-             row.kind === "auto" ? "该 IP 的自动封禁次数将重新累计。" : "仅解除本站的临时封禁。") +
+             row.kind === "auto" ? "该 IP 的自动封禁次数将重新累计。" : "仅解除 " + esc(site(row)) + " 所属站点的临时封禁。") +
             "其他封禁仍然生效。";
           if (!await confirmDlg(msg, { danger: true })) return;
           button.disabled = true;
           try {
-            await api("/waf/bans/release", { method: "POST", body: row });
-            if (row.kind === "manual") this.st.ip_black = (this.st.ip_black || []).filter(ip => ip !== row.ip);
+            const result = await api("/waf/bans/release", { method: "POST", body: row });
+            if (result?.settings) Object.assign(this.st, result.settings);
             toast(row.kind === "temporary" ? "临时封禁已解除" : "已解除，网关将在约 5 秒内生效");
           } catch (e) { toast(e.message, "error"); }
           if (panel.isConnected) load();
@@ -7657,8 +7666,8 @@ PAGES.plugins = {
             if (bl.indexOf(ip) >= 0) { toast("该 IP 已在黑名单中"); return; }
             bl.push(ip);
             st2.ip_black = bl;
-            await api("/waf/settings", { method: "POST", body: st2 });
-            self.st.ip_black = bl;
+            const result = await api("/waf/settings", { method: "POST", body: st2 });
+            Object.assign(self.st, result.settings);
             toast("IP " + ip + " 已加入黑名单");
           } catch (e) { toast(e.message, "error"); }
         };
@@ -7741,8 +7750,9 @@ PAGES.plugins = {
   },
   async save(body) {
     try {
-      await api("/waf/settings", { method: "POST", body: this.st });
-      toast("WAF 设置已保存并生效");
+      const result = await api("/waf/settings", { method: "POST", body: this.st });
+      Object.assign(this.st, result.settings);
+      toast("WAF 设置已保存，网关将在约 5 秒内生效");
     } catch (e) { toast(e.message, "error", 5000); }
   },
 };

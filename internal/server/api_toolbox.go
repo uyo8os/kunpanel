@@ -218,7 +218,10 @@ func (s *Server) handleWafAutoBanRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Threshold int `json:"threshold"`
 	}
-	_ = readJSON(r, &req)
+	if err := readJSON(r, &req); err != nil {
+		Fail(w, http.StatusBadRequest, "无效的自动封禁巡检参数")
+		return
+	}
 	added, list, err := plugins.RunWafAutoBan(req.Threshold)
 	if err != nil {
 		Fail(w, http.StatusBadRequest, err.Error())
