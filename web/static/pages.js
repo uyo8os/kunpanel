@@ -8945,6 +8945,50 @@ PAGES.settings = {
 };
 
 /* ================= 文件管理 ================= */
+function fmUploadItem(path, file) {
+  const parts = path.split("/");
+  if (parts.some(name => !name || name === "." || name === ".." || /[\\\0]/.test(name)) ||
+      (file && parts[parts.length - 1] !== file.name)) {
+    throw new Error("上传路径无效：" + path);
+  }
+  // 只有拖入的空目录没有文件，非空目录随第一个文件一起创建。
+  if (file) parts.pop();
+  return {path, file, parent: parts.join("/"), size: file ? file.size : 0};
+}
+
+async function fmReadDrop(data, closed = () => false) {
+  // drop 事件结束后就不能再读 DataTransfer，先同步获取所有顶层句柄。
+  const items = Array.from(data.items || []).filter(item => item.kind === "file");
+  const roots = items.map(item => item.getAsEntry?.() || item.webkitGetAsEntry?.() || item.getAsFile());
+  if (!roots.length) return Array.from(data.files, file => fmUploadItem(file.webkitRelativePath || file.name, file));
+  const files = [];
+  async function visit(entry, prefix) {
+    if (closed()) return;
+    if (!entry) throw new Error("无法读取拖入的内容，请使用上方按钮选择文件或文件夹");
+    const path = prefix + entry.name;
+    if (!entry.isDirectory) {
+      const file = entry.isFile ? await new Promise((resolve, reject) => entry.file(resolve, reject)) : entry;
+      files.push(fmUploadItem(!prefix && file.webkitRelativePath || path, file));
+      return;
+    }
+    const reader = entry.createReader();
+    let empty = true;
+    while (!closed()) {
+      // Chromium 每次可能只返回 100 项，读到空批次才是结束。
+      const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      if (!batch.length) break;
+      empty = false;
+      for (const child of batch) {
+        if (closed()) return;
+        await visit(child, path + "/");
+      }
+    }
+    if (empty) files.push(fmUploadItem(path, null));
+  }
+  for (const entry of roots) await visit(entry, "");
+  return files;
+}
+
 function fmIcon(e) {
   if (e.is_dir) return I("folderOpen", "fm-ico fm-dir-ico");
   var n = (e.name || "").toLowerCase();
@@ -9031,7 +9075,7 @@ PAGES.files = {
     if (path || id) { this.cwd = path || ""; this.searchMode = ""; this.searchQ = ""; this.sel = {}; }
     el.innerHTML = '<div class="card fm-card"><div id="fm-root">' + skeletonTable(9, 5) + "</div>" +
       '<div class="fm-dropzone" id="fm-dropzone"><div class="fm-dropzone-inner">' + I("upload") +
-      '<div>松开鼠标,上传到当前目录</div><div class="help" style="margin-top:4px;font-weight:400">支持多选文件,文件夹请先打包</div></div></div></div>';
+      '<div>松开鼠标，将文件或文件夹加入上传列表</div></div></div></div>';
     const root = qs("#fm-root", el);
     if (id) {
       try {
@@ -9083,7 +9127,7 @@ PAGES.files = {
         ? '<button class="btn btn-sm btn-plain" id="fm-exit-search">' + I("close") + " 退出搜索</button>"
         : '<button class="btn btn-sm btn-plain" id="fm-newfile">' + I("file") + " 新建文件</button>" +
           '<button class="btn btn-sm btn-plain" id="fm-newdir">' + I("folder") + " 新建目录</button>" +
-          '<button class="btn btn-sm btn-plain" id="fm-upload" title="也可直接把文件拖入下方列表上传">' + I("upload") + " 上传</button>" +
+          '<button class="btn btn-sm btn-plain" id="fm-upload" title="也可将文件或文件夹拖入下方列表">' + I("upload") + " 上传</button>" +
           '<button class="btn btn-sm btn-plain" id="fm-dir-permissions">' + I("key") + " 当前目录权限</button>" +
           '<a class="btn btn-sm btn-plain" href="#/terminal?path=' + encodeURIComponent(this.cwd) + '" target="_blank" rel="noopener" title="在当前目录打开服务器终端">' + I("terminal") + " 终端</a>" +
           '<button class="btn btn-sm btn-plain" id="fm-remote">' + I("download") + " 远程下载</button>" +
@@ -9099,7 +9143,6 @@ PAGES.files = {
       '<div class="fm-search-mode"><button data-m="name" class="' + (this.searchMode !== "code" ? "on" : "") + '">文件名</button>' +
       '<button data-m="code" class="' + (this.searchMode === "code" ? "on" : "") + '" title="搜索文件内容">内容</button></div>' +
       "</div></div>";
-    if (!inSearch) html += '<input type="file" id="fm-file-input" multiple style="display:none">';
 
     /* ----- 列表 ----- */
     if (inSearch) {
@@ -9220,15 +9263,8 @@ PAGES.files = {
       try { await api(self.fileMutation(target, "mkdir"), { method: "POST", body: { path: target } }); toast("目录已创建"); refresh(); }
       catch (e) { toast(e.message, "error"); }
     };
-    // 上传(按钮选文件 + 拖拽,共用 uploadFiles)
-    var upBtn = qs("#fm-upload", el), fi = qs("#fm-file-input", el);
-    if (upBtn && fi) {
-      upBtn.onclick = function() { fi.value = ""; fi.click(); };
-      fi.onchange = function() {
-        if (!fi.files.length) return;
-        self.uploadFiles(el, fi.files);
-      };
-    }
+    var upBtn = qs("#fm-upload", el);
+    if (upBtn) upBtn.onclick = function() { self.uploadFiles(el); };
     var rm = qs("#fm-remote", el);
     if (rm) rm.onclick = function() {
       var mm = modal({
@@ -9269,9 +9305,7 @@ PAGES.files = {
         dragDepth = 0;
         dz.classList.remove("show");
         if (self.searchMode) { toast("请先退出搜索,再上传到目录", "error"); return; }
-        var files = e.dataTransfer && e.dataTransfer.files;
-        if (!files || !files.length) { toast("暂不支持拖入文件夹,请先打包成压缩包", "error"); return; }
-        self.uploadFiles(el, files);
+        if (e.dataTransfer && e.dataTransfer.files.length) self.uploadFiles(el, e.dataTransfer);
       });
     }
     // 回收站
@@ -9418,40 +9452,133 @@ PAGES.files = {
     }
   },
   /* 选择文件与拖拽共用上传队列。 */
-  async uploadFiles(el, files) {
-    if (!files.length) return;
+  uploadFiles(el, initialDrop) {
     if (this.uploadDialogOpen) { toast("请先完成当前上传", "info"); return; }
     const dir = this.cwd;
     const uploadEndpoint = this.fileMutation(dir, "upload");
-    const entries = Array.from(files, file => ({file, state: "queued", fraction: 0}));
-    const totalBytes = entries.reduce((sum, entry) => sum + entry.file.size, 0);
+    const mkdirEndpoint = this.fileMutation(dir, "mkdir");
+    const queue = new Map();
+    let reading = false, started = false, closed = false;
+    const m = modal({
+      title: "上传文件", width: 820,
+      body: '<div class="fm-upload-target">上传到 <span class="mono">' + esc(dir) + '</span></div>' +
+        '<div class="fm-upload-picker"><div class="fm-toolbar">' +
+        '<input type="file" multiple hidden data-upload-files><input type="file" multiple webkitdirectory hidden data-upload-folder>' +
+        '<button type="button" class="btn btn-sm btn-plain" data-pick-files>' + I("file") + ' 添加文件</button>' +
+        '<button type="button" class="btn btn-sm btn-plain" data-pick-folder>' + I("folderOpen") + ' 添加文件夹</button>' +
+        '<button type="button" class="btn btn-sm btn-plain" data-upload-clear disabled>清空列表</button></div>' +
+        '<button type="button" class="fm-upload-drop">' + I("upload") +
+        '<span>将需要上传的文件或文件夹拖到此处</span></button>' +
+        '<div class="help fm-upload-tip">保留文件夹结构，服务器上相同路径的文件会被覆盖。需要保留空目录时，请直接拖入文件夹。</div></div>' +
+        '<div class="fm-upload-summary" hidden><div class="fm-upload-stats">' +
+        '<div><span>总进度</span><strong data-upload-total></strong></div>' +
+        '<div><span>成功 / 总数</span><strong data-upload-count></strong></div>' +
+        '<div><span>上传速度</span><strong data-upload-speed></strong></div>' +
+        '<div><span>预计剩余</span><strong data-upload-eta></strong></div></div>' +
+        '<progress class="fm-upload-bar" aria-label="总传输进度" max="1" value="0"></progress></div>' +
+        '<div class="table-wrap fm-upload-list" hidden><table class="table fm-upload-table"><thead><tr>' +
+        '<th scope="col">文件名</th><th scope="col">大小</th><th scope="col">上传状态</th><th scope="col">操作</th>' +
+        '</tr></thead><tbody></tbody></table></div>',
+      footer: '<span class="fm-upload-result" role="status"></span>' +
+        '<button type="button" class="btn btn-plain" data-upload-finish>取消</button>' +
+        '<button type="button" class="btn btn-primary" data-upload-start disabled>开始上传</button>',
+      onClose: () => { closed = true; this.uploadDialogOpen = false; },
+    });
+    this.uploadDialogOpen = true;
+    const picker = qs(".fm-upload-picker", m.el), drop = qs(".fm-upload-drop", m.el);
+    const files = qs("[data-upload-files]", picker), folder = qs("[data-upload-folder]", picker);
+    const pickFiles = qs("[data-pick-files]", picker), pickFolder = qs("[data-pick-folder]", picker);
+    const clear = qs("[data-upload-clear]", picker), start = qs("[data-upload-start]", m.el);
+    const result = qs(".fm-upload-result", m.el), list = qs(".fm-upload-list", m.el);
+    const tbody = qs("tbody", list);
+    function update() {
+      clear.disabled = start.disabled = reading || !queue.size;
+      pickFiles.disabled = pickFolder.disabled = drop.disabled = reading;
+      list.hidden = !queue.size;
+      drop.classList.toggle("compact", !!queue.size);
+      const bytes = Array.from(queue.values()).reduce((sum, entry) => sum + entry.size, 0);
+      result.textContent = reading ? "正在读取文件夹…" : queue.size ? "已选 " + queue.size + " 项 · " + fmtBytes(bytes) : "";
+    }
+    async function add(input, data) {
+      if (reading || started || closed) return;
+      reading = true;
+      update();
+      try {
+        const entries = data ? await fmReadDrop(data, () => closed) : Array.from(input.files, file =>
+          fmUploadItem(input === folder ? file.webkitRelativePath : file.name, file));
+        if (closed) return;
+        if (!entries.length) { toast("未读取到文件，请尝试直接拖入文件夹", "info"); return; }
+        const rows = [];
+        for (const entry of entries) {
+          if (queue.has(entry.path)) continue;
+          queue.set(entry.path, entry);
+          rows.push('<tr><td>' + fmIcon(entry.file || {is_dir: true}) + esc(entry.path) + '</td><td>' +
+            (entry.file ? fmtBytes(entry.size) : '空目录') +
+            '</td><td><span class="fm-upload-state">等待上传</span><div class="help fm-upload-error"></div></td>' +
+            '<td><button type="button" class="btn btn-xs btn-plain" data-remove="' + esc(entry.path) + '">移除</button></td></tr>');
+        }
+        tbody.insertAdjacentHTML("beforeend", rows.join(""));
+        if (rows.length < entries.length) toast("已跳过 " + (entries.length - rows.length) + " 个重复路径", "info");
+      } catch (err) {
+        if (!closed) toast("读取失败：" + err.message, "error");
+      } finally {
+        if (input) input.value = "";
+        reading = false;
+        if (!closed) update();
+      }
+    }
+    pickFiles.onclick = drop.onclick = () => files.click();
+    pickFolder.onclick = () => {
+      if (!("webkitdirectory" in folder)) { toast("当前浏览器不支持选择文件夹，请尝试拖入文件夹", "info"); return; }
+      folder.click();
+    };
+    files.onchange = folder.onchange = e => add(e.target);
+    clear.onclick = () => {
+      clearBusyBtns();
+      queue.clear();
+      tbody.replaceChildren();
+      update();
+    };
+    tbody.onclick = e => {
+      const button = e.target.closest("[data-remove]");
+      if (!button) return;
+      queue.delete(button.dataset.remove);
+      button.closest("tr").remove();
+      update();
+    };
+    const body = qs(".modal-body", m.el);
+    body.ondragover = e => {
+      e.preventDefault();
+      if (!started && !reading && e.dataTransfer.types.includes("Files")) drop.classList.add("dragging");
+    };
+    body.ondragleave = e => {
+      if (!body.contains(e.relatedTarget)) drop.classList.remove("dragging");
+    };
+    body.ondrop = e => {
+      e.preventDefault();
+      drop.classList.remove("dragging");
+      if (e.dataTransfer.files.length) add(null, e.dataTransfer);
+    };
+    qs("[data-upload-finish]", m.el).onclick = m.close;
+    start.onclick = () => {
+      if (reading || started || !queue.size) return;
+      started = true;
+      tbody.onclick = null;
+      picker.hidden = start.hidden = true;
+      qs(".fm-upload-summary", m.el).hidden = false;
+      this.runUpload(el, m, Array.from(queue.values()), dir, uploadEndpoint, mkdirEndpoint);
+    };
+    if (initialDrop) add(null, initialDrop);
+  },
+
+  async runUpload(el, m, entries, dir, uploadEndpoint, mkdirEndpoint) {
+    const totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0);
     const labels = {
       queued: "等待上传", uploading: "正在上传", saving: "服务器正在保存",
       done: "上传成功", failed: "上传失败", canceled: "已取消",
     };
     let active = null, request = null, finished = false, confirming = false;
     let speed = 0, lastBytes = 0, lastSample = performance.now();
-    const m = modal({
-      title: "上传文件", width: 780,
-      body: '<div class="fm-upload-target">上传到 <span class="mono">' + esc(dir) + '</span></div>' +
-        '<div class="fm-upload-summary"><div class="fm-upload-stats">' +
-        '<div><span>总进度</span><strong data-upload-total></strong></div>' +
-        '<div><span>成功 / 总数</span><strong data-upload-count></strong></div>' +
-        '<div><span>上传速度</span><strong data-upload-speed></strong></div>' +
-        '<div><span>预计剩余</span><strong data-upload-eta></strong></div></div>' +
-        '<progress class="fm-upload-bar" aria-label="总传输进度" max="1" value="0"></progress></div>' +
-        '<div class="table-wrap"><table class="table fm-upload-table"><thead><tr>' +
-        '<th scope="col">文件名</th><th scope="col">大小</th><th scope="col">上传状态</th><th scope="col">操作</th>' +
-        '</tr></thead><tbody>' + entries.map(({file}) =>
-          '<tr><td>' + fmIcon(file) + esc(file.name) + '</td><td>' + fmtBytes(file.size) +
-          '</td><td><span class="fm-upload-state"></span><div class="help fm-upload-error"></div></td>' +
-          '<td><button type="button" class="btn btn-xs btn-plain">取消</button></td></tr>'
-        ).join("") + '</tbody></table></div>',
-      footer: '<span class="fm-upload-result" role="status"></span><button type="button" class="btn btn-plain" data-upload-finish>取消上传</button>',
-      onClose: () => { this.uploadDialogOpen = false; },
-    });
-    this.uploadDialogOpen = true;
-
     const total = qs("[data-upload-total]", m.el), count = qs("[data-upload-count]", m.el);
     const speedText = qs("[data-upload-speed]", m.el), eta = qs("[data-upload-eta]", m.el);
     const progress = qs(".fm-upload-bar", m.el), result = qs(".fm-upload-result", m.el);
@@ -9467,10 +9594,10 @@ PAGES.files = {
     function renderSummary(sampleSpeed = false) {
       let sent = 0, remaining = 0, successful = 0, failed = 0, canceled = 0, canCancel = false;
       for (const entry of entries) {
-        const bytes = entry.file.size * entry.fraction;
+        const bytes = entry.size * entry.fraction;
         sent += bytes;
         if (entry.state === "queued" || entry.state === "uploading") {
-          remaining += entry.file.size - bytes;
+          remaining += entry.size - bytes;
           canCancel = true;
         }
         if (entry.state === "done") successful++;
@@ -9512,7 +9639,9 @@ PAGES.files = {
       entry.status = qs(".fm-upload-state", row);
       entry.error = qs(".fm-upload-error", row);
       entry.cancel = qs("button", row);
-      entry.cancel.setAttribute("aria-label", "取消上传 " + entry.file.name);
+      entry.fraction = 0;
+      entry.cancel.textContent = "取消";
+      entry.cancel.setAttribute("aria-label", "取消上传 " + entry.path);
       entry.cancel.onclick = () => {
         if (entry === active && entry.state === "uploading") request.abort();
         else if (entry.state === "queued") setState(entry, "canceled");
@@ -9520,6 +9649,7 @@ PAGES.files = {
       };
       setState(entry, "queued");
     });
+    finish.textContent = "取消上传";
     finish.onclick = () => finished ? m.close() : cancelRemaining();
     m.setVeto(() => {
       if (finished) return false;
@@ -9534,32 +9664,40 @@ PAGES.files = {
       return true;
     });
 
+    const directories = new Set([dir]);
+    renderSummary();
     const timer = setInterval(() => renderSummary(true), 500);
     try {
       for (const entry of entries) {
         if (entry.state === "canceled") continue;
-        active = entry;
-        setState(entry, "uploading");
-        renderSummary();
-        const form = new FormData();
-        form.append("path", dir);
-        form.append("file", entry.file);
-        request = uploadForm(uploadEndpoint, form, fraction => {
-          entry.fraction = fraction;
-          if (fraction === 1) setState(entry, "saving");
-          else entry.status.textContent = labels.uploading + " " + percent(fraction);
-          renderSummary();
-        });
+        const target = entry.parent ? dir.replace(/\/+$/, "") + "/" + entry.parent : dir;
         try {
-          await request.done;
+          if (!directories.has(target)) {
+            entry.status.textContent = "正在创建目录";
+            await api(mkdirEndpoint, {method: "POST", body: {path: target}});
+            directories.add(target);
+            if (entry.state === "canceled") continue;
+          }
+          if (entry.file) {
+            const form = new FormData();
+            form.append("path", target);
+            form.append("file", entry.file, entry.file.name);
+            active = entry;
+            setState(entry, "uploading");
+            request = uploadForm(uploadEndpoint, form, fraction => {
+              entry.fraction = fraction;
+              if (fraction === 1) setState(entry, "saving");
+              else entry.status.textContent = labels.uploading + " " + percent(fraction);
+            });
+            await request.done;
+          }
           entry.fraction = 1;
           setState(entry, "done");
         } catch (e) {
-          if (e.name === "AbortError") setState(entry, "canceled");
+          if (e.name === "AbortError" || entry.state === "canceled") setState(entry, "canceled");
           else setState(entry, "failed", e.message);
         }
         active = request = null;
-        renderSummary();
       }
     } finally {
       clearInterval(timer);
