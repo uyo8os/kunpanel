@@ -178,6 +178,21 @@ func collectDiskIO(s *Snapshot) {
 	ioPrevR, ioPrevW, ioPrevTime = r, w, now
 }
 
+func (s *Snapshot) setMemory(vm *mem.VirtualMemoryStat) {
+	s.MemTotal = vm.Total
+	s.MemUsed = vm.Used
+	// Linux 上 gopsutil 的 Used 会扣掉全部缓存，包含不能直接回收的共享内存。
+	// 使用内核的 MemAvailable，旧内核由 gopsutil 估算。可用量为 0 也是有效采样。
+	if s.OS == "linux" && vm.Available <= vm.Total {
+		s.MemUsed = vm.Total - vm.Available
+	}
+	s.MemUsed = min(s.MemUsed, s.MemTotal)
+	s.MemUsageP = 0
+	if s.MemTotal > 0 {
+		s.MemUsageP = round1(float64(s.MemUsed) / float64(s.MemTotal) * 100)
+	}
+}
+
 func collect() Snapshot {
 	s := Snapshot{
 		OS:       runtime.GOOS,
@@ -213,9 +228,7 @@ func collect() Snapshot {
 		s.Load1, s.Load5, s.Load15 = round2(la.Load1), round2(la.Load5), round2(la.Load15)
 	}
 	if vm, err := mem.VirtualMemory(); err == nil {
-		s.MemTotal = vm.Total
-		s.MemUsed = vm.Used
-		s.MemUsageP = round1(vm.UsedPercent)
+		s.setMemory(vm)
 	}
 	if sw, err := mem.SwapMemory(); err == nil {
 		s.SwapTotal = sw.Total

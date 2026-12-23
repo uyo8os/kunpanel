@@ -319,16 +319,19 @@ PAGES.dashboard = {
         '<stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#22d3ee"/></linearGradient></defs>' +
         '<circle class="ring-bg" cx="32" cy="32" r="26"></circle>' +
         '<circle class="ring-fg ' + pctCls + '"' + (liveId ? ' id="' + liveId + '-ring"' : "") + ' cx="32" cy="32" r="26" stroke="url(#' + gid + ')" stroke-dasharray="' + RING_C + '" stroke-dashoffset="' + off + '"></circle></svg>' +
-        '<div class="ring-val" ' + (liveId ? 'id="' + liveId + '"' : "") + ">" + pct.toFixed(0) + '<i>%</i></div></div>' +
+        '<div class="ring-val" ' + (liveId ? 'id="' + liveId + '"' : "") + ">" + pct.toFixed(1) + '<i>%</i></div></div>' +
         '<div class="ring-label">' + label + "</div>" +
-        '<div class="ring-sub">' + sub + "</div></div>";
+        '<div class="ring-sub"' + (liveId ? ' id="' + liveId + '-sub"' : "") + '>' + sub + "</div></div>";
+    }
+    function memoryText(used, total) {
+      return fmtBytes(used) + " / " + fmtBytes(total);
     }
     // 圆环数量不定(CPU/内存/可选 Swap/负载/最多两块盘),列数随数量走,换行也保持等宽整齐
     var rings = [
       ring("CPU", cpuPct, (s.cpu_cores || "-") + " 核 · " + esc((s.cpu_model || "-").split("@")[0].trim().slice(0, 18)), "live-cpu"),
-      ring("内存", memPct, fmtBytes(s.mem_used) + " / " + fmtBytes(s.mem_total), "live-mem"),
+      ring("内存", memPct, memoryText(s.mem_used, s.mem_total), "live-mem"),
     ];
-    if (hasSwap) rings.push(ring("Swap", swapPct, fmtBytes(s.swap_used) + " / " + fmtBytes(s.swap_total), "live-swap"));
+    if (hasSwap) rings.push(ring("Swap", swapPct, memoryText(s.swap_used, s.swap_total), "live-swap"));
     rings.push(ring("负载", Math.min(100, (s.load1 / Math.max(1, s.cpu_cores)) * 100), "1/5/15: " + s.load1 + " / " + s.load5 + " / " + s.load15, "live-load"));
     (s.disks || []).slice(0, 2).forEach(function(dk2, i) {
       rings.push(ring(dk2.path === "/" ? "系统盘" : "盘 " + dk2.path, dk2.usage_percent || 0, "已用 " + fmtBytes(dk2.used), i === 0 ? "live-disk" : ""));
@@ -447,7 +450,9 @@ PAGES.dashboard = {
         var s2 = d2.system;
         App.updateMonitor(s2, d2.panel.panelName);
         var pairs = [["live-cpu", (s2.cpu_percent || 0).toFixed(1) + "%"], ["live-mem", (s2.mem_percent || 0).toFixed(1) + "%"],
+          ["live-mem-sub", memoryText(s2.mem_used, s2.mem_total)],
           ["live-swap", (s2.swap_percent || 0).toFixed(1) + "%"],
+          ["live-swap-sub", memoryText(s2.swap_used, s2.swap_total)],
           ["live-load", Math.min(100, (s2.load1 / Math.max(1, s2.cpu_cores)) * 100).toFixed(1) + "%"],
           ["live-rx", fmtSpeed(s2.net_rx_speed)], ["live-tx", fmtSpeed(s2.net_tx_speed)]];
         pairs.forEach(function(pr) {
