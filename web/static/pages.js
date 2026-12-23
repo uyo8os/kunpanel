@@ -6496,6 +6496,81 @@ PAGES.databases = {
 };
 
 /* ================= 计划任务 ================= */
+function bindCronDatabases(root, job) {
+  const instance = qs("#cr-dbkey", root), database = qs("#cr-dbname", root);
+  const refresh = qs("#cr-db-refresh", root), help = qs("#cr-db-help", root);
+  let revision = 0;
+
+  function reset(select, text) {
+    select.disabled = true;
+    select.replaceChildren(new Option(text, ""));
+  }
+
+  async function loadNames(preferred) {
+    const key = instance.value, current = ++revision;
+    help.textContent = "";
+    reset(database, "正在读取数据库…");
+    try {
+      const list = await api("/db/" + encodeURIComponent(key) + "/databases");
+      if (current !== revision || !database.isConnected) return;
+      // 保留旧任务原先指定的库，新建时只列出业务库。
+      const names = (list || []).filter(name => !PAGES.databases.SYSTEM_DBS.includes(name) ||
+        (key === job.db_key && name === job.db_name));
+      reset(database, names.length ? "请选择数据库" : "该实例暂无业务库");
+      for (const name of names) database.add(new Option(name, name));
+      database.disabled = !names.length;
+      if (preferred && names.includes(preferred)) database.value = preferred;
+      else if (preferred) help.textContent = "未找到原数据库「" + preferred + "」，请检查实例或重新选择。";
+    } catch (e) {
+      if (current !== revision || !database.isConnected) return;
+      reset(database, "读取数据库失败，请刷新重试");
+      help.textContent = e.message;
+    }
+  }
+
+  async function loadInstances() {
+    const current = ++revision;
+    const key = instance.value || job.db_key;
+    const name = database.value || (key === job.db_key ? job.db_name : "");
+    refresh.disabled = true;
+    help.textContent = "";
+    reset(instance, "正在读取实例…");
+    reset(database, "请先选择数据库实例");
+    try {
+      const list = await api("/db/instances");
+      if (current !== revision || !instance.isConnected) return;
+      const running = (list || []).filter(item => item.running);
+      const missing = key && !running.some(item => item.key === key);
+      instance.replaceChildren();
+      if (!running.length || missing) {
+        instance.add(new Option(running.length ? "请选择数据库实例" : "没有运行中的数据库实例", ""));
+        instance.options[0].disabled = true;
+      }
+      for (const item of running) {
+        const label = item.native && item.type === "mysql" ? "原生 MySQL" : item.name;
+        instance.add(new Option(label || item.key, item.key));
+      }
+      instance.disabled = !running.length;
+      instance.value = missing ? "" : key || running[0]?.key || "";
+      if (missing) {
+        help.textContent = "原实例「" + key + "」未运行或已移除" + (name ? "，原数据库为「" + name + "」" : "") + "。";
+      } else if (instance.value) {
+        return loadNames(name);
+      }
+    } catch (e) {
+      if (current !== revision || !instance.isConnected) return;
+      reset(instance, "读取实例失败，请刷新重试");
+      help.textContent = e.message;
+    } finally {
+      refresh.disabled = false;
+    }
+  }
+
+  instance.onchange = () => loadNames(instance.value === job.db_key ? job.db_name : "");
+  refresh.onclick = loadInstances;
+  return loadInstances();
+}
+
 PAGES.cron = {
   title: "计划任务",
   async render(el) {
@@ -6591,8 +6666,11 @@ PAGES.cron = {
         '<div class="form-item"><label for="cr-site-keep">保留份数</label><input class="input" id="cr-site-keep" type="number" min="1" value="' + (job.keep || 10) + '" style="max-width:140px"></div>' +
         '<div class="help">手动备份和定时备份会出现在该网站的备份列表中。</div></div>' +
         '<div id="cr-dbbackup" style="display:none">' +
-        '<div class="form-item required"><label>数据库类型</label><select class="select" id="cr-dbkey"><option value="mysql">MySQL</option><option value="mariadb">MariaDB</option><option value="postgresql">PostgreSQL</option></select></div>' +
-        '<div class="form-item required"><label>库名</label><input class="input mono" id="cr-dbname" value="' + esc(job.db_name || "") + '"></div>' +
+        '<div class="form-item required"><label for="cr-dbkey">数据库实例</label>' +
+        '<div style="display:flex;align-items:center;gap:8px"><select class="select" id="cr-dbkey" style="min-width:0" disabled></select>' +
+        '<button type="button" class="btn btn-sm btn-plain" id="cr-db-refresh" title="刷新实例和数据库列表">' + I("refresh") + ' 刷新</button></div></div>' +
+        '<div class="form-item required"><label for="cr-dbname">备份数据库</label><select class="select" id="cr-dbname" disabled></select>' +
+        '<div class="help" id="cr-db-help" role="status"></div></div>' +
         '<div class="form-item"><label>保留份数</label><input class="input" id="cr-db-keep" type="number" value="' + (job.keep || 7) + '" style="max-width:140px"></div>' +
         '<div class="form-item"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cr-db-remote" ' + (job.remote ? "checked" : "") + '> 同时上传到远程备份目标</label></div></div>' +
         '<div id="cr-logrotate" style="display:none">' +
@@ -6636,19 +6714,7 @@ PAGES.cron = {
       siteSelect.value = job.site_id || "";
       siteSelect.disabled = false;
     }).catch(e => { siteSelect.options[0].text = e.message; });
-    var dbKey = qs("#cr-dbkey", m.el);
-    if (job.db_key === "mysql-native") dbKey.add(new Option("原生 MySQL", "mysql-native"));
-    if (job.db_key === "postgresql-native") dbKey.add(new Option("原生 PostgreSQL", "postgresql-native"));
-    dbKey.value = job.db_key || "mysql";
-    api("/db/instances").then(function(list) {
-      for (var inst of list) {
-        if (!inst.native) continue;
-        var name = inst.type === "postgres" ? "原生 PostgreSQL" : "原生 MySQL";
-        var opt = Array.from(dbKey.options).find(function(o) { return o.value === inst.key; });
-        if (opt) opt.text = name;
-        else dbKey.add(new Option(name, inst.key));
-      }
-    }).catch(function() {});
+    let dbBound = false;
     // ---- 执行周期可视化选择 ----
     var WD = [["1", "周一"], ["2", "周二"], ["3", "周三"], ["4", "周四"], ["5", "周五"], ["6", "周六"], ["0", "周日"]];
     function pad2(n) { return (n < 10 ? "0" : "") + n; }
@@ -6709,6 +6775,10 @@ PAGES.cron = {
       qs("#cr-sitebackup", m.el).style.display = t === "sitebackup" ? "" : "none";
       qs("#cr-logrotate", m.el).style.display = t === "logrotate" ? "" : "none";
       qs("#cr-dbbackup", m.el).style.display = t === "dbbackup" ? "" : "none";
+      if (t === "dbbackup" && !dbBound) {
+        dbBound = true;
+        bindCronDatabases(m.el, job);
+      }
       qs("#cr-trashclean", m.el).style.display = t === "trashclean" ? "" : "none";
       qs("#cr-panelbackup", m.el).style.display = t === "panelbackup" ? "" : "none";
       qs("#cr-containerlog", m.el).style.display = t === "containerlog" ? "" : "none";
@@ -6733,8 +6803,8 @@ PAGES.cron = {
         backup_src: qs("#cr-src", m.el) ? qs("#cr-src", m.el).value.trim() : "",
         backup_dir: qs("#cr-dir", m.el) ? qs("#cr-dir", m.el).value.trim() : "",
         site_id: t === "sitebackup" ? siteSelect.value : "",
-        db_key: qs("#cr-dbkey", m.el) ? qs("#cr-dbkey", m.el).value : "",
-        db_name: qs("#cr-dbname", m.el) ? qs("#cr-dbname", m.el).value.trim() : "",
+        db_key: t === "dbbackup" ? qs("#cr-dbkey", m.el).value : "",
+        db_name: t === "dbbackup" ? qs("#cr-dbname", m.el).value : "",
         keep: (t === "sitebackup" ? parseInt(qs("#cr-site-keep", m.el).value) || 10 :
                t === "logrotate" ? parseInt(qs("#cr-lr-keep", m.el).value) || 10 :
                t === "dbbackup" ? parseInt(qs("#cr-db-keep", m.el).value) || 7 :
@@ -6748,7 +6818,8 @@ PAGES.cron = {
       if (t === "shell" && !body.command.trim()) { toast("脚本命令不能为空", "error"); return; }
       if (t === "backup" && (!body.backup_src || !body.backup_dir)) { toast("请填写备份源与保存目录", "error"); return; }
       if (t === "sitebackup" && !body.site_id) { toast("请选择备份网站", "error"); return; }
-      if (t === "dbbackup" && !body.db_name.trim()) { toast("请填写库名", "error"); return; }
+      if (t === "dbbackup" && !body.db_key) { toast("请选择运行中的数据库实例", "error"); return; }
+      if (t === "dbbackup" && !body.db_name.trim()) { toast("请选择要备份的数据库", "error"); return; }
       try {
         if (isEdit) await api("/crons", { method: "PUT", body: body });
         else await api("/crons", { method: "POST", body: body });
