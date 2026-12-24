@@ -157,6 +157,22 @@ func BackupPrefix(key, database string) string {
 	return backupInstanceKey(key) + "_" + sanitize(database) + "_"
 }
 
+// BackupTime 只识别该库生成的秒级或纳秒级备份，避免把 app_logs 算进 app。
+func BackupTime(prefix, name string) (time.Time, bool) {
+	stamp, ok := strings.CutPrefix(name, prefix)
+	if !ok {
+		return time.Time{}, false
+	}
+	stamp, ok = strings.CutSuffix(stamp, ".sql.gz")
+	const seconds = "20060102_150405"
+	const nanos = seconds + ".000000000"
+	if !ok || (len(stamp) != len(seconds) && (len(stamp) != len(nanos) || stamp[len(seconds)] != '.')) {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(seconds, stamp)
+	return t, err == nil
+}
+
 // clientArgs 组装容器内执行的命令
 func clientArgs(key, password, database, sql string) (env []string, cmd []string, err error) {
 	switch key {

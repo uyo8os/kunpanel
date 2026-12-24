@@ -4,8 +4,6 @@ import (
 	"mime"
 	"net/http"
 	"slices"
-	"strings"
-	"time"
 
 	"kunpanel/internal/alertx"
 	"kunpanel/internal/dbmgr"
@@ -70,9 +68,8 @@ func (s *Server) handleDbBackupList(w http.ResponseWriter, r *http.Request) {
 	if db := r.URL.Query().Get("database"); db != "" {
 		prefix := dbmgr.BackupPrefix(key, db)
 		items = slices.DeleteFunc(items, func(item dbmgr.BackupInfo) bool {
-			stamp, found := strings.CutPrefix(strings.TrimSuffix(item.File, ".sql.gz"), prefix)
-			_, err := time.Parse("20060102_150405", stamp)
-			return !found || err != nil
+			_, ok := dbmgr.BackupTime(prefix, item.File)
+			return !ok
 		})
 	}
 	OK(w, items)

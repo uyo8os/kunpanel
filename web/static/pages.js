@@ -6671,8 +6671,9 @@ PAGES.cron = {
         '<button type="button" class="btn btn-sm btn-plain" id="cr-db-refresh" title="刷新实例和数据库列表">' + I("refresh") + ' 刷新</button></div></div>' +
         '<div class="form-item required"><label for="cr-dbname">备份数据库</label><select class="select" id="cr-dbname" disabled></select>' +
         '<div class="help" id="cr-db-help" role="status"></div></div>' +
-        '<div class="form-item"><label>保留份数</label><input class="input" id="cr-db-keep" type="number" value="' + (job.keep || 7) + '" style="max-width:140px"></div>' +
-        '<div class="form-item"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cr-db-remote" ' + (job.remote ? "checked" : "") + '> 同时上传到远程备份目标</label></div></div>' +
+        '<div class="form-item"><label for="cr-db-keep">保留份数</label><input class="input" id="cr-db-keep" type="number" min="1" value="' + (job.keep || 7) + '" style="max-width:140px"></div>' +
+        '<div class="form-item"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cr-db-remote" ' + (job.remote ? "checked" : "") + '> 同时上传到远程备份目标</label>' +
+        '<div class="help">本地和远程分别保留指定份数。上传成功后才清理远程旧备份，手动备份也计入份数。</div></div></div>' +
         '<div id="cr-logrotate" style="display:none">' +
         '<div class="help" style="line-height:1.7">轮转网关(Nginx/OpenResty)容器的站点访问/错误日志,自动压缩归档到面板日志目录,防止磁盘被日志撑满。无需额外参数。</div>' +
         '<div class="form-item" style="margin-top:10px"><label>归档保留份数</label><input class="input" id="cr-lr-keep" type="number" value="' + (job.keep || 10) + '" style="max-width:140px"></div></div>' +
@@ -6807,11 +6808,13 @@ PAGES.cron = {
         db_name: t === "dbbackup" ? qs("#cr-dbname", m.el).value : "",
         keep: (t === "sitebackup" ? parseInt(qs("#cr-site-keep", m.el).value) || 10 :
                t === "logrotate" ? parseInt(qs("#cr-lr-keep", m.el).value) || 10 :
-               t === "dbbackup" ? parseInt(qs("#cr-db-keep", m.el).value) || 7 :
+               t === "dbbackup" ? Number(qs("#cr-db-keep", m.el).value) :
                t === "trashclean" ? parseInt(qs("#cr-tc-keep", m.el).value) || 30 :
                t === "panelbackup" ? parseInt(qs("#cr-pb-keep", m.el).value) || 10 :
                parseInt(qs("#cr-keep", m.el).value) || 5),
-        remote: (qs("#cr-remote", m.el) && qs("#cr-remote", m.el).checked) || (qs("#cr-db-remote", m.el) && qs("#cr-db-remote", m.el).checked) || (qs("#cr-pb-remote", m.el) && qs("#cr-pb-remote", m.el).checked) || false,
+        remote: t === "dbbackup" ? qs("#cr-db-remote", m.el).checked :
+                t === "panelbackup" ? qs("#cr-pb-remote", m.el).checked :
+                t === "backup" && qs("#cr-remote", m.el).checked,
         enabled: job.enabled !== undefined ? job.enabled : true,
       };
       if (!body.name) { toast("任务名称不能为空", "error"); return; }
@@ -6820,6 +6823,7 @@ PAGES.cron = {
       if (t === "sitebackup" && !body.site_id) { toast("请选择备份网站", "error"); return; }
       if (t === "dbbackup" && !body.db_key) { toast("请选择运行中的数据库实例", "error"); return; }
       if (t === "dbbackup" && !body.db_name.trim()) { toast("请选择要备份的数据库", "error"); return; }
+      if (t === "dbbackup" && (!Number.isSafeInteger(body.keep) || body.keep < 1)) { toast("保留份数必须为正整数", "error"); return; }
       try {
         if (isEdit) await api("/crons", { method: "PUT", body: body });
         else await api("/crons", { method: "POST", body: body });

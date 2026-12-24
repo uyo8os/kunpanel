@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -277,6 +278,25 @@ func Test(c Config) error {
 
 // Upload sends a local backup and returns its path on the destination.
 func Upload(c Config, localPath string) (string, error) {
+	return upload(c, localPath, nil)
+}
+
+// ExpiredFiles selects old backup basenames from a single directory listing.
+type ExpiredFiles func([]string) ([]string, error)
+
+// UploadWithRetention returns the published path even if subsequent cleanup fails.
+func UploadWithRetention(c Config, localPath string, expired ExpiredFiles) (string, error) {
+	remote, err := upload(c, localPath, expired)
+	if err == nil {
+		return remote, nil
+	}
+	if remote != "" {
+		return remote, fmt.Errorf("远程备份清理失败: %w", err)
+	}
+	return "", fmt.Errorf("远程上传失败: %w", err)
+}
+
+func upload(c Config, localPath string, expired ExpiredFiles) (string, error) {
 	if err := c.validate(); err != nil {
 		return "", err
 	}
@@ -291,7 +311,11 @@ func Upload(c Config, localPath string) (string, error) {
 		return "", fmt.Errorf("备份路径须为普通文件")
 	}
 	if c.Protocol != SFTP {
-		return uploadFTP(c, localPath)
+		remote, err := uploadFTP(c, localPath)
+		if err != nil || expired == nil {
+			return remote, err
+		}
+		return remote, pruneFTP(c, expired)
 	}
 	sc, err := connect(c)
 	if err != nil {
@@ -310,9 +334,21 @@ func Upload(c Config, localPath string) (string, error) {
 		return "", err
 	}
 	defer src.Close()
-	dst, err := sc.Create(remote)
+	// 轮转时不能把上传中断的文件当作完整备份。
+	target := remote
+	if expired != nil {
+		target = path.Join(dir, pendingName())
+	}
+	dst, err := sc.Create(target)
 	if err != nil {
 		return "", fmt.Errorf("远程写入失败: %v", err)
+	}
+	if expired != nil {
+		defer func() {
+			if target != remote {
+				_ = sc.Remove(target)
+			}
+		}()
 	}
 	n, err := dst.ReadFrom(src)
 	closeErr := dst.Close()
@@ -325,5 +361,35 @@ func Upload(c Config, localPath string) (string, error) {
 	if closeErr != nil {
 		return "", fmt.Errorf("远程文件关闭失败: %v", closeErr)
 	}
+	if expired != nil {
+		if err := sc.Rename(target, remote); err != nil {
+			return "", fmt.Errorf("远程备份重命名失败: %w", err)
+		}
+		target = remote
+		return remote, pruneSFTP(sc, dir, expired)
+	}
 	return remote, nil
+}
+
+func pruneSFTP(sc *sftpConn, dir string, expired ExpiredFiles) error {
+	entries, err := sc.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, entry := range entries {
+		if entry.Mode().IsRegular() && path.Base(entry.Name()) == entry.Name() {
+			names = append(names, entry.Name())
+		}
+	}
+	old, err := expired(names)
+	if err != nil {
+		return err
+	}
+	for _, name := range old {
+		if err := sc.Remove(path.Join(dir, name)); err != nil {
+			return fmt.Errorf("删除 %s 失败: %w", name, err)
+		}
+	}
+	return nil
 }

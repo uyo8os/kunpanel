@@ -577,42 +577,12 @@ func execute(j Job) (string, error) {
 	return string(out), err
 }
 
-// doLogrotate 网站日志切割:轮转网关容器内 /var/log/nginx 下的日志并通知重开,
-// 旧日志压缩归档到宿主机 websites/logs/archive,保留最近 Keep 份
 func doDBBackup(j Job) (string, error) {
 	file, err := dbmgr.Backup(j.DBKey, j.DBName)
 	if err != nil {
 		return "", fmt.Errorf("数据库备份失败: %v", err)
 	}
-	// 保留最近 Keep 份(按同名前缀)
-	bd := filepath.Join(config.DataDir(), "backups", "db")
-	prefix := dbmgr.BackupPrefix(j.DBKey, j.DBName)
-	if entries, e := os.ReadDir(bd); e == nil {
-		var mine []string
-		for _, e2 := range entries {
-			n := e2.Name()
-			if !e2.IsDir() && strings.HasPrefix(n, prefix) && strings.HasSuffix(n, ".sql.gz") {
-				mine = append(mine, n)
-			}
-		}
-		sort.Strings(mine)
-		for len(mine) > j.Keep {
-			_ = os.Remove(filepath.Join(bd, mine[0]))
-			mine = mine[1:]
-		}
-	}
-	if j.Remote {
-		cfg := remotex.LoadPlain()
-		if cfg.Host != "" {
-			remote, uerr := remotex.Upload(cfg, file)
-			if uerr != nil {
-				return fmt.Sprintf("本地备份完成: %s;远程上传失败: %v", file, uerr), fmt.Errorf("远程上传失败: %v", uerr)
-			}
-			_ = os.Remove(file)
-			return fmt.Sprintf("数据库备份并上传远程完成: %s", remote), nil
-		}
-	}
-	return fmt.Sprintf("数据库备份完成: %s", file), nil
+	return finishDBBackup(j, file)
 }
 
 func doPanelBackup(j Job) (string, error) {
@@ -696,6 +666,7 @@ func doBuildCacheClean() (string, error) {
 	return fmt.Sprintf("构建缓存清理完成: 回收 %d 条构建缓存记录", n-1), nil
 }
 
+// doLogrotate 轮转网站日志，保留最近 Keep 份。
 func doLogrotate(j Job) (string, error) {
 	gw := ""
 	for _, c := range []string{"kun-nginx", "kun-openresty"} {
