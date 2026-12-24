@@ -337,7 +337,7 @@ func upload(c Config, localPath string, expired ExpiredFiles) (string, error) {
 	// 轮转时不能把上传中断的文件当作完整备份。
 	target := remote
 	if expired != nil {
-		target = path.Join(dir, pendingName())
+		target = dir + "/" + pendingName()
 	}
 	dst, err := sc.Create(target)
 	if err != nil {
@@ -371,10 +371,10 @@ func upload(c Config, localPath string, expired ExpiredFiles) (string, error) {
 	return remote, nil
 }
 
-func pruneSFTP(sc *sftpConn, dir string, expired ExpiredFiles) error {
+func listSFTP(sc *sftpConn, dir string) ([]string, error) {
 	entries, err := sc.ReadDir(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var names []string
 	for _, entry := range entries {
@@ -382,14 +382,53 @@ func pruneSFTP(sc *sftpConn, dir string, expired ExpiredFiles) error {
 			names = append(names, entry.Name())
 		}
 	}
-	old, err := expired(names)
+	return names, nil
+}
+
+func pruneSFTP(sc *sftpConn, dir string, expired ExpiredFiles) error {
+	names, err := listSFTP(sc, dir)
 	if err != nil {
 		return err
 	}
+	old, err := expired(names)
+	if err != nil || len(old) == 0 {
+		return err
+	}
 	for _, name := range old {
-		if err := sc.Remove(path.Join(dir, name)); err != nil {
+		if err := sc.Remove(dir + "/" + name); err != nil {
 			return fmt.Errorf("删除 %s 失败: %w", name, err)
 		}
+	}
+	names, err = listSFTP(sc, dir)
+	if err != nil {
+		return fmt.Errorf("无法核对 SFTP 清理结果: %w", err)
+	}
+	if err := verifyRemoved(names, old); err != nil {
+		return err
+	}
+	return verifyRetention(names, expired)
+}
+
+func verifyRemoved(names, removed []string) error {
+	check := make(map[string]bool, len(removed))
+	for _, name := range removed {
+		check[name] = true
+	}
+	for _, name := range names {
+		if check[name] {
+			return fmt.Errorf("远程目录中仍存在应删除的备份 %s，请检查删除权限", name)
+		}
+	}
+	return nil
+}
+
+func verifyRetention(names []string, expired ExpiredFiles) error {
+	remaining, err := expired(names)
+	if err != nil {
+		return fmt.Errorf("核对远程清理结果失败: %w", err)
+	}
+	if len(remaining) > 0 {
+		return fmt.Errorf("远程目录中仍有 %d 份超出保留数量的备份", len(remaining))
 	}
 	return nil
 }

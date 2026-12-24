@@ -92,17 +92,32 @@ func uploadFTP(c Config, localPath string) (string, error) {
 	pending := pendingName()
 	if err := ftpCommand(c, "--ftp-create-dirs", "--upload-file", localPath,
 		"--quote", "-RNFR "+pending, "--quote", "-RNTO "+name, "--url", ftpURL(c, pending)); err != nil {
-		_ = ftpCommand(c, "--max-time", "8", "--quote", "+DELE "+pending, "--list-only", "--url", ftpURL(c, ""))
+		_, _ = ftpListAfterDelete(c, []string{pending}, "8")
 		return "", err
 	}
 	return path.Join(c.Dir, name), nil
 }
 
-func pruneFTP(c Config, expired ExpiredFiles) error {
+// curl 7.88 在 NLST 时会跳过 +DELE 且返回成功。用普通 QUOTE 显式进入
+// 上传目录，先删除再列目录。URL 保持登录目录，避免相对路径重复进入。
+func ftpListAfterDelete(c Config, remove []string, timeout string) ([]string, error) {
+	args := []string{"--max-time", timeout, "--max-filesize", "16777216", "--list-only"}
+	if len(remove) > 0 {
+		if dir := path.Clean(c.Dir); dir != "." {
+			args = append(args, "--quote", "CWD "+dir)
+		}
+		for _, name := range remove {
+			if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\r\n\x00") {
+				return nil, fmt.Errorf("非法远程备份文件名")
+			}
+			args = append(args, "--quote", "DELE "+name)
+		}
+		c.Dir = "."
+	}
+	args = append(args, "--url", ftpURL(c, ""))
 	var listing bytes.Buffer
-	dirURL := ftpURL(c, "")
-	if err := ftpCommandOutput(c, &listing, "--max-time", "60", "--max-filesize", "16777216", "--list-only", "--url", dirURL); err != nil {
-		return err
+	if err := ftpCommandOutput(c, &listing, args...); err != nil {
+		return nil, err
 	}
 	var names []string
 	for line := range strings.SplitSeq(listing.String(), "\n") {
@@ -111,24 +126,29 @@ func pruneFTP(c Config, expired ExpiredFiles) error {
 			names = append(names, name)
 		}
 	}
-	old, err := expired(names)
+	return names, nil
+}
+
+func pruneFTP(c Config, expired ExpiredFiles) error {
+	names, err := ftpListAfterDelete(c, nil, "60")
 	if err != nil {
 		return err
 	}
-	// +DELE 在 curl 进入配置目录后执行，分批限制命令行长度。
+	old, err := expired(names)
+	if err != nil || len(old) == 0 {
+		return err
+	}
+	// 分批限制命令行长度，每批都用服务器返回的实际列表确认删除结果。
 	for len(old) > 0 {
 		n := min(32, len(old))
-		args := []string{"--max-time", "90", "--list-only", "--url", dirURL}
-		for _, name := range old[:n] {
-			if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\r\n\x00") {
-				return fmt.Errorf("非法远程备份文件名")
-			}
-			args = append(args, "--quote", "+DELE "+name)
+		names, err = ftpListAfterDelete(c, old[:n], "90")
+		if err != nil {
+			return fmt.Errorf("删除旧备份或读取目录失败，请检查 FTP 权限: %w", err)
 		}
-		if err := ftpCommand(c, args...); err != nil {
-			return fmt.Errorf("删除旧备份失败，请检查 FTP 删除权限: %w", err)
+		if err := verifyRemoved(names, old[:n]); err != nil {
+			return err
 		}
 		old = old[n:]
 	}
-	return nil
+	return verifyRetention(names, expired)
 }

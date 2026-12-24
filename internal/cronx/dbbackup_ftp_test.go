@@ -29,7 +29,7 @@ func TestDBBackupFTP(t *testing.T) {
 	if err := os.WriteFile(file, []byte("dump"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, deny := range []string{"", "DELE", "STOR"} {
+	for _, deny := range []string{"", "DELE", "STOR", "skipDelete"} {
 		t.Run("deny_"+deny, func(t *testing.T) {
 			files := map[string]string{other: "other"}
 			for i := 1; i <= 5; i++ {
@@ -73,6 +73,7 @@ func TestDBBackupFTP(t *testing.T) {
 			}
 			if deny == "" && (len(files) != 4 || files[prefix+"20261224_040600.sql.gz"] != "old" || files[prefix+"20261224_050600.sql.gz"] != "old") ||
 				deny == "DELE" && (len(files) != 7 || !strings.Contains(log, "清理失败")) ||
+				deny == "skipDelete" && (len(files) != 7 || !strings.Contains(log, "仍存在")) ||
 				deny == "STOR" && (len(files) != 6 || !strings.Contains(log, "上传失败")) ||
 				deny != "STOR" && files[current] != "dump" {
 				t.Fatalf("remote retention: %v, %s", files, log)
@@ -148,7 +149,9 @@ func serveBackupFTP(conn net.Conn, files map[string]string, deny string) {
 				reply("550 directory")
 				continue
 			}
-			delete(files, arg)
+			if deny != "skipDelete" {
+				delete(files, arg)
+			}
 			reply("250 ok")
 		case "QUIT":
 			reply("221 bye")

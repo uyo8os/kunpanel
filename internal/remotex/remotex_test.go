@@ -1,9 +1,58 @@
 package remotex
 
 import (
+	"net"
 	"os"
+	"slices"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/pkg/sftp"
 )
+
+func TestSFTPRetention(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+	session := sftp.NewRequestServer(server, sftp.InMemHandler())
+	go session.Serve()
+	sc, err := sftp.NewClientPipe(client, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	const dir = "/daily"
+	if err := sc.Mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"backup1", "backup2", "backup3", "backup4", "backup5", "other"} {
+		file, err := sc.Create(dir + "/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conn := &sftpConn{Client: sc}
+	checks := 0
+	err = pruneSFTP(conn, dir, func(names []string) ([]string, error) {
+		checks++
+		slices.Sort(names)
+		names = slices.DeleteFunc(names, func(name string) bool { return !strings.HasPrefix(name, "backup") })
+		return names[:max(0, len(names)-3)], nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := listSFTP(conn, dir)
+	slices.Sort(names)
+	if err != nil || checks != 2 || !slices.Equal(names, []string{"backup3", "backup4", "backup5", "other"}) {
+		t.Fatalf("retention checks=%d, files=%v, err=%v", checks, names, err)
+	}
+}
 
 func TestRemoteBackupConfigCompatibility(t *testing.T) {
 	t.Setenv("KP_DATA_DIR", t.TempDir())
